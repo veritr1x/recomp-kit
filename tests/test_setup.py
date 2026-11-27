@@ -102,6 +102,30 @@ class SetupTests(unittest.TestCase):
                     setup.export_listings(root, None, root / "metadata.xml", cfg)
                 run.assert_not_called()
 
+    def test_auto_analysis_runs_only_without_annotations(self):
+        """Annotations supply the functions; a game without them needs
+        Ghidra's analysis, or the export finds no functions at all."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Ghidra").mkdir()
+            (root / "Ghidra/application.properties").write_text(
+                "application.version=%s\n" % setup.GHIDRA_VERSION)
+            listings = root / "analysis/decompiled/GAME.EXE"
+            cfg = {"game": {"app_name": "X", "sha256": "0" * 64},
+                   "developer_exe_path": root / "original/GAME.EXE",
+                   "listings_path": listings}
+            for annotations, analysed in ((root / "metadata.xml", False), (None, True)):
+                listings.mkdir(parents=True, exist_ok=True)
+                (listings / "functions.tsv").write_text("address\tname\n")
+                with patch.object(setup, "run") as run:
+                    try:
+                        setup.export_listings(root, None, annotations, cfg)
+                    except ValueError:
+                        pass  # the empty export is refused after Ghidra ran
+                    command = [str(part) for part in run.call_args[0][0]]
+                self.assertEqual("-noanalysis" not in command, analysed)
+                self.assertEqual("ImportAnnotations.java" in command, annotations is not None)
+
 
 if __name__ == "__main__":
     unittest.main()
