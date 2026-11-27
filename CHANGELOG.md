@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Direct3D 5 and DirectDraw for late-1990s games: execute buffers through the
+  version 1 device a DX5 game reaches from its Device2, with device
+  descriptions sized by version; `D3DVT_VERTEX` draws lit from the material,
+  ambient and viewport lights; a texture whose source colour key changes after
+  Load is sent again; a partial `Lock` reports the whole surface's size, as
+  DirectDraw does; Device3's `MIPFILTER`, `MIPMAPLODBIAS` and `MAXMIPLEVEL`
+  stage states; complex mipmap chains walked by `GetAttachedSurface`, and
+  textures with no memory flag reporting video memory. `[direct3d]
+  render_target_write_only` lets a game that only writes into its 3D target
+  lock it and blit it to the screen without a read-back; an off-screen scene
+  presented by blit keeps the game's aspect instead of becoming a UI layer; a
+  whole-target picture drawn over in 3D stays in the world. `[direct3d]
+  flip_waits_for_refresh` makes a primary Flip wait for the display's refresh
+  (`true`) or a fixed rate in Hz, for a game with no frame limiter or one
+  that counts frames.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh
