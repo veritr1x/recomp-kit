@@ -479,6 +479,8 @@ addToLibrary({
       const message = {
         filled: stats.filled, total: stats.fillTotal, network: stats.networkBytes,
         cached: !!disk, retries: stats.retries,
+        // Folders left to load as the game opens them: the total leaves them out.
+        onDemand: manifest && manifest.onDemand ? manifest.onDemand.length : 0,
       };
       if (channel) channel.postMessage(message);
       console.log(`[stream] ${(stats.filled / 1048576).toFixed(0)}/${(stats.fillTotal / 1048576).toFixed(0)} MiB kept locally; ` +
