@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Legacy Direct3D replay is faster: a CPU step copies covered runs whole when
+  its format matches the target's, the nearest-colour table is rebuilt only
+  when the palette changes (a menu replaying a CPU step per glyph took about a
+  second a replay), and a checkpoint is restored by rows at equal size and
+  through a precomputed column table when sampled down. The average cost of
+  a 3D read-back is logged once.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh
