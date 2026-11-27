@@ -465,6 +465,7 @@ class LoadTests(unittest.TestCase):
             self.assertIn("#define RECOMP_LAUNCHER_INSTALL_NAMES {0}", header)
             self.assertIn("#define RECOMP_LAUNCHER_MIN_FREE_MB 0u", header)
             self.assertIn("#define RECOMP_REQUIRED_DIRS {0}", header)
+            self.assertIn("#define RECOMP_RT_WRITE_ONLY 0", header)
             (game / "game.toml").write_text(
                 base.replace("[bundle]\nexclude = []", '[bundle]\nexclude = ["*.dll", "app"]')
                 + '\n[launcher]\ntitle = "Stub \\"Deluxe\\""\nstore = "https://example.test/stub"\n'

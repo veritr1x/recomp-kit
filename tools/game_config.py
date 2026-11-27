@@ -357,6 +357,9 @@ def load(game_dir):
     setup_dirs = cfg.setdefault("setup", {}).setdefault("required_dirs", [])
     if not isinstance(setup_dirs, list):
         raise ValueError("%s: [setup] required_dirs must be a list" % source)
+    d3d = cfg.setdefault("direct3d", {})
+    if not isinstance(d3d.setdefault("render_target_write_only", False), bool):
+        raise ValueError("%s: [direct3d] render_target_write_only must be true or false" % source)
     globals_path = game_dir / translate.get("globals", "globals.toml")
     with globals_path.open("rb") as fh:
         cfg["globals"] = tomllib.load(fh).get("globals", {})
