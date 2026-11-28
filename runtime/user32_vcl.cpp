@@ -4,6 +4,7 @@
 #include "memory.h"
 #include "win32.h"
 #include "gdi_image.h"
+#include "resources.h"
 #include <algorithm>
 #include <set>
 #include <vector>
@@ -1034,6 +1035,80 @@ void insert_menu(X86 *c) {
               insert_item(arg(c, 0), arg(c, 1), flags & 0x400, item);
     set_eax(c, ok);
 }
+// A MENU resource (the standard template, header version 0): items in order,
+// MF_POPUP (0x10) opening a nested list and MF_END (0x80) closing the current
+// one. Text is UTF-16 in the image.
+uint32_t build_menu(uint32_t &p, uint32_t end) {
+    uint32_t menu = new_menu();
+    while (p + 4 <= end) {
+        uint16_t flags = rd16(p);
+        p += 2;
+        MenuItem item;
+        if (!(flags & 0x10)) {
+            item.id = rd16(p);
+            p += 2;
+        }
+        item.text = gm_wstr(p, (end - p) / 2);
+        while (p + 2 <= end && rd16(p))
+            p += 2;
+        p += 2;
+        item.state = flags & 0x0b; // grayed, disabled, checked
+        if (item.text.empty() && !item.id && !(flags & 0x10))
+            item.type = 0x800; // MF_SEPARATOR
+        if (flags & 0x10)
+            item.submenu = build_menu(p, end);
+        menus[menu].items.push_back(item);
+        if (flags & 0x80)
+            break;
+    }
+    return menu;
+}
+void load_menu(X86 *c) {
+    uint32_t name = arg(c, 1), entry = 0, size = 0, data = 0;
+    std::string why;
+    if (name > 0xffff)
+        why = "named menus are not supported: " + gm_str(name);
+    else if ((entry = resource_find(4, name, &why)))
+        data = resource_data(entry, &size, &why);
+    if (!data || size < 4 || rd16(data) != 0) {
+        LOGV("LoadMenuA(%u): %s", name, why.empty() ? "not a version 0 menu template" : why.c_str());
+        set_eax(c, 0);
+        return;
+    }
+    uint32_t p = data + 4 + rd16(data + 2);
+    set_eax(c, build_menu(p, data + size));
+}
+// ModifyMenuA: replace one item in place, as InsertMenu would build it.
+void modify_menu(X86 *c) {
+    uint32_t flags = arg(c, 2), value = arg(c, 4);
+    auto *m = menu_item(arg(c, 0), arg(c, 1), flags & 0x400);
+    if (!m) {
+        set_eax(c, 0);
+        return;
+    }
+    MenuItem item;
+    item.type = flags & 0x6b64;
+    item.state = flags & 0xb;
+    if (flags & 0x10)
+        item.submenu = arg(c, 3);
+    else
+        item.id = arg(c, 3);
+    if (flags & 0x100)
+        item.data = value;
+    else if (flags & 4)
+        item.bitmap = value;
+    else if (!(flags & 0x800))
+        item.text = gm_str(value);
+    *m = item;
+    set_eax(c, 1);
+}
+// Modal dialogs are not built from their templates yet: DialogBoxParamA
+// answers IDOK at once without showing one (Brain Drain's only dialog is its
+// About box), and EndDialog has no dialog to end.
+void dialog_box(X86 *c) {
+    LOGW("DialogBoxParamA: dialog %u is not shown (dialogs are not implemented); answering IDOK", arg(c, 1));
+    set_eax(c, 1);
+}
 // Private clipboard ownership never reaches the host clipboard. GlobalAlloc
 // handles in this runtime are guest heap addresses; EmptyClipboard releases them.
 bool clipboard_open = false;
@@ -1422,6 +1497,10 @@ const ImportShim shims[] = {
     U("ShowCaret", 1, yes),
     U("HideCaret", 1, yes),
     U("CreateMenu", 0, create_menu),
+    U("LoadMenuA", 2, load_menu),
+    U("DialogBoxParamA", 5, dialog_box),
+    U("EndDialog", 2, yes),
+    U("ModifyMenuA", 5, modify_menu),
     U("CreatePopupMenu", 0, create_menu),
     U("DestroyMenu", 1, destroy_menu),
     U("GetMenu", 1, get_menu),
