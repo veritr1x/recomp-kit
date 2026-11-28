@@ -93,6 +93,16 @@ void pump_mouse_input(X86 *c);
 void forget_window_services(uint32_t hwnd);
 bool destroy_window(X86 *c, uint32_t hwnd);
 void client_origin(uint32_t hwnd, int32_t *x, int32_t *y);
+// The runtime-drawn menu bar of a top-level window with a menu (0 without one),
+// drawn over the composited screen; see user32_vcl.cpp.
+int menu_bar_height(const Window *w);
+void draw_menu_bars(uint32_t *argb, int w, int h, int32_t origin_x, int32_t origin_y);
+bool menu_key_escape();
+// MessageBox shown over the game until answered; 0 when there is no host.
+// A modal dialog's static text, set by its procedure; false for other windows.
+bool dialog_set_text(uint32_t hwnd, uint32_t id, const std::string &text);
+uint32_t message_box_modal(X86 *c, const std::string &title, const std::string &text,
+                           uint32_t type);
 void display_rect(uint32_t out);
 void alias_ansi(X86 *c, const char *name);
 // Registers the system control classes (STATIC) on first use.

@@ -1234,6 +1234,7 @@ void gdi_composite_windows(uint32_t *argb, int w, int h) {
                 dst = out;
             }
     }
+    user32::draw_menu_bars(argb, w, h, origin_x, origin_y);
 }
 // Flush window writes, or refresh an unchanged surface on the host's display
 // clock. A retained DC can be drawn into across pump iterations, so ReleaseDC

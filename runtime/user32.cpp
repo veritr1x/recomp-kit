@@ -190,6 +190,7 @@ void host_set_cursor_pos(int32_t x, int32_t y) {
 void host_set_client_cursor_pos(uint32_t hwnd, int32_t x, int32_t y) {
     int32_t origin_x = 0, origin_y = 0;
     client_origin(hwnd, &origin_x, &origin_y);
+    origin_y -= menu_bar_height(find_window(hwnd)); // as host_post_client_mouse_message
     host_set_cursor_pos(int32_t(uint32_t(x) + uint32_t(origin_x)),
                         int32_t(uint32_t(y) + uint32_t(origin_y)));
 }
@@ -784,6 +785,7 @@ void u_SetWindowTextA(X86 *c) {
 }
 
 void u_SetDlgItemTextA(X86 *c) {
+    dialog_set_text(arg(c, 0), arg(c, 1), gm_str(arg(c, 2), 4096));
     set_eax(c, 1);
 }
 
@@ -1509,9 +1511,15 @@ uint32_t message_box_default(uint32_t type) {
 }
 
 void u_MessageBoxA(X86 *c) {
-    uint32_t answer = message_box_default(arg(c, 3));
-    LOGW("MessageBoxA: [%s] %s -> default button %u", gm_str(arg(c, 2), 256).c_str(),
-         gm_str(arg(c, 1), 1024).c_str(), answer);
+    std::string title = gm_str(arg(c, 2), 256), text = gm_str(arg(c, 1), 1024);
+    uint32_t answer = message_box_modal(c, title, text, arg(c, 3));
+    if (answer) {
+        LOGW("MessageBoxA: [%s] %s -> %u", title.c_str(), text.c_str(), answer);
+        set_eax(c, answer);
+        return;
+    }
+    answer = message_box_default(arg(c, 3));
+    LOGW("MessageBoxA: [%s] %s -> default button %u", title.c_str(), text.c_str(), answer);
     set_eax(c, answer);
 }
 
