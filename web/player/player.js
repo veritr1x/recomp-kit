@@ -3,9 +3,11 @@ import { selectSource } from "./source.mjs?v=__RECOMP_BUILD__";
 "use strict";
 const statusEl = document.getElementById("status");
 const canvas = document.getElementById("canvas");
+// A single game served at the site's root has no launcher above it.
+const atRoot = location.pathname.split("/").filter((p) => p && !p.includes(".")).length === 0;
 function status(text, back) {
   statusEl.textContent = text;
-  if (back) {
+  if (back && !atRoot) {
     const a = document.createElement("a");
     a.href = "../";
     a.textContent = "\nBack to the launcher";
@@ -19,7 +21,8 @@ function record(text, warning) {
   log.push(text);
   if (log.length > 2000) log.shift();
   if (text.startsWith("[stream] failed:"))
-    status("The hosted game files could not be loaded. Return to the launcher and retry or import your copy.", true);
+    status("The hosted game files could not be loaded. " +
+      (atRoot ? "Reload the page to retry." : "Return to the launcher and retry or import your copy."), true);
   (warning ? console.warn : console.log)(text);
 }
 
@@ -32,11 +35,14 @@ async function gameId() {
 async function start() {
   if (!crossOriginIsolated) throw new Error("This page must be served cross-origin isolated (COOP/COEP headers).");
   if (!navigator.gpu) throw new Error("This browser has no WebGPU.");
-  const id = await gameId();
+  const pathId = await gameId();
   const gamesUrl = new URL("../games.json", location.href).href;
   const games = await fetch(gamesUrl).then((r) => r.json());
-  const game = games.find((g) => g.id === id);
-  if (!game) throw new Error(`No game "${id}" in the launcher's games.json.`);
+  // At a site's root there is no game folder in the address: a site that
+  // lists a single game plays that one.
+  const game = pathId ? games.find((g) => g.id === pathId) : games.length === 1 ? games[0] : undefined;
+  if (!game) throw new Error(`No game "${pathId}" in the launcher's games.json.`);
+  const id = game.id;
   document.title = game.title;
 
   // Imported data remains preferred by default. Explicit streaming never
@@ -91,6 +97,10 @@ async function start() {
     // window was shown, "has crashed" after.
     onGameExit(code) {
       if (code === 0) {
+        if (atRoot) {
+          status("The game has quit. Reload the page to play again.");
+          return;
+        }
         status("The game has quit. Returning to the launcher…");
         location.assign("../");
         return;
