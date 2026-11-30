@@ -408,8 +408,18 @@ void fill_desc(uint32_t addr, const ComObj *s, bool v2, uint32_t lpsurface) {
         wr32(addr + DDSD_OFF_ckDestBlt + DDCK_OFF_lo, s->ckey_dst_lo);
         wr32(addr + DDSD_OFF_ckDestBlt + DDCK_OFF_hi, s->ckey_dst_hi);
     }
+    if (s->mip_levels) {
+        flags |= DDSD_MIPMAPCOUNT;
+        wr32(addr + DDSD_OFF_dwMipMapCount, s->mip_levels);
+    }
     wr32(addr + DDSD_OFF_dwFlags, flags);
-    wr32(addr + desc_caps_off(), s->caps); // DDSCAPS2's upper dwords stay zero
+    // DDSCAPS2's upper dwords stay zero. A texture created with no memory
+    // flag lands in video memory on a hardware device, and DirectDraw says
+    // so: a game may keep a texture only when Load left it there.
+    uint32_t caps = s->caps;
+    if ((caps & DDSCAPS_TEXTURE) && !(caps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_VIDEOMEMORY)))
+        caps |= DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM;
+    wr32(addr + desc_caps_off(), caps);
 }
 
 // ---------------------------------------------------------------------------
@@ -4355,6 +4365,49 @@ void create_surface(X86 *c, bool v2_iface) {
         b->front_obj = s->id;
         tail = b;
         dd->surfaces.push_back(b->id);
+    }
+    // A complex mipmap: each smaller level hangs behind the one above it,
+    // in the same chain a flip chain uses, so GetAttachedSurface with
+    // DDSCAPS_MIPMAP walks it and the levels die with the top one. Without
+    // DDSD_MIPMAPCOUNT the chain runs down to 1x1. Texture Load and the
+    // renderer use the top level; the others are memory the game may fill.
+    if ((caps & DDSCAPS_MIPMAP) && (caps & DDSCAPS_COMPLEX) && !nback) {
+        uint32_t full = 0; // levels down to 1x1
+        for (uint32_t w = s->width, h = s->height; ++full, w > 1 || h > 1;)
+            w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1;
+        uint32_t levels = (flags & DDSD_MIPMAPCOUNT) ? rd32(desc + DDSD_OFF_dwMipMapCount) : 0;
+        if (levels > full) { // DirectDraw refuses more levels than the chain has
+            com_release(s);
+            com_ret(c, DDERR_INVALIDPARAMS);
+            return;
+        }
+        if (!levels)
+            levels = full;
+        s->mip_levels = levels;
+        for (uint32_t i = 1; i < levels; ++i) {
+            ComObj *m = com_new(K_SURFACE);
+            m->implicit_backbuffer = true;
+            m->owner_dd = dd->id;
+            m->width = std::max(1u, s->width >> i);
+            m->height = std::max(1u, s->height >> i);
+            m->bpp = s->bpp;
+            m->rmask = s->rmask;
+            m->gmask = s->gmask;
+            m->bmask = s->bmask;
+            m->amask = s->amask;
+            m->caps = caps & ~DDSCAPS_COMPLEX;
+            m->mip_levels = levels - i;
+            if (!surface_alloc_pixels(m)) {
+                com_release(m);
+                com_release(s);
+                com_ret(c, DDERR_OUTOFMEMORY);
+                return;
+            }
+            tail->back_obj = m->id;
+            m->front_obj = s->id;
+            tail = m;
+            dd->surfaces.push_back(m->id);
+        }
     }
     dd->surfaces.push_back(s->id);
     ComIface want = v2_iface ? IF_DDSURFACE4 : IF_DDSURFACE;

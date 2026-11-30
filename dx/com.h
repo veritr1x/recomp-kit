@@ -296,7 +296,8 @@ struct ComObj {
     uint32_t rmask = 0, gmask = 0, bmask = 0, amask = 0;
     uint32_t palette_obj = 0;
     uint32_t clipper_obj = 0;
-    uint32_t back_obj = 0;            // next surface in the flip chain
+    uint32_t back_obj = 0;            // next surface in the flip chain, or next mipmap level
+    uint32_t mip_levels = 0;          // levels from this one down, for a mipmap surface
     uint32_t front_obj = 0;           // the primary this back buffer belongs to
     bool implicit_backbuffer = false; // CreateSurface child: lifetime belongs to the flip chain
     uint32_t zbuffer_obj = 0;         // the Z buffer attached to this surface
