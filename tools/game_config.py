@@ -360,6 +360,12 @@ def load(game_dir):
         raise ValueError("%s: [settings] rows may name only %s, not %s"
                          % (source, ", ".join(SETTINGS_ROWS), ", ".join(map(repr, unknown))))
     settings["rows"] = rows
+    # [settings] wide_view: the wide view a new profile starts with. A game that
+    # composes whole screens on the CPU over its 3D (setup and pause screens,
+    # say) shows them at 4:3 only, so it starts narrow.
+    wide = settings.setdefault("wide_view", True)
+    if not isinstance(wide, bool):
+        raise ValueError("%s: [settings] wide_view must be true or false" % source)
     launcher = cfg.setdefault("launcher", {})
     launcher.setdefault("title", game["name"])
     launcher.setdefault("store", "")

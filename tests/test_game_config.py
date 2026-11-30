@@ -134,6 +134,21 @@ class LoadTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "cd_tracks"):
                     game_config.load(game)
 
+    def test_wide_view_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            stub = (ROOT / "games/stub/game.toml").read_text()
+            (game / "globals.toml").write_text("")
+            (game / "game.toml").write_text(stub)
+            self.assertIn("#define RECOMP_WIDE_VIEW_DEFAULT 1", gen_game_config.render_header(game_config.load(game)))
+            narrow = stub.replace("[settings]\n", "[settings]\nwide_view = false\n") if "[settings]\n" in stub \
+                else stub + "\n[settings]\nwide_view = false\n"
+            (game / "game.toml").write_text(narrow)
+            self.assertIn("#define RECOMP_WIDE_VIEW_DEFAULT 0", gen_game_config.render_header(game_config.load(game)))
+            (game / "game.toml").write_text(narrow.replace("wide_view = false", "wide_view = 0"))
+            with self.assertRaisesRegex(ValueError, "wide_view"):
+                game_config.load(game)
+
     def test_registry_defaults(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
