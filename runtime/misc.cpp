@@ -2431,6 +2431,9 @@ const ImportShim g_misc_shims[] = {
     {"DPLAYX.dll", "DirectPlayCreate", 3, m_DirectPlayCreate},
     {"DPLAYX.dll", "ord2", 2, m_DirectPlayEnumerateA},
     {"DPLAYX.dll", "DirectPlayEnumerateA", 2, m_DirectPlayEnumerateA},
+    // 4 DirectPlayLobbyCreateA(guid, out, outer, data, size): no lobby either.
+    {"DPLAYX.dll", "ord4", 5, m_DirectPlayCreate},
+    {"DPLAYX.dll", "DirectPlayLobbyCreateA", 5, m_DirectPlayCreate},
     {"WINMM.dll", "joyGetDevCapsA", 3, m_joy_unplugged},
     {"WINMM.dll", "joyGetPosEx", 2, m_joy_unplugged},
     {"WINMM.dll", "joyGetPos", 2, m_joy_unplugged},

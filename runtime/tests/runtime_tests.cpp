@@ -1869,6 +1869,29 @@ static void test_misc_shims(X86 *c) {
     uint32_t s2 = put_str(" TB");
     call_import(c, "KERNEL32.dll", "lstrcatA", {dst, s2});
     check(gm_str(dst) == "RuntimeX TB", "lstrcpyA + lstrcatA -> \"%s\"", gm_str(dst).c_str());
+    {
+        auto cmp = [&](const char *f, const char *a, const char *b) {
+            return (int32_t)call_import(c, "KERNEL32.dll", f, {put_str(a), put_str(b)});
+        };
+        check(cmp("lstrcmpiA", "Skyob", "SKYOB") == 0 && cmp("lstrcmpiA", "earth", "water") < 0 &&
+                  cmp("lstrcmpiA", "water", "Earth") > 0 && cmp("lstrcmpiA", "sky", "skyob") < 0,
+              "lstrcmpiA folds case and orders by sign");
+        check(cmp("lstrcmpA", "abc", "abc") == 0 && cmp("lstrcmpA", "abc", "abd") < 0 &&
+                  cmp("lstrcmpA", "abcd", "abc") > 0,
+              "lstrcmpA orders by sign");
+    }
+    check(call_import(c, "KERNEL32.dll", "GetUserDefaultLangID", {}) == 0x0409,
+          "GetUserDefaultLangID is en-US");
+    {
+        uint32_t g = call_import(c, "KERNEL32.dll", "GlobalAlloc", {0x40, 64});
+        uint32_t locked = call_import(c, "KERNEL32.dll", "GlobalLock", {g});
+        check(g && call_import(c, "KERNEL32.dll", "GlobalHandle", {locked}) == g,
+              "GlobalHandle of a locked block is its handle");
+        call_import(c, "KERNEL32.dll", "GlobalFree", {g});
+    }
+    check(call_import(c, "USER32.dll", "LoadAcceleratorsA", {0, put_str("AppAccel")}) != 0 &&
+              call_import(c, "USER32.dll", "TranslateAcceleratorA", {0, 1, scratch_block(28)}) == 0,
+          "LoadAcceleratorsA gives a handle and no key is an accelerator");
 
     uint32_t fmt = put_str("%s has %d units (%04x)");
     uint32_t va = scratch_block(16);

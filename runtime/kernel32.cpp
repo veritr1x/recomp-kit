@@ -713,6 +713,11 @@ void k_GlobalFree(X86 *c) {
 void k_GlobalLock(X86 *c) {
     set_eax(c, arg(c, 0));
 }
+// A GlobalAlloc handle is the block's address (k_GlobalLock), so the handle of
+// a locked pointer is the pointer itself.
+void k_GlobalHandle(X86 *c) {
+    set_eax(c, heap_owns(arg(c, 0)) ? arg(c, 0) : 0);
+}
 void k_GlobalUnlock(X86 *c) {
     set_eax(c, 0);
 }
@@ -4592,6 +4597,29 @@ void k_lstrcpyA(X86 *c) {
     set_eax(c, d);
 }
 
+// lstrcmpA / lstrcmpiA: Windows compares with the user locale's word sort;
+// for the ASCII names games compare, that is byte order, case-folded for the
+// i form. The result is only ever tested for sign.
+static int lstr_compare(const std::string &a, const std::string &b, bool fold) {
+    for (size_t i = 0;; ++i) {
+        int x = i < a.size() ? (unsigned char)a[i] : 0, y = i < b.size() ? (unsigned char)b[i] : 0;
+        if (fold) {
+            x = tolower(x);
+            y = tolower(y);
+        }
+        if (x != y)
+            return x < y ? -1 : 1;
+        if (!x)
+            return 0;
+    }
+}
+void k_lstrcmpA(X86 *c) {
+    set_eax(c, (uint32_t)lstr_compare(gm_str(arg(c, 0)), gm_str(arg(c, 1)), false));
+}
+void k_lstrcmpiA(X86 *c) {
+    set_eax(c, (uint32_t)lstr_compare(gm_str(arg(c, 0)), gm_str(arg(c, 1)), true));
+}
+
 void k_lstrcatA(X86 *c) {
     uint32_t d = arg(c, 0);
     std::string a = gm_str(d), b = gm_str(arg(c, 1));
@@ -5908,6 +5936,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GlobalReAlloc", 3, k_GlobalReAlloc},
     {"KERNEL32.dll", "GlobalFree", 1, k_GlobalFree},
     {"KERNEL32.dll", "GlobalLock", 1, k_GlobalLock},
+    {"KERNEL32.dll", "GlobalHandle", 1, k_GlobalHandle},
     {"KERNEL32.dll", "GlobalUnlock", 1, k_GlobalUnlock},
     {"KERNEL32.dll", "LocalAlloc", 2, k_LocalAlloc},
     {"KERNEL32.dll", "LocalFree", 1, k_LocalFree},
@@ -6066,6 +6095,8 @@ const ImportShim g_kernel32_shims[] = {
     // strings, code pages, locale
     {"KERNEL32.dll", "lstrlenA", 1, k_lstrlenA},
     {"KERNEL32.dll", "lstrcpyA", 2, k_lstrcpyA},
+    {"KERNEL32.dll", "lstrcmpA", 2, k_lstrcmpA},
+    {"KERNEL32.dll", "lstrcmpiA", 2, k_lstrcmpiA},
     {"KERNEL32.dll", "lstrcatA", 2, k_lstrcatA},
     {"KERNEL32.dll", "IsDBCSLeadByte", 1, k_IsDBCSLeadByte},
     {"KERNEL32.dll", "GetACP", 0, k_GetACP},
@@ -6100,6 +6131,8 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetLocaleInfoA", 4, k_GetLocaleInfoA},
     {"KERNEL32.dll", "GetEnvironmentVariableA", 3, k_GetEnvironmentVariableA},
     {"KERNEL32.dll", "GetUserDefaultLCID", 0, k_GetUserDefaultLCID},
+    {"KERNEL32.dll", "GetUserDefaultLangID", 0, k_GetUserDefaultLCID}, // 0x0409 either way
+    {"KERNEL32.dll", "GetSystemDefaultLangID", 0, k_GetUserDefaultLCID},
     {"KERNEL32.dll", "GetSystemDefaultLCID", 0, k_GetUserDefaultLCID},
     {"KERNEL32.dll", "IsValidCodePage", 1, k_IsValidCodePage},
     {"KERNEL32.dll", "IsValidLocale", 2, k_IsValidLocale},

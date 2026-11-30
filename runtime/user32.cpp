@@ -1381,6 +1381,14 @@ void u_DestroyIcon(X86 *c) {
 void u_LoadIconA(X86 *c) {
     set_eax(c, 0x00029001);
 }
+// Accelerator tables: a handle so the game's message loop goes on, and no
+// keystroke is ever an accelerator (WM_KEYDOWN reaches the window instead).
+void u_LoadAcceleratorsA(X86 *c) {
+    set_eax(c, 0x0002a001);
+}
+void u_TranslateAcceleratorA(X86 *c) {
+    set_eax(c, 0);
+}
 void u_SetCursor(X86 *c) {
     uint32_t prev = g_cursor;
     g_cursor = arg(c, 0);
@@ -1850,6 +1858,8 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "BeginPaint", 2, u_BeginPaint},
     {"USER32.dll", "EndPaint", 2, u_EndPaint},
     {"USER32.dll", "LoadIconA", 2, u_LoadIconA},
+    {"USER32.dll", "LoadAcceleratorsA", 2, u_LoadAcceleratorsA},
+    {"USER32.dll", "TranslateAcceleratorA", 3, u_TranslateAcceleratorA},
     {"USER32.dll", "LoadCursorA", 2, u_LoadCursorA},
     {"USER32.dll", "ValidateRect", 2, u_ValidateRect},
     {"USER32.dll", "GetUpdateRect", 3, u_GetUpdateRect},
