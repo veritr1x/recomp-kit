@@ -204,9 +204,11 @@ bool Media::next_video(VideoFrame *out) {
             // YUV 4:2:0 (most codecs) and the RGB layouts the Video for
             // Windows codecs decode to: Cinepak gives RGB24, or PAL8 for an
             // 8-bit film; MS Video 1 and RLE give 16-bit RGB or a palette.
-            const bool known = f.format == AV_PIX_FMT_YUV420P || f.format == AV_PIX_FMT_RGB24 ||
-                               f.format == AV_PIX_FMT_BGR24 || f.format == AV_PIX_FMT_PAL8 ||
-                               f.format == AV_PIX_FMT_RGB555LE || f.format == AV_PIX_FMT_RGB565LE;
+            // Indeo 5 decodes to YUV 4:1:0, a chroma sample per 4x4 block.
+            const bool known = f.format == AV_PIX_FMT_YUV420P || f.format == AV_PIX_FMT_YUV410P ||
+                               f.format == AV_PIX_FMT_RGB24 || f.format == AV_PIX_FMT_BGR24 ||
+                               f.format == AV_PIX_FMT_PAL8 || f.format == AV_PIX_FMT_RGB555LE ||
+                               f.format == AV_PIX_FMT_RGB565LE;
             if (!known || f.width <= 0 || f.height <= 0) {
                 av_frame_unref(s_->frame);
                 continue; // an unexpected layout is skipped, not drawn wrong
@@ -217,11 +219,12 @@ bool Media::next_video(VideoFrame *out) {
             for (int y = 0; y < f.height; ++y) {
                 uint32_t *dst = out->argb.data() + size_t(y) * size_t(f.width);
                 const uint8_t *row = f.data[0] + size_t(y) * f.linesize[0];
-                if (f.format == AV_PIX_FMT_YUV420P) {
+                if (f.format == AV_PIX_FMT_YUV420P || f.format == AV_PIX_FMT_YUV410P) {
+                    const unsigned shift = f.format == AV_PIX_FMT_YUV410P ? 2 : 1;
                     video_frame_convert_row(reinterpret_cast<uint8_t *>(dst), row,
-                                            f.data[1] + size_t(y / 2) * f.linesize[1],
-                                            f.data[2] + size_t(y / 2) * f.linesize[2],
-                                            uint32_t(f.width), VIDEO_XRGB8888);
+                                            f.data[1] + size_t(y >> shift) * f.linesize[1],
+                                            f.data[2] + size_t(y >> shift) * f.linesize[2],
+                                            uint32_t(f.width), VIDEO_XRGB8888, shift);
                     continue;
                 }
                 for (int x = 0; x < f.width; ++x) {
