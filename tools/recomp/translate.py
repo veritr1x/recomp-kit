@@ -563,7 +563,7 @@ VECTOR_REG_RE = re.compile(r"\b(?:[XY]?MM[0-7]|[xy]mmword)\b")
 AVX_OPERAND_RE = re.compile(r"\b(?:YMM[0-7]|ymmword)\b")
 VECTOR_MNEM = frozenset((
     "STMXCSR", "LDMXCSR", "FXSAVE", "FXRSTOR", "SFENCE", "LFENCE", "MFENCE",
-    "PREFETCHNTA", "PREFETCHT0", "PREFETCHT1", "PREFETCHT2", "MOVNTI", "CLFLUSH",
+    "PREFETCHNTA", "PREFETCHT0", "PREFETCHT1", "PREFETCHT2", "PREFETCH", "PREFETCHW", "MOVNTI", "CLFLUSH",
 ))
 
 
@@ -2971,7 +2971,7 @@ class Translator(object):
                 writes.add(R_ESP)
             elif m == "LEAVE":
                 writes.update((R_ESP, R_EBP))
-            elif m in ("MUL", "DIV", "IDIV", "RDTSC"):
+            elif m in ("MUL", "DIV", "IDIV", "RDTSC", "RDPMC"):
                 writes.update((R_EAX, R_EDX))
             elif m in ("CDQ", "CWD"):
                 writes.add(R_EDX)
@@ -4998,13 +4998,17 @@ class Translator(object):
                 L.extend(put(dst, i, "0u") for i in range(2, 4))
             return L
         if m in ("SFENCE", "LFENCE", "MFENCE", "VZEROUPPER", "VZEROALL", "PREFETCHNTA",
-                 "PREFETCHT0", "PREFETCHT1", "PREFETCHT2"):
+                 "PREFETCHT0", "PREFETCHT1", "PREFETCHT2", "PREFETCH", "PREFETCHW"):
             # Ordering and cache hints on a machine with one guest thread of
             # execution at a time, and no AVX state to clear.
             return [";"]
 
         # --------------------------------------------------------- system --
         if m == "RDTSC":
+            return ["recomp_rdtsc(c);"]
+        if m == "RDPMC":
+            # A performance counter (ECX picks which); profiling code reads it
+            # like the time-stamp counter, so it gets the same rising count.
             return ["recomp_rdtsc(c);"]
         if m == "CPUID":
             return ["recomp_cpuid(c);"]
@@ -5030,7 +5034,9 @@ class Translator(object):
             return L
         if m in ("NOP", "WAIT", "PAUSE"):
             return [";"]
-        if m == "EMMS":
+        if m in ("EMMS", "FEMMS"):
+            # FEMMS is 3DNow!'s faster EMMS, reached only on paths CPUID gates
+            # (it advertises no 3DNow!), but it shares functions with x87 code.
             # Every x87 register empty; TOP and the values are left alone.
             # Codecs call a bare `emms; ret` whatever CPUID said.
             return ["c->fpu_tag = 0xffffu;"]
