@@ -77,6 +77,13 @@ def render_header(cfg):
     lines.append("#define RECOMP_RESUMABLE_STACKS %d" %
                  int(cfg["translate"].get("resumable_stacks", False)))
     lines.append("#define RECOMP_CD_AUDIO_TRACKS %s" % c_string_list(cfg.get("media", {}).get("cd_tracks", [])))
+    # Registry values a new profile starts with: {key, name, type, string, dword},
+    # REG_SZ (1) for a string and REG_DWORD (4) for an integer, ending in a null key.
+    rows = ["{%s, %s, %du, %s, %su}" % (c_string(key), c_string(name), 1 if isinstance(v, str) else 4,
+                                      c_string(v) if isinstance(v, str) else "0",
+                                      0 if isinstance(v, str) else v)
+            for key, values in sorted(cfg["registry"].items()) for name, v in sorted(values.items())]
+    lines.append("#define RECOMP_REGISTRY_DEFAULTS {%s}" % "".join(r + ", " for r in rows + ["{0, 0, 0u, 0, 0u}"])[:-2])
     # Auxiliary modules the loader maps beside the image: {name, developer path, sha256, base, size}.
     lines.append("#define RECOMP_AUX_MODULE_COUNT %d" % len(cfg["aux_modules"]))
     lines.append("#define RECOMP_AUX_MODULES {%s}" % ", ".join(

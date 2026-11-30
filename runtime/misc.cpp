@@ -509,7 +509,7 @@ std::string registry_path() {
 
 // Load the profile registry into the guest key/value store and reset transient key handles.
 // An absent file leaves defaults available through the normal registry shim behavior.
-void registry_load() {
+static void registry_read_file() {
     regstore().clear();
     regkeys().clear();
     g_next_hkey = 0x00030004;
@@ -561,6 +561,33 @@ void registry_load() {
         }
     }
     LOGV("registry: loaded %zu keys from %s", regstore().size(), path.c_str());
+}
+
+// The profile's registry, then [registry] in game.toml under it: what the
+// game's installer wrote, for a value neither the profile nor the game has.
+void registry_load() {
+    registry_read_file();
+    struct Default {
+        const char *key, *name;
+        uint32_t type;
+        const char *str;
+        uint32_t dword;
+    };
+    static const Default defaults[] = RECOMP_REGISTRY_DEFAULTS;
+    for (const Default &d : defaults) {
+        if (!d.key)
+            break;
+        RegValues &values = regstore()[d.key];
+        if (values.count(d.name))
+            continue;
+        RegValue rv;
+        rv.type = d.type;
+        if (d.type == 1)
+            rv.str = d.str;
+        else
+            rv.dword = d.dword;
+        values[d.name] = rv;
+    }
 }
 
 // Persist the registry when changed, creating the destination directories as needed.
