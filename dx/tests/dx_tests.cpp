@@ -6354,6 +6354,27 @@ static void test_dsound() {
     uint32_t buf = rd32(sc(4));
     CHECK(buf != 0);
 
+    // The 3D listener comes from a primary buffer created with DSBCAPS_CTRL3D,
+    // and not from a secondary buffer.
+    {
+        static const uint8_t listener[16] = {0x84, 0xFA, 0x9A, 0x27, 0x81, 0x49, 0xCE, 0x11,
+                                             0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60};
+        uint32_t iid = sc(0x500);
+        for (int i = 0; i < 16; ++i)
+            wr8(iid + (uint32_t)i, listener[i]);
+        uint32_t pd = sc(0x520);
+        gm_zero(pd, DSBUFFERDESC_SIZE);
+        wr32(pd + DSBD_OFF_dwSize, DSBUFFERDESC_SIZE);
+        wr32(pd + DSBD_OFF_dwFlags, DSBCAPS_PRIMARYBUFFER | DSBCAPS_CTRL3D);
+        CHECK_EQ(call_method(ds, DS_CreateSoundBuffer, {pd, sc(0x540), 0}), DS_OK);
+        uint32_t primary = rd32(sc(0x540));
+        CHECK_EQ(call_method(primary, B_QueryInterface, {iid, sc(0x544)}), DS_OK);
+        CHECK(rd32(sc(0x544)) != 0);
+        CHECK_EQ(call_method(buf, B_QueryInterface, {iid, sc(0x548)}), (uint32_t)E_NOINTERFACE);
+        call_method(rd32(sc(0x544)), S_Release, {});
+        call_method(primary, S_Release, {});
+    }
+
     // A buffer with no format is refused.
     wr32(bd + DSBD_OFF_lpwfxFormat, 0);
     hr = call_method(ds, DS_CreateSoundBuffer, {bd, sc(8), 0});
