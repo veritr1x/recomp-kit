@@ -12983,6 +12983,23 @@ static void test_film_asset(const char *path) {
            media.has_audio() ? "yes" : "no");
 }
 
+// MCI cdaudio: the stub game configures no CD tracks, which is a drive with
+// no disc in it. A renamed WinMM (WIN32.dll) reaches the same device.
+static void test_mci_cdaudio_without_tracks() {
+    cpu_reset();
+    uint32_t send = tramp("WIN32.dll", "mciSendCommandA");
+    CHECK(send != 0);
+    uint32_t p = sc(0x100);
+    gm_zero(p, 32);
+    gm_put_str(sc(0x200), "CDAudio", 32);
+    wr32(p + 8, sc(0x200));
+    CHECK_EQ(call_shim(send, {0, 0x803, 0x2002, p}), 276u); // MCIERR_DEVICE_NOT_READY
+    CHECK_EQ(rd32(p + 4), 0u);
+    // Commands to the CD device it never opened are MCIERR_INVALID_DEVICE_ID.
+    CHECK_EQ(call_shim(send, {2, 0x806, 0xd, p}), 257u);
+    CHECK_EQ(call_shim(send, {2, 0x804, 2, p}), 0u);
+}
+
 // Optional audio probe uses the same decoder as file-backed CD music. A
 // generated Ogg tone works in CI; private tracks can be checked locally.
 static void test_audio_asset(const char *path) {
@@ -13166,6 +13183,7 @@ int main() {
         {"viewport record", test_viewport_record},
         {"unsigned 8-bit media audio", test_media_u8_wav},
         {"MCI digital video device", test_mci_device},
+        {"MCI cdaudio without tracks", test_mci_cdaudio_without_tracks},
         {"GetDeviceData stride", test_device_data_stride16},
         {"GetClipStatus canary", test_clipstatus_canary},
         {"overflow rejection", test_overflow_rejection},

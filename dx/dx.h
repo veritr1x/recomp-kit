@@ -44,6 +44,17 @@ void waveout_register();
 void waveout_frame_pump(X86 *c);
 void waveout_shutdown();
 void redbook_frame_pump(X86 *c);
+// The configured CD tracks ([media] cd_tracks) for an MCI cdaudio device, on
+// the same player as Miles' redbook calls. Positions are disc milliseconds;
+// a play stays within the track it starts in.
+bool redbook_open();
+void redbook_close();
+uint32_t redbook_track_count();
+bool redbook_track_span(uint32_t track, uint32_t *start_ms, uint32_t *end_ms);
+bool redbook_play(uint32_t start_ms, uint32_t end_ms);
+void redbook_stop();
+bool redbook_playing();
+uint32_t redbook_position();
 void mci_frame_pump(X86 *c);
 void fmod_register();
 void soundlib_register();
