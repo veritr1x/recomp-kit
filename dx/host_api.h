@@ -449,6 +449,10 @@ uint32_t host_frame_record_count(HostFrameHandle f);
 const HostBlitRecord *host_frame_record(HostFrameHandle f, uint32_t i);
 uint32_t host_frame_first_hud_seq(HostFrameHandle f); /* UINT32_MAX when no HUD record */
 int host_frame_had_draws(HostFrameHandle f);
+// The sequence number of the frame's last 3D draw, 0 when it has none. Draws
+// and blit records are numbered from one counter, so a record with a lower
+// number was in the target before that draw.
+uint32_t host_frame_last_draw_seq(HostFrameHandle f);
 HostSurfaceId host_frame_render_surface(HostFrameHandle f);
 /* The display palette version this frame ended under. A frame whose only
  * change was a palette write - an 8-bit fade, a colour cycle - has a picture

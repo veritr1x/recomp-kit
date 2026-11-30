@@ -407,6 +407,15 @@ void ui_layer_extract(HostFrameHandle f, int guest_w, int guest_h, const UiFrame
         }
         if (bounds.right - bounds.x > INT_MAX || bounds.bottom - bounds.y > INT_MAX)
             continue;
+        // A picture that covers the whole 3D target and is drawn over in 3D
+        // afterwards is part of the world, not an element above it: a
+        // background the game blits before drawing its menu text in 3D (a
+        // car-setup screen), or a tint it writes over the finished scene before
+        // drawing a menu (its pause screen). The GPU target took that picture
+        // before the later draws; lifted out as UI it would cover them.
+        if (cls == HOST_SCREEN_GAMEPLAY && e.last_seq < host_frame_last_draw_seq(f) &&
+            bounds.x <= 0 && bounds.y <= 0 && bounds.right >= guest_w && bounds.bottom >= guest_h)
+            continue;
         e.x = int(bounds.x);
         e.y = int(bounds.y);
         e.w = int(bounds.right - bounds.x);

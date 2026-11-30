@@ -1711,6 +1711,15 @@ uint32_t host_frame_first_hud_seq(HostFrameHandle f) {
     auto it = frames().find(f.id);
     return it == frames().end() ? 0xffffffffu : it->second.first_hud_seq;
 }
+uint32_t host_frame_last_draw_seq(HostFrameHandle f) {
+    auto it = frames().find(f.id);
+    if (it == frames().end())
+        return 0;
+    uint32_t last = 0;
+    for (const auto *d : it->second.draws)
+        last = std::max(last, d->seq);
+    return last;
+}
 int host_frame_had_draws(HostFrameHandle f) {
     auto it = frames().find(f.id);
     return it == frames().end() ? 0 : (it->second.had_draws ? 1 : 0);

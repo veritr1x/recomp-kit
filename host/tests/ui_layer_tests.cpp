@@ -44,6 +44,22 @@ static void test_full_color_cpu_payload() {
     }
 }
 
+// A whole-target picture with 3D drawn over it afterwards stays in the world;
+// the same picture with nothing drawn after it is still an element.
+static void test_full_target_picture_drawn_over_is_world() {
+    for (bool drawn_after : {true, false}) {
+        test_frame_builder b;
+        solid(b, 4);
+        b.blit(4, 0, 0, 640, 480);
+        b.blit(4, 100, 100, 16, 16);
+        b.last_draw_seq = drawn_after ? 3 : 1;
+        UiFrame out{};
+        ui_layer_extract(b.frame, 640, 480, nullptr, &out);
+        CHECK(out.elements.size() == (drawn_after ? 0u : 1u));
+        CHECK(b.balanced());
+    }
+}
+
 static void test_groups_and_separates() {
     test_frame_builder b;
     solid(b, 4);
@@ -624,6 +640,7 @@ int main() {
     } tests[] = {
         {"full-color CPU payload", test_full_color_cpu_payload},
         {"groups and separates", test_groups_and_separates},
+        {"full-target picture drawn over is world", test_full_target_picture_drawn_over_is_world},
         {"selected resolution and switches", test_selected_resolution_and_switches},
         {"CPU groups only with CPU", test_cpu_groups_only_with_cpu},
         {"identity match and split", test_identity_match_and_split},

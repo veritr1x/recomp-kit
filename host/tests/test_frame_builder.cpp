@@ -88,6 +88,10 @@ const HostBlitRecord *host_frame_record(HostFrameHandle f, uint32_t i) {
     r.value.cpu_pixels = r.cpu_pixels.empty() ? nullptr : r.cpu_pixels.data();
     return &r.value;
 }
+uint32_t host_frame_last_draw_seq(HostFrameHandle f) {
+    active = get(f);
+    return active ? active->last_draw_seq : 0;
+}
 HostSurfaceId host_frame_render_surface(HostFrameHandle f) {
     active = get(f);
     return active ? active->render_surface : HOST_SURFACE_NONE;
