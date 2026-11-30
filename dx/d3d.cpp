@@ -3086,6 +3086,11 @@ void Device3_SetTextureStageState(X86 *c) {
         dev->render_state[type == 16 ? D3DRENDERSTATE_TEXTUREMAG : D3DRENDERSTATE_TEXTUREMIN] =
             value;
         break;
+    case 18:
+    case 19:
+    case 20: // MIPFILTER, MIPMAPLODBIAS, MAXMIPLEVEL: the renderer draws the top level only
+        dev->texture_stage[type] = value;
+        break;
     case 11: // TEXCOORDINDEX: the advertised single coordinate set.
         if (value) {
             com_ret(c, DDERR_UNSUPPORTED);
