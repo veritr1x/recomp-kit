@@ -250,6 +250,7 @@ static const uint32_t DDBLTFAST_DESTCOLORKEY = 0x00000002u;
 static const uint32_t DDBLTFAST_WAIT = 0x00000010u;
 
 static const uint32_t DDFLIP_WAIT = 0x00000001u;
+static const uint32_t DDFLIP_NOVSYNC = 0x00000008u;
 
 // DDBLTFX, 100 bytes; only dwFillColor matters to a colour fill.
 // DDBLTFX is 100 bytes and ends with the two override colour keys.

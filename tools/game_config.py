@@ -360,6 +360,14 @@ def load(game_dir):
     d3d = cfg.setdefault("direct3d", {})
     if not isinstance(d3d.setdefault("render_target_write_only", False), bool):
         raise ValueError("%s: [direct3d] render_target_write_only must be true or false" % source)
+    # A primary Flip waits for a refresh, as a vsync-locked flip did: true for
+    # the display's own, or a rate in Hz for a game that counts frames at the
+    # rate it was made for whatever the display runs at. For a game with no
+    # frame limiter of its own, which otherwise runs as fast as the host goes.
+    wait = d3d.setdefault("flip_waits_for_refresh", False)
+    if not (isinstance(wait, bool) or (type(wait) is int and 1 <= wait <= 1000)):
+        raise ValueError("%s: [direct3d] flip_waits_for_refresh must be true, false, or a rate "
+                         "in Hz between 1 and 1000" % source)
     globals_path = game_dir / translate.get("globals", "globals.toml")
     with globals_path.open("rb") as fh:
         cfg["globals"] = tomllib.load(fh).get("globals", {})
