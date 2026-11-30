@@ -71,6 +71,9 @@ uint32_t ddraw_surface_generation(uint32_t surface_id);
 // nobody has leased.
 void ddraw_before_write(struct ComObj *s);
 void ddraw_after_write(struct ComObj *s);
+// An off-screen plain surface in the display's format that the runtime makes
+// for an object of its own (a DirectDraw media stream's sample); one reference.
+struct ComObj *ddraw_create_offscreen(struct ComObj *dd, uint32_t width, uint32_t height);
 // Notice writes through a pointer retained after Unlock before a reader can
 // overwrite them. The rectangle is within the surface, with exclusive maxima.
 void ddraw_refresh_retained_writes(struct ComObj *s, const int32_t rect[4]);

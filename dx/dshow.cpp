@@ -33,20 +33,30 @@
 //   K_GRAPH         IGraphBuilder, IMediaControl, IMediaEventEx,
 //                   IMediaSeeking, IBasicAudio and IMediaPosition, six views
 //                   of the stream's playback.
+//   K_MEDIASTREAM   also IDirectDrawMediaStream, when it is the video stream
+//                   (dsh_is_video): a film decoded with FFmpeg (mf_media.h)
+//                   whose soundtrack plays on a host channel by itself.
+//   K_STREAMSAMPLE  also IDirectDrawStreamSample: one frame of that film in a
+//                   DirectDraw surface, refreshed by each Update.
 // The vtable slot orders follow the DirectX Media SDK's mmstream.h,
-// amstream.h, austream.h, strmif.h and control.h.
+// amstream.h, austream.h, ddstream.h, strmif.h and control.h.
 #include "com.h"
 #include "dx.h"
+#include "ddraw.h"
 #include "host_api.h"
+#include "mf_media.h"
 #include "mp3_source.h"
 #include "../runtime/memory.h"
 #include "../runtime/win32.h"
 
 #include <stdio.h>
 #include <string.h>
+#include <array>
+#include <chrono>
 #include <deque>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -116,6 +126,12 @@ const uint8_t IID_IAudioStreamSample_[16] =
     IID_BYTES(0x345fee00, 0xaba5, 0x11d0, 0x82, 0x12, 0x00, 0xc0, 0x4f, 0xc3, 0x2c, 0x45);
 const uint8_t MSPID_PrimaryAudio_[16] =
     IID_BYTES(0xa35ff56b, 0x9fda, 0x11d0, 0x8f, 0xdf, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0x9d);
+const uint8_t MSPID_PrimaryVideo_[16] =
+    IID_BYTES(0xa35ff56a, 0x9fda, 0x11d0, 0x8f, 0xdf, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0x9d);
+const uint8_t IID_IDirectDrawMediaStream_[16] =
+    IID_BYTES(0xf4104fce, 0x9a70, 0x11d0, 0x8f, 0xde, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0x9d);
+const uint8_t IID_IDirectDrawStreamSample_[16] =
+    IID_BYTES(0xf4104fcf, 0x9a70, 0x11d0, 0x8f, 0xde, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0x9d);
 // The quartz interfaces share {xxxxxxxx-0ad4-11ce-b03a-0020af0ba770}.
 const uint8_t IID_IFilterGraph_[16] =
     IID_BYTES(0x56a8687f, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
@@ -297,6 +313,9 @@ std::string read_wide(uint32_t a) {
 bool is_primary_audio(uint32_t mspid) {
     return mspid && gm_valid(mspid, 16) && memcmp(gm_ptr(mspid), MSPID_PrimaryAudio_, 16) == 0;
 }
+bool is_primary_video(uint32_t mspid) {
+    return mspid && gm_valid(mspid, 16) && memcmp(gm_ptr(mspid), MSPID_PrimaryVideo_, 16) == 0;
+}
 
 void write_u64(uint32_t at, uint64_t v) {
     if (at && gm_valid(at, 8)) {
@@ -332,6 +351,22 @@ ComObj *media_stream_of(ComObj *mm) {
     ms->dsh_owner = mm->id;
     mm->dsh_stream = ms->id;
     return ms;
+}
+
+// The video media stream a multimedia stream carries, made on first need.
+ComObj *video_stream_of(ComObj *mm) {
+    if (mm->dsh_video) {
+        ComObj *vs = com_get(mm->dsh_video);
+        if (vs && vs->alive)
+            return vs;
+    }
+    ComObj *vs = com_new(K_MEDIASTREAM);
+    if (!vs)
+        return nullptr;
+    vs->dsh_owner = mm->id;
+    vs->dsh_is_video = true;
+    mm->dsh_video = vs->id;
+    return vs;
 }
 
 // The graph a multimedia stream plays through, made on first need.
@@ -567,6 +602,104 @@ void release_playback(Source &s) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// A film: the state behind a multimedia stream with a video stream, keyed by
+// the K_MMSTREAM object id like Source. The file is decoded with FFmpeg; its
+// clock is the host's, started when the stream is set running, and each
+// sample Update shows the frame due by then. The soundtrack plays on a host
+// channel of its own, the "default renderer" the audio stream asked for.
+// ---------------------------------------------------------------------------
+struct Film {
+    std::unique_ptr<mf::Media> media;
+    std::string name;   // the guest path, for the log
+    uint32_t ddraw = 0; // the DirectDraw object AddMediaStream named
+    bool running = false, done = false;
+    double clock0 = 0, position = 0; // seconds: host time at the start; where a stop left it
+    mf::VideoFrame next;
+    bool have_next = false;
+    uint64_t shown = 0, skipped = 0;
+    int32_t channel = -1;
+    bool audio_started = false;
+};
+
+std::map<uint32_t, Film> &films() {
+    static auto *m = new std::map<uint32_t, Film>();
+    return *m;
+}
+
+// The stream's film when one is open, else null.
+Film *film_of(const ComObj *mm) {
+    if (!mm)
+        return nullptr;
+    auto it = films().find(mm->id);
+    return it != films().end() && it->second.media ? &it->second : nullptr;
+}
+
+double film_now() {
+    using clock = std::chrono::steady_clock;
+    static const clock::time_point t0 = clock::now();
+    return std::chrono::duration<double>(clock::now() - t0).count();
+}
+
+void film_audio_stop(Film &f) {
+    if (f.channel >= 0) {
+        host_audio_stop(f.channel);
+        dx_free_audio_channel(f.channel);
+        f.channel = -1;
+    }
+    f.audio_started = false;
+}
+
+void film_close(Film &f) {
+    if (f.media)
+        LOGV("dshow: film %s closed: %llu frames shown, %llu skipped", f.name.c_str(),
+             (unsigned long long)f.shown, (unsigned long long)f.skipped);
+    film_audio_stop(f);
+    f.media.reset();
+    f.running = f.done = f.have_next = false;
+    f.position = 0;
+}
+
+// Hands the host the soundtrack decoded so far, a second ahead at most.
+void film_feed_audio(Film &f) {
+    if (!f.media->has_audio())
+        return;
+    const uint32_t ahead = (uint32_t)f.media->audio_rate() * f.media->audio_channels() * 2;
+    if (f.audio_started && host_audio_queued_bytes(f.channel) >= ahead)
+        return;
+    std::vector<int16_t> pcm = f.media->take_audio();
+    if (pcm.empty())
+        return;
+    if (!f.audio_started) {
+        if (f.channel < 0)
+            f.channel = dx_alloc_audio_channel();
+        if (f.channel < 0)
+            return;
+        HostAudioPlay p{};
+        p.channel = f.channel;
+        p.pcm = pcm.data();
+        p.bytes = (uint32_t)pcm.size() * 2;
+        p.sample_rate = f.media->audio_rate();
+        p.channels = f.media->audio_channels();
+        p.bits = 16;
+        host_audio_play(&p);
+        f.audio_started = host_audio_stream(f.channel) >= 0;
+    } else {
+        host_audio_queue(f.channel, pcm.data(), (uint32_t)pcm.size() * 2);
+    }
+}
+
+void film_run(Film &f, bool run) {
+    if (run && !f.running) {
+        f.running = true;
+        f.clock0 = film_now() - f.position;
+    } else if (!run && f.running) {
+        f.running = false;
+        f.position = film_now() - f.clock0;
+        film_audio_stop(f);
+    }
+}
+
 // ===========================================================================
 // IAMMultiMediaStream
 // ===========================================================================
@@ -593,6 +726,10 @@ void MM_GetMediaStream(X86 *c) {
     }
     if (out && gm_valid(out, 4))
         wr32(out, 0);
+    if (is_primary_video(mspid) && mm->dsh_video) {
+        out_view(c, out, video_stream_of(mm), IF_MEDIASTREAM);
+        return;
+    }
     if (!is_primary_audio(mspid) || !mm->dsh_stream) {
         com_ret(c, MS_E_NOSTREAM);
         return;
@@ -634,6 +771,8 @@ void MM_SetState(X86 *c) {
         return;
     }
     mm->dsh_state = arg(c, 1) ? STREAMSTATE_RUN : 0;
+    if (Film *f = film_of(mm))
+        film_run(*f, mm->dsh_state == STREAMSTATE_RUN);
     com_ret(c, S_OK);
 }
 
@@ -721,9 +860,10 @@ void MM_GetFilterGraph(X86 *c) {
 DX_STUB(MM_GetFilter, E_NOTIMPL)
 
 // AddMediaStream(pStreamObject, pPurposeId, dwFlags, ppNewStream): the primary
-// audio stream is the one this module carries. A renderer object or the
-// default renderer flag changes nothing: the graph plays through the host
-// either way.
+// audio stream, and the primary video stream into DirectDraw surfaces. For
+// audio, a renderer object or the default renderer flag changes nothing: the
+// graph plays through the host either way. For video, the stream object is
+// the DirectDraw object its samples' surfaces are made with.
 void MM_AddMediaStream(X86 *c) {
     ComObj *mm = com_this_arg(c, IF_MMSTREAM);
     uint32_t mspid = arg(c, 2), out = arg(c, 4);
@@ -737,8 +877,28 @@ void MM_AddMediaStream(X86 *c) {
         com_ret(c, MS_E_NOTINIT);
         return;
     }
+    if (is_primary_video(mspid)) {
+        ComObj *dd = arg(c, 1) ? com_this(arg(c, 1)) : nullptr;
+        if (dd && dd->kind != K_DDRAW) {
+            log_once("dshow.videoobj", "dshow: a video stream's object is not a DirectDraw "
+                                       "object; its samples need one of their own");
+            dd = nullptr;
+        }
+        ComObj *vs = video_stream_of(mm);
+        if (!vs) {
+            com_ret(c, E_OUTOFMEMORY);
+            return;
+        }
+        films()[mm->id].ddraw = dd ? dd->id : 0;
+        if (out)
+            out_view(c, out, vs, IF_MEDIASTREAM);
+        else
+            com_ret(c, S_OK);
+        return;
+    }
     if (!is_primary_audio(mspid)) {
-        log_once("dshow.purpose", "dshow: only the primary audio stream is served here");
+        log_once("dshow.purpose",
+                 "dshow: only the primary audio and video streams are served here");
         com_ret(c, MS_E_PURPOSEID);
         return;
     }
@@ -772,6 +932,32 @@ void MM_OpenFile(X86 *c) {
     }
     std::string guest = read_wide(path);
     std::string host = win32_host_path(guest, false);
+    if (mm->dsh_video) {
+        // A film: streamed from FFmpeg, its soundtrack included.
+        Film &f = films()[mm->id];
+        film_close(f);
+        f.media = std::make_unique<mf::Media>();
+        std::string why;
+        if (host.empty() || !f.media->open(host, &why) || !f.media->has_video()) {
+            f.media.reset();
+            bool exists = false;
+            if (FILE *fh = host.empty() ? nullptr : fopen(host.c_str(), "rb")) {
+                exists = true;
+                fclose(fh);
+            }
+            LOGW("dshow: OpenFile(%s): %s", guest.c_str(),
+                 !exists       ? "no such file"
+                 : why.empty() ? "no video stream"
+                               : why.c_str());
+            com_ret(c, exists ? MS_E_INCOMPATIBLE : HRESULT_FILE_NOT_FOUND);
+            return;
+        }
+        f.name = guest;
+        LOGV("dshow: OpenFile(%s): a %dx%d film, %s", guest.c_str(), f.media->width(),
+             f.media->height(), f.media->has_audio() ? "with sound" : "silent");
+        com_ret(c, S_OK);
+        return;
+    }
     Source &s = source_for(mm);
     stop_playback(s);
     s.loaded = false;
@@ -843,7 +1029,7 @@ void MS_GetInformation(X86 *c) {
         return;
     }
     if (purpose && gm_valid(purpose, 16))
-        memcpy(gm_ptr(purpose), MSPID_PrimaryAudio_, 16);
+        memcpy(gm_ptr(purpose), ms->dsh_is_video ? MSPID_PrimaryVideo_ : MSPID_PrimaryAudio_, 16);
     if (type && gm_valid(type, 4))
         wr32(type, STREAMTYPE_READ);
     com_ret(c, S_OK);
@@ -1176,6 +1362,355 @@ const ComMethod g_streamsample[] = {
     {"Update", 5, SP_Update},
     {"CompletionStatus", 3, SP_CompletionStatus},
     {"GetAudioData", 2, SP_GetAudioData},
+};
+
+// ===========================================================================
+// IDirectDrawMediaStream: the video stream of a film
+// ===========================================================================
+ComObj *this_video_stream(X86 *c) {
+    ComObj *vs = com_this_arg(c, IF_DDMEDIASTREAM);
+    return vs && vs->dsh_is_video ? vs : nullptr;
+}
+
+// GetFormat(pDDSDCurrent, ppDirectDrawPalette, pDDSDDesired, pdwFlags): the
+// film's size; its frames are converted to whatever surface they land in.
+void DMS_GetFormat(X86 *c) {
+    ComObj *vs = this_video_stream(c);
+    Film *f = film_of(owner_of(vs));
+    if (!vs) {
+        com_ret(c, E_FAIL);
+        return;
+    }
+    if (!f) {
+        com_ret(c, MS_E_NOSTREAM);
+        return;
+    }
+    for (int i : {1, 3}) {
+        uint32_t desc = arg(c, i);
+        if (!desc || !gm_valid(desc, DDSD_SIZE))
+            continue;
+        memset(gm_ptr(desc), 0, DDSD_SIZE);
+        wr32(desc + DDSD_OFF_dwSize, DDSD_SIZE);
+        wr32(desc + DDSD_OFF_dwFlags, DDSD_WIDTH | DDSD_HEIGHT);
+        wr32(desc + DDSD_OFF_dwWidth, (uint32_t)f->media->width());
+        wr32(desc + DDSD_OFF_dwHeight, (uint32_t)f->media->height());
+    }
+    if (arg(c, 2) && gm_valid(arg(c, 2), 4))
+        wr32(arg(c, 2), 0);
+    if (arg(c, 4) && gm_valid(arg(c, 4), 4))
+        wr32(arg(c, 4), 0);
+    com_ret(c, S_OK);
+}
+
+DX_STUB(DMS_SetFormat, S_OK)
+
+void DMS_GetDirectDraw(X86 *c) {
+    ComObj *vs = this_video_stream(c);
+    ComObj *mm = owner_of(vs);
+    uint32_t out = arg(c, 1);
+    auto it = mm ? films().find(mm->id) : films().end();
+    ComObj *dd = it != films().end() && it->second.ddraw ? com_get(it->second.ddraw) : nullptr;
+    if (out && gm_valid(out, 4))
+        wr32(out, 0);
+    if (!dd || !dd->alive) {
+        com_ret(c, vs ? S_OK : E_FAIL); // no DirectDraw object yet: NULL, as the SDK says
+        return;
+    }
+    out_view(c, out, dd, IF_DIRECTDRAW);
+}
+
+void DMS_SetDirectDraw(X86 *c) {
+    ComObj *vs = this_video_stream(c);
+    ComObj *mm = owner_of(vs);
+    ComObj *dd = arg(c, 1) ? com_this(arg(c, 1)) : nullptr;
+    if (!mm || (dd && dd->kind != K_DDRAW)) {
+        com_ret(c, mm ? E_INVALIDARG : E_FAIL);
+        return;
+    }
+    films()[mm->id].ddraw = dd ? dd->id : 0;
+    com_ret(c, S_OK);
+}
+
+// Each sample's source rectangle: left, top, right, bottom.
+std::map<uint32_t, std::array<int32_t, 4>> &sample_rects() {
+    static auto *m = new std::map<uint32_t, std::array<int32_t, 4>>();
+    return *m;
+}
+
+// CreateSample(pSurface, pRect, dwFlags, ppSample): a sample over the guest's
+// surface, or, with none, over an off-screen surface the size of the film in
+// the display's format, made with the stream's DirectDraw object.
+void DMS_CreateSample(X86 *c) {
+    ComObj *vs = this_video_stream(c);
+    ComObj *mm = owner_of(vs);
+    uint32_t psurf = arg(c, 1), prect = arg(c, 2), out = arg(c, 4);
+    if (out && gm_valid(out, 4))
+        wr32(out, 0);
+    if (!vs || !mm) {
+        com_ret(c, E_FAIL);
+        return;
+    }
+    if (!out || !gm_valid(out, 4)) {
+        com_ret(c, E_POINTER);
+        return;
+    }
+    ComObj *surface = nullptr;
+    if (psurf) {
+        surface = com_this(psurf);
+        if (!surface || surface->kind != K_SURFACE) {
+            com_ret(c, E_INVALIDARG);
+            return;
+        }
+        com_addref(surface);
+    } else {
+        Film *f = film_of(mm);
+        ComObj *dd = f && f->ddraw ? com_get(f->ddraw) : nullptr;
+        if (!f || !dd || !dd->alive) {
+            LOGW("dshow: CreateSample with no surface needs an open film and a DirectDraw object");
+            com_ret(c, f ? E_FAIL : MS_E_NOSTREAM);
+            return;
+        }
+        surface =
+            ddraw_create_offscreen(dd, (uint32_t)f->media->width(), (uint32_t)f->media->height());
+        if (!surface) {
+            com_ret(c, E_OUTOFMEMORY);
+            return;
+        }
+    }
+    ComObj *sp = com_new(K_STREAMSAMPLE);
+    if (!sp) {
+        com_release(surface);
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    sp->dsh_owner = vs->id;
+    sp->dsh_data = surface->id; // the sample's reference, released with it
+    com_addref(vs);
+    std::array<int32_t, 4> r = {0, 0, (int32_t)surface->width, (int32_t)surface->height};
+    if (prect && gm_valid(prect, 16))
+        for (int i = 0; i < 4; ++i)
+            r[i] = (int32_t)rd32(prect + 4 * i);
+    sample_rects()[sp->id] = r;
+    uint32_t v = com_view(sp, IF_DDSTREAMSAMPLE);
+    if (!v) {
+        com_release(sp);
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    wr32(out, v);
+    com_ret(c, S_OK);
+}
+
+// GetTimePerFrame: the decoder reports no frame rate, so the 15 fps the era's
+// films were made at stands in; nothing paces itself by this.
+void DMS_GetTimePerFrame(X86 *c) {
+    if (!this_video_stream(c)) {
+        com_ret(c, E_FAIL);
+        return;
+    }
+    write_u64(arg(c, 1), 10000000ull / 15);
+    com_ret(c, S_OK);
+}
+
+const ComMethod g_ddmediastream[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"GetMultiMediaStream", 2, MS_GetMultiMediaStream},
+    {"GetInformation", 3, MS_GetInformation},
+    {"SetSameFormat", 3, MS_SetSameFormat},
+    {"AllocateSample", 3, MS_AllocateSample},
+    {"CreateSharedSample", 4, MS_CreateSharedSample},
+    {"SendEndOfStream", 2, MS_SendEndOfStream},
+    {"GetFormat", 5, DMS_GetFormat},
+    {"SetFormat", 3, DMS_SetFormat},
+    {"GetDirectDraw", 2, DMS_GetDirectDraw},
+    {"SetDirectDraw", 2, DMS_SetDirectDraw},
+    {"CreateSample", 5, DMS_CreateSample},
+    {"GetTimePerFrame", 2, DMS_GetTimePerFrame},
+};
+
+// ===========================================================================
+// IDirectDrawStreamSample: one frame of the film in a surface
+// ===========================================================================
+// One ARGB frame into the surface, scaled to the sample's rectangle.
+void film_write_frame(ComObj *surface, const std::array<int32_t, 4> &r, const mf::VideoFrame &fr) {
+    const int32_t w = r[2] - r[0], h = r[3] - r[1];
+    if (!surface->pixels || w <= 0 || h <= 0 || fr.width <= 0 || fr.height <= 0 || r[0] < 0 ||
+        r[1] < 0 || r[2] > (int32_t)surface->width || r[3] > (int32_t)surface->height)
+        return;
+    const uint32_t bpp = surface->bpp;
+    if (bpp != 16 && bpp != 24 && bpp != 32) {
+        log_once("dshow.filmbpp", "dshow: a film frame cannot be written to a %u-bit surface", bpp);
+        return;
+    }
+    const bool rgb555 = bpp == 16 && surface->gmask == 0x03e0;
+    ddraw_before_write(surface);
+    uint8_t *base = gm_ptr(surface->pixels);
+    for (int32_t y = 0; y < h; ++y) {
+        const uint32_t *src = fr.argb.data() + (size_t)(y * fr.height / h) * fr.width;
+        uint8_t *row = base + (size_t)(r[1] + y) * surface->pitch + (size_t)r[0] * (bpp / 8);
+        for (int32_t x = 0; x < w; ++x) {
+            const uint32_t p = src[x * fr.width / w];
+            const uint32_t R = (p >> 16) & 0xff, G = (p >> 8) & 0xff, B = p & 0xff;
+            if (bpp == 16) {
+                const uint16_t v = rgb555
+                                       ? (uint16_t)(((R >> 3) << 10) | ((G >> 3) << 5) | (B >> 3))
+                                       : (uint16_t)(((R >> 3) << 11) | ((G >> 2) << 5) | (B >> 3));
+                memcpy(row + 2 * x, &v, 2);
+            } else if (bpp == 24) {
+                row[3 * x] = (uint8_t)B;
+                row[3 * x + 1] = (uint8_t)G;
+                row[3 * x + 2] = (uint8_t)R;
+            } else {
+                const uint32_t v = 0xff000000u | p;
+                memcpy(row + 4 * x, &v, 4);
+            }
+        }
+    }
+    ddraw_after_write(surface);
+}
+
+// Update(dwFlags, hEvent, pfnAPC, dwAPCData): synchronous, as the SDK's
+// samples use it. The surface gets the latest frame due on the film's clock,
+// waiting for the next one when none is due yet; frames that fell behind are
+// skipped. A stream that is not running yet starts with the first Update. At
+// the end the soundtrack is let finish, and then MS_S_ENDOFSTREAM.
+void DSP_Update(X86 *c) {
+    ComObj *sp = com_this_arg(c, IF_DDSTREAMSAMPLE);
+    uint32_t event = arg(c, 2);
+    ComObj *vs = owner_of(sp);
+    ComObj *mm = owner_of(vs);
+    ComObj *surface = sp ? com_get(sp->dsh_data) : nullptr;
+    if (!sp || !vs || !surface || !surface->alive) {
+        com_ret(c, E_FAIL);
+        return;
+    }
+    Film *f = film_of(mm);
+    if (!f) {
+        com_ret(c, MS_E_NOSTREAM);
+        return;
+    }
+    if (!f->running)
+        film_run(*f, true);
+    double t = film_now() - f->clock0;
+    mf::VideoFrame show;
+    bool have = false;
+    for (;;) {
+        if (!f->have_next) {
+            if (f->done || !f->media->next_video(&f->next)) {
+                f->done = true;
+                break;
+            }
+            f->have_next = true;
+        }
+        if (f->next.pts > t)
+            break;
+        if (have)
+            ++f->skipped;
+        show = std::move(f->next);
+        f->have_next = false;
+        have = true;
+    }
+    if (!have && f->have_next) {
+        const double wait = f->next.pts - t;
+        if (wait > 0)
+            guest_sleep_ms((uint32_t)(wait * 1000.0) + 1);
+        show = std::move(f->next);
+        f->have_next = false;
+        have = true;
+    }
+    film_feed_audio(*f);
+    if (!have) {
+        // The pictures are over; the sound may not be.
+        if (f->audio_started && host_audio_queued_bytes(f->channel)) {
+            guest_sleep_ms(20);
+            com_ret(c, S_OK);
+            return;
+        }
+        com_ret(c, MS_S_ENDOFSTREAM);
+        return;
+    }
+    film_write_frame(surface, sample_rects()[sp->id], show);
+    ++f->shown;
+    if (event && !win32_signal_event(event, false))
+        log_once("dshow.event", "dshow: Update's hEvent %08x is not an event", event);
+    com_ret(c, S_OK);
+}
+
+void DSP_GetMediaStream(X86 *c) {
+    ComObj *sp = com_this_arg(c, IF_DDSTREAMSAMPLE);
+    ComObj *vs = owner_of(sp);
+    if (!vs) {
+        com_ret(c, E_FAIL);
+        return;
+    }
+    out_view(c, arg(c, 1), vs, IF_MEDIASTREAM);
+}
+
+void DSP_GetSampleTimes(X86 *c) {
+    ComObj *sp = com_this_arg(c, IF_DDSTREAMSAMPLE);
+    Film *f = film_of(owner_of(owner_of(sp)));
+    if (!sp) {
+        com_ret(c, E_FAIL);
+        return;
+    }
+    const uint64_t now = f && f->running ? (uint64_t)((film_now() - f->clock0) * 1e7) : 0;
+    write_u64(arg(c, 1), now);
+    write_u64(arg(c, 2), now);
+    write_u64(arg(c, 3), now);
+    com_ret(c, S_OK);
+}
+
+void DSP_CompletionStatus(X86 *c) {
+    com_ret(c, com_this_arg(c, IF_DDSTREAMSAMPLE) ? S_OK : E_FAIL);
+}
+
+// GetSurface(ppDirectDrawSurface, pRect)
+void DSP_GetSurface(X86 *c) {
+    ComObj *sp = com_this_arg(c, IF_DDSTREAMSAMPLE);
+    ComObj *surface = sp ? com_get(sp->dsh_data) : nullptr;
+    uint32_t out = arg(c, 1), prect = arg(c, 2);
+    if (!surface || !surface->alive) {
+        com_ret(c, E_FAIL);
+        return;
+    }
+    if (prect && gm_valid(prect, 16)) {
+        const auto &r = sample_rects()[sp->id];
+        for (int i = 0; i < 4; ++i)
+            wr32(prect + 4 * i, (uint32_t)r[i]);
+    }
+    if (!out) {
+        com_ret(c, S_OK);
+        return;
+    }
+    out_view(c, out, surface, IF_DDSURFACE);
+}
+
+void DSP_SetRect(X86 *c) {
+    ComObj *sp = com_this_arg(c, IF_DDSTREAMSAMPLE);
+    uint32_t prect = arg(c, 1);
+    if (!sp || !prect || !gm_valid(prect, 16)) {
+        com_ret(c, sp ? E_POINTER : E_FAIL);
+        return;
+    }
+    auto &r = sample_rects()[sp->id];
+    for (int i = 0; i < 4; ++i)
+        r[i] = (int32_t)rd32(prect + 4 * i);
+    com_ret(c, S_OK);
+}
+
+const ComMethod g_ddstreamsample[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"GetMediaStream", 2, DSP_GetMediaStream},
+    {"GetSampleTimes", 4, DSP_GetSampleTimes},
+    {"SetSampleTimes", 3, SP_SetSampleTimes},
+    {"Update", 5, DSP_Update},
+    {"CompletionStatus", 3, DSP_CompletionStatus},
+    {"GetSurface", 3, DSP_GetSurface},
+    {"SetRect", 2, DSP_SetRect},
 };
 
 // ===========================================================================
@@ -1901,8 +2436,13 @@ void mmstream_destroy(ComObj *mm) {
         release_playback(it->second);
         sources().erase(it);
     }
-    uint32_t children[2] = {mm->dsh_stream, mm->dsh_graph};
-    mm->dsh_stream = mm->dsh_graph = 0;
+    auto fi = films().find(mm->id);
+    if (fi != films().end()) {
+        film_close(fi->second);
+        films().erase(fi);
+    }
+    uint32_t children[3] = {mm->dsh_stream, mm->dsh_graph, mm->dsh_video};
+    mm->dsh_stream = mm->dsh_graph = mm->dsh_video = 0;
     for (uint32_t id : children) {
         ComObj *o = id ? com_get(id) : nullptr;
         if (o && o->alive) {
@@ -1913,6 +2453,7 @@ void mmstream_destroy(ComObj *mm) {
 }
 
 void sample_destroy(ComObj *sp) {
+    sample_rects().erase(sp->id);
     ComObj *ms = com_get(sp->dsh_owner);
     ComObj *ad = com_get(sp->dsh_data);
     sp->dsh_owner = sp->dsh_data = 0;
@@ -1962,6 +2503,10 @@ void dshow_register() {
                std::size(g_mediaposition));
     com_define(IF_ENUMFILTERS, "QUARTZ.dll", "IEnumFilters", g_enumfilters,
                std::size(g_enumfilters));
+    com_define(IF_DDMEDIASTREAM, "AMSTREAM.dll", "IDirectDrawMediaStream", g_ddmediastream,
+               std::size(g_ddmediastream));
+    com_define(IF_DDSTREAMSAMPLE, "AMSTREAM.dll", "IDirectDrawStreamSample", g_ddstreamsample,
+               std::size(g_ddstreamsample));
 
     com_bind(IF_MMSTREAM, K_MMSTREAM);
     com_bind(IF_MEDIASTREAM, K_MEDIASTREAM);
@@ -1975,6 +2520,8 @@ void dshow_register() {
     com_bind(IF_BASICAUDIO, K_GRAPH);
     com_bind(IF_MEDIAPOSITION, K_GRAPH);
     com_bind(IF_ENUMFILTERS, K_ENUMFILTERS);
+    com_bind(IF_DDMEDIASTREAM, K_MEDIASTREAM);
+    com_bind(IF_DDSTREAMSAMPLE, K_STREAMSAMPLE);
 
     com_register_iid(IF_MMSTREAM, IID_IAMMultiMediaStream_);
     com_register_iid(IF_MMSTREAM, IID_IMultiMediaStream_);
@@ -1993,6 +2540,8 @@ void dshow_register() {
     com_register_iid(IF_BASICAUDIO, IID_IBasicAudio_);
     com_register_iid(IF_MEDIAPOSITION, IID_IMediaPosition_);
     com_register_iid(IF_ENUMFILTERS, IID_IEnumFilters_);
+    com_register_iid(IF_DDMEDIASTREAM, IID_IDirectDrawMediaStream_);
+    com_register_iid(IF_DDSTREAMSAMPLE, IID_IDirectDrawStreamSample_);
 
     com_set_destructor(K_MMSTREAM, mmstream_destroy);
     com_set_destructor(K_STREAMSAMPLE, sample_destroy);
