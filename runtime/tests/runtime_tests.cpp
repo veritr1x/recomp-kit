@@ -1474,7 +1474,11 @@ static void test_boot_shims(X86 *c) {
     os_setenv("RECOMP_GUEST_ARGS", "-debugout -nointro");
     win32_reset_command_line_for_test();
     std::string cmdline = gm_str(call_import(c, "KERNEL32.dll", "GetCommandLineA", {}));
-    check(cmdline == std::string(RECOMP_GUEST_ROOT "\\" RECOMP_EXECUTABLE) + " -debugout -nointro",
+    // A path with a space is quoted, as Windows writes it ("C:\Program Files\...").
+    std::string exe_path = RECOMP_GUEST_ROOT "\\" RECOMP_EXECUTABLE;
+    if (exe_path.find(' ') != std::string::npos)
+        exe_path = "\"" + exe_path + "\"";
+    check(cmdline == exe_path + " -debugout -nointro",
           "GetCommandLineA appends RECOMP_GUEST_ARGS: \"%s\"", cmdline.c_str());
     os_unsetenv("RECOMP_GUEST_ARGS");
     win32_reset_command_line_for_test();
@@ -2112,8 +2116,11 @@ static void test_native_draw_waits(X86 *c) {
     section("native cap replaces both original draw waits without changing simulation time");
     // These are synthetic shim calls, so even unused configured sites can
     // exercise the clock hook without executing the image's draw loop.
+    // A game with no frame clock names its call sites 0: the hook
+    // can never see them, so there is nothing to replace.
     if (!gm_valid(RECOMP_HOOK_FRAME_CLOCK_WAIT_DEADLINE, 4) ||
-        !gm_valid(RECOMP_HOOK_FRAME_CLOCK_CLAMP_DEADLINE, 4)) {
+        !gm_valid(RECOMP_HOOK_FRAME_CLOCK_CLAMP_DEADLINE, 4) || !RECOMP_HOOK_FRAME_CLOCK_BEGIN ||
+        !RECOMP_HOOK_FRAME_CLOCK_WAIT || !RECOMP_HOOK_FRAME_CLOCK_WAIT_CLAMP) {
         printf("  [SKIP] frame clock hooks are sentinels for this game\n");
         ++g_skips;
         return;
@@ -4045,6 +4052,9 @@ static void test_undeliverable_calls(X86 *c) {
     c->r[R_ESP] = esp0;
 }
 
+// Unknown-arity imports the ABI test creates on purpose (abi-test.dll).
+static uint32_t g_abi_fixture_unknown = 0;
+
 static void test_startup_apis(X86 *c) {
     section("startup API calling conventions and failures");
     check(call_import(c, "KERNEL32.dll", "GetSystemDefaultLCID", {}) == 0x409,
@@ -4079,7 +4089,8 @@ static void test_startup_apis(X86 *c) {
     }
     for (const char *name : {"_bad@3", "_bad@", "_bad@8x", "_bad@99999999999", "@fast@8"}) {
         uint32_t tramp = imports_alloc_trampoline("abi-test.dll", name, nullptr, ARGC_UNKNOWN);
-        check(imports_argc(tramp) == ARGC_UNKNOWN, "reject ambiguous decoration: %s", name);
+        if (check(imports_argc(tramp) == ARGC_UNKNOWN, "reject ambiguous decoration: %s", name))
+            ++g_abi_fixture_unknown;
     }
     uint32_t cdecl = imports_alloc_trampoline("abi-test.dll", "_explicit@8", nullptr, ARGC_CDECL);
     check(imports_argc(cdecl) == ARGC_CDECL, "explicit signature overrides decorated spelling");
@@ -4245,6 +4256,8 @@ static void test_import_coverage(X86 *c) {
     uint32_t impl = 0, log_only = 0, unknown = 0;
     imports_coverage(&impl, &log_only, &unknown);
     check(impl + log_only == imports_count(), "%u implemented, %u logging-only", impl, log_only);
+    // The ABI test's deliberately ambiguous fixtures are unknown by design.
+    unknown -= std::min(unknown, g_abi_fixture_unknown);
     check(unknown == 0, "%u imports have an unknown argument count", unknown);
     if (unknown) {
         // Reuse the runtime's classification rather than duplicating its shim
@@ -4263,6 +4276,8 @@ static void test_import_coverage(X86 *c) {
                 } else if (names) {
                     if (line[0] != ' ')
                         break;
+                    if (strstr(line, "abi-test.dll!"))
+                        continue;
                     if (printed++ < 40)
                         fputs(line, stdout);
                 }
@@ -4501,9 +4516,9 @@ static void test_mod_seams(X86 *c) {
               win32_host_path("data\\shared.txt").find(win32_game_dir()) == 0,
           "with no resolver the shim resolves in the game directory as before");
 
-    // With no resolver installed, a rename or a copy to a filename that does
-    // not exist yet has to keep working: that is the ordinary case, and the
-    // seam is not allowed to change it. Both go through the game directory.
+    // With no resolver installed there is no writable overlay, so a copy or a
+    // rename is refused rather than written into the game directory (the
+    // runtime's file confinement): the source stays, nothing new appears.
     {
         std::string dir = win32_game_dir();
         std::string src = dir + "/seam-src.tmp";
@@ -4519,17 +4534,19 @@ static void test_mod_seams(X86 *c) {
 
         uint32_t from = put_str("seam-src.tmp");
         uint32_t cto = put_str("seam-copy.tmp");
-        check(call_import(c, "KERNEL32.dll", "CopyFileA", {from, cto, 0}) == 1,
-              "unmodded CopyFileA creates a destination that did not exist");
+        check(call_import(c, "KERNEL32.dll", "CopyFileA", {from, cto, 0}) == 0,
+              "with no overlay CopyFileA is refused");
         OsStat st{};
-        check(os_stat((dir + "/seam-copy.tmp").c_str(), &st) == 0, "and the copy is really there");
+        check(os_stat((dir + "/seam-copy.tmp").c_str(), &st) != 0,
+              "and nothing was written into the game directory");
 
         win32_invalidate_dir_cache();
         uint32_t mto = put_str("seam-moved.tmp");
-        check(call_import(c, "KERNEL32.dll", "MoveFileA", {from, mto}) == 1,
-              "unmodded MoveFileA renames to a destination that did not exist");
-        check(os_stat((dir + "/seam-moved.tmp").c_str(), &st) == 0,
-              "and the renamed file is really there");
+        check(call_import(c, "KERNEL32.dll", "MoveFileA", {from, mto}) == 0,
+              "with no overlay MoveFileA is refused");
+        check(os_stat((dir + "/seam-moved.tmp").c_str(), &st) != 0 &&
+                  os_stat(src.c_str(), &st) == 0,
+              "and the source stays where it was");
 
         os_unlink((dir + "/seam-copy.tmp").c_str());
         os_unlink((dir + "/seam-moved.tmp").c_str());
