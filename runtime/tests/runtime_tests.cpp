@@ -1258,6 +1258,35 @@ static void test_memory_shims_2(X86 *c) {
               "a pinned clock's microseconds are its millisecond, %llu",
               (unsigned long long)pinned);
     }
+    {
+        // Intel's cpuspeed, as some games run it: RDTSC across 1000 ticks
+        // (100 us) of QueryPerformanceCounter must count about 1000 MHz, the
+        // rate the counter really runs at, or a frame-scaled game runs fast.
+        auto qpc = [&] {
+            call_import(c, "KERNEL32.dll", "QueryPerformanceCounter", {li});
+            return rd32(li) | ((uint64_t)rd32(li + 4) << 32);
+        };
+        auto tsc = [&] {
+            recomp_rdtsc(c);
+            return c->r[R_EAX] | ((uint64_t)c->r[R_EDX] << 32);
+        };
+        int good = 0;
+        uint64_t mhz = 0;
+        for (int i = 0; i < 5; ++i) {
+            const uint64_t q0 = qpc();
+            const uint64_t t0 = tsc();
+            uint64_t q1;
+            while ((q1 = qpc()) - q0 < 1000) {
+            }
+            const uint64_t t1 = tsc();
+            mhz = (t1 - t0) * 10ull / (q1 - q0);
+            good += mhz >= 900 && mhz <= 1100;
+        }
+        check(good >= 3, "RDTSC measured against QueryPerformanceCounter runs at 1 GHz, %llu MHz",
+              (unsigned long long)mhz);
+        const uint64_t first = tsc();
+        check(tsc() > first, "RDTSC never repeats a value");
+    }
 
     // The wide environment block must be UTF-16, not ANSI bytes.
     uint32_t wenv = call_import(c, "KERNEL32.dll", "GetEnvironmentStringsW", {});

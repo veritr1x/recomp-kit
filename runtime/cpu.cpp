@@ -354,8 +354,13 @@ void recomp_breakpoint(X86 *c, uint32_t addr) {
     abort();
 }
 
-// A monotonically increasing cycle counter derived from the millisecond clock,
-// so repeated runs see the same ordering.
+// A monotonically increasing 1 GHz cycle counter on the microsecond clock
+// (host_micros, QueryPerformanceCounter's), so repeated runs see the same ordering.
+// Microseconds, not milliseconds: a game that times RDTSC against
+// QueryPerformanceCounter over 100 us to learn the clock speed (Intel's
+// cpuspeed, as some games run it) saw a counter that moved 1000 a read and a
+// million a millisecond, measured 133 MHz, and ran its frame-scaled game
+// 7.5 times too fast. A repeat read moves one cycle, as a real counter would.
 //
 // A guest thread running free (win32.h free run) reads it without the baton, and a host's
 // time source may service the host on a read, which belongs to the baton holder: such a
@@ -365,20 +370,19 @@ void recomp_breakpoint(X86 *c, uint32_t addr) {
 // whichever clock a read took.
 void recomp_rdtsc(X86 *c) {
     static std::atomic<uint64_t> tsc{0};
-    uint64_t from_ms;
+    uint64_t from_us;
     if (RECOMP_UNLIKELY(sched_free_running())) {
-        uint32_t ms;
-        if (!host_millis_quiet(&ms)) {
+        if (!host_micros_quiet(&from_us)) {
             static const uint64_t start_ns = os_monotonic_ns();
-            ms = (uint32_t)((os_monotonic_ns() - start_ns) / 1000000ull);
+            from_us = (os_monotonic_ns() - start_ns) / 1000ull;
         }
-        from_ms = (uint64_t)ms * 1000000ull;
     } else {
-        from_ms = (uint64_t)host_millis() * 1000000ull;
+        from_us = host_micros();
     }
+    const uint64_t from = from_us * 1000ull;
     uint64_t now = tsc.load(std::memory_order_relaxed), next;
     do {
-        next = (from_ms > now ? from_ms : now) + 1000;
+        next = (from > now ? from : now) + 1;
     } while (!tsc.compare_exchange_weak(now, next, std::memory_order_relaxed));
     c->r[R_EAX] = (uint32_t)next;
     c->r[R_EDX] = (uint32_t)(next >> 32);

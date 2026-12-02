@@ -1,4 +1,4 @@
-"""3DNow! and RDPMC: Incoming's code has both beside ordinary x87 code.
+"""3DNow! and RDPMC: games of the late 1990s have both beside ordinary x87 code.
 
 Its renderer carries a 3DNow! path that recomp_cpuid never advertises, so it is
 never run; but FEMMS and the 3DNow! PREFETCH share a function with the x87 path,
