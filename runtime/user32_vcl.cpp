@@ -735,6 +735,17 @@ void ctrl_id(X86 *c) {
     Window *w = find_window(arg(c, 0));
     set_eax(c, w ? w->id : 0);
 }
+// GetDlgItem: the child of `hwnd` whose control ID is `id`, or NULL.
+void dlg_item(X86 *c) {
+    const uint32_t hwnd = arg(c, 0), id = arg(c, 1);
+    uint32_t found = 0;
+    for (const auto &kv : windows())
+        if (hwnd && kv.second.parent == hwnd && kv.second.id == id) {
+            found = kv.first;
+            break;
+        }
+    set_eax(c, found);
+}
 // COLORREF byte order (00BBGGRR), classic system palette, indices 0..29.
 const uint32_t colors[30] = {0xc8c8c8, 0,        0xd1b499, 0xdbcdbf, 0xf0f0f0, 0xffffff,
                              0x646464, 0,        0,        0,        0xb4b4b4, 0xf4f7fc,
@@ -2198,6 +2209,7 @@ const ImportShim shims[] = {
     U("GetLastActivePopup", 1, last_popup),
     U("MessageBeep", 1, yes),
     U("GetDlgCtrlID", 1, ctrl_id),
+    U("GetDlgItem", 2, dlg_item),
     U("TranslateMDISysAccel", 2, zero),
     U("ShowCaret", 1, yes),
     U("HideCaret", 1, yes),
