@@ -5407,6 +5407,15 @@ void find_first_named(X86 *c, const std::string &pattern, bool wide) {
         for (int d = 0; d < k_disc_count; ++d)
             if (d != g_disc)
                 order.push_back(d);
+        // A wildcard listing starts one disc further on each time it is made,
+        // so a game that takes the first disc it finds (an installer that
+        // takes the first subject it lists) reaches every disc
+        // in turn rather than the same one for ever.
+        if (leaf.find_first_of("*?") != std::string::npos && order.size() > 1) {
+            static std::map<std::string, size_t> turns;
+            size_t turn = turns[lower(pattern)]++ % order.size();
+            std::rotate(order.begin(), order.begin() + long(turn), order.end());
+        }
         for (int d : order) {
             std::vector<std::string> comps = on_disc(d, split_path(rel));
             std::string disc_rel;

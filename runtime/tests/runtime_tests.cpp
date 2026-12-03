@@ -4316,6 +4316,25 @@ static int test_resolver(const char *relative, int op, char *out, size_t out_len
     return 1;
 }
 
+// Lists what is really under the read tier, for checks that list the files
+// they made (the CD drive's discs); test_lister's two fixed names stand in
+// for a directory elsewhere.
+static void real_lister(const char *dir, void (*emit)(void *, const char *, const char *),
+                        void *ctx) {
+    struct Walk {
+        std::string host;
+        void (*emit)(void *, const char *, const char *);
+        void *ctx;
+    } walk{g_seam_root + "/read/" + dir, emit, ctx};
+    os_listdir(
+        walk.host.c_str(),
+        [](const char *name, void *user) {
+            Walk *w = (Walk *)user;
+            w->emit(w->ctx, name, (w->host + "/" + name).c_str());
+            return 0;
+        },
+        &walk);
+}
 static void test_lister(const char *dir, void (*emit)(void *, const char *, const char *),
                         void *ctx) {
     std::string host = g_seam_root + "/read/" + dir;
@@ -4478,6 +4497,7 @@ static void test_mod_seams(X86 *c) {
         check(win32_host_path_op("D:\\NOWHERE.TXT", WIN32_FILE_READ).empty(),
               "a file on no disc and not in the install is missing");
         // A listing of the drive sees every disc at once, each name once.
+        win32_set_file_ops(test_resolver, real_lister);
         uint32_t fd = scratch_block(320);
         uint32_t hf =
             call_import(c, "KERNEL32.dll", "FindFirstFileA", {put_str("D:\\MARK.CD?"), fd});
@@ -4490,6 +4510,19 @@ static void test_mod_seams(X86 *c) {
         }
         check(marks.size() == 2 && marks.count("MARK.CD1") && marks.count("MARK.CD2"),
               "a listing of the CD drive sees the files of every disc, each name once");
+        // Each wildcard listing starts one disc further on: a game that takes
+        // the first disc it finds reaches every disc in turn.
+        std::set<std::string> firsts;
+        for (int i = 0; i < 2; ++i) {
+            uint32_t h =
+                call_import(c, "KERNEL32.dll", "FindFirstFileA", {put_str("D:\\MARK.CD?"), fd});
+            if (h != 0xffffffffu) {
+                firsts.insert(gm_str(fd + 44));
+                call_import(c, "KERNEL32.dll", "FindClose", {h});
+            }
+        }
+        check(firsts.size() == 2, "two wildcard listings in a row start on different discs");
+        win32_set_file_ops(test_resolver, test_lister);
     }
 
     // CreateFileA with GENERIC_WRITE and OPEN_EXISTING opens through the READ
