@@ -107,6 +107,9 @@ void display_rect(uint32_t out);
 void alias_ansi(X86 *c, const char *name);
 // Registers the system control classes (STATIC) on first use.
 void ensure_system_classes();
+// A menu from the module's resources by ID (non-zero) or by name, or 0: what
+// LoadMenuA builds, and what a window class names for its top-level windows.
+uint32_t load_menu_resource(uint32_t id, const std::string &name);
 } // namespace user32
 void user32_wide_register();
 

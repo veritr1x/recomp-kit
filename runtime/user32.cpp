@@ -332,6 +332,9 @@ void create_window_body(X86 *c, bool wide) {
     win.parent = style & 0x40000000u ? arg(c, 8) : 0;
     win.owner = win.parent ? 0 : arg(c, 8);
     win.menu = win.parent ? 0 : arg(c, 9);
+    // A top-level window created without a menu gets its class's, as on Windows.
+    if (!win.parent && !win.menu && (ci->second.menu_id || !ci->second.menu.empty()))
+        win.menu = load_menu_resource(ci->second.menu_id, ci->second.menu);
     win.id = win.parent ? arg(c, 9) : 0;
     win.enabled = !(style & 0x08000000u);
     win.thread = guest_current_thread_id();

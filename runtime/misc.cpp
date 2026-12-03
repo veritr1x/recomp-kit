@@ -1368,6 +1368,10 @@ void m_timeGetDevCaps(X86 *c) {
     set_eax(c, 0);
 }
 
+void m_mci_no_device(X86 *c) {
+    set_eax(c, 275); // MCIERR_INVALID_DEVICE_NAME
+}
+
 void m_timeBeginPeriod(X86 *c) {
     set_eax(c, 0);
 }
@@ -2393,6 +2397,9 @@ const ImportShim g_misc_shims[] = {
     {"DINPUT8.dll", "DirectInput8Create", 5, nullptr},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
     {"DSOUND.dll", "ord6", 3, nullptr}, // DirectSoundCaptureCreate
+    // No MCI devices yet: a command string is answered with no device, so a
+    // game that plays its MIDI music through MCI goes on silently.
+    {"WINMM.dll", "mciSendStringA", 4, m_mci_no_device},
     // Wave in and out: the audio task owns the behaviour; these keep the
     // stack balanced until it lands.
     {"WINMM.dll", "waveOutGetNumDevs", 0, nullptr},

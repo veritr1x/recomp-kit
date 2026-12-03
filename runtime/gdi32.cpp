@@ -310,8 +310,59 @@ bool gdi_focus_rect(uint32_t dc, int32_t l, int32_t t, int32_t r, int32_t b) {
     return true;
 }
 
+// Expand BI_RLE8 (8 bpp) or BI_RLE4 (4 bpp) pixel data at `src` (`size`
+// bytes) into uncompressed bottom-up rows of `stride` bytes. Pixels a run
+// skips (end of line, delta) stay index 0. False when the data runs out
+// before its end-of-bitmap mark or writes outside the image.
+static bool expand_rle(uint32_t src, uint32_t size, bool rle4, int32_t width, uint32_t rows,
+                       uint32_t stride, std::vector<uint8_t> *out) {
+    out->assign(size_t(stride) * rows, 0);
+    uint32_t i = 0, x = 0, y = 0;
+    auto put = [&](uint32_t value) {
+        if (y >= rows || x >= uint32_t(width))
+            return;
+        uint8_t *row = out->data() + size_t(y) * stride;
+        if (rle4)
+            row[x / 2] |= uint8_t((x & 1) ? (value & 15) : (value & 15) << 4);
+        else
+            row[x] = uint8_t(value);
+        ++x;
+    };
+    while (i + 1 < size) {
+        uint32_t count = g_mem[src + i], value = g_mem[src + i + 1];
+        i += 2;
+        if (count) { // an encoded run
+            for (uint32_t k = 0; k < count; ++k)
+                put(rle4 ? ((k & 1) ? value : value >> 4) : value);
+            continue;
+        }
+        if (value == 0) { // end of line
+            x = 0;
+            ++y;
+        } else if (value == 1) { // end of bitmap
+            return true;
+        } else if (value == 2) { // delta
+            if (i + 1 >= size)
+                return false;
+            x += g_mem[src + i];
+            y += g_mem[src + i + 1];
+            i += 2;
+        } else { // an absolute run of `value` pixels, padded to a word
+            uint32_t data = rle4 ? (value + 1) / 2 : value;
+            if (i + data > size)
+                return false;
+            for (uint32_t k = 0; k < value; ++k)
+                put(rle4 ? ((k & 1) ? g_mem[src + i + k / 2] : g_mem[src + i + k / 2] >> 4)
+                         : g_mem[src + i + k]);
+            i += (data + 1) & ~1u;
+        }
+    }
+    return true; // some encoders omit the final end-of-bitmap
+}
+
 // Validate the packed DIB before reading colors or rows. Resources and BMP
-// files share this format; compressed RLE/JPEG/PNG data is not a DIB here.
+// files share this format; RLE8 and RLE4 are expanded first, JPEG/PNG data
+// is not a DIB here.
 bool gdi_decode_image(uint32_t at, uint32_t bytes, GdiImage *image, uint32_t pixel_offset) {
     if (!at || bytes < 40 || !gm_valid(at, bytes))
         return false;
@@ -323,9 +374,11 @@ bool gdi_decode_image(uint32_t at, uint32_t bytes, GdiImage *image, uint32_t pix
     d.height = int32_t(rd32(at + 8));
     d.bpp = rd16(at + 14);
     d.compression = rd32(at + 16);
+    const bool rle = (d.compression == 1 && d.bpp == 8) || (d.compression == 2 && d.bpp == 4);
     if (d.width <= 0 || !d.height ||
         !(d.bpp == 1 || d.bpp == 4 || d.bpp == 8 || d.bpp == 16 || d.bpp == 24 || d.bpp == 32) ||
-        !(d.compression == 0 || (d.compression == 3 && (d.bpp == 16 || d.bpp == 32))))
+        !(d.compression == 0 || rle || (d.compression == 3 && (d.bpp == 16 || d.bpp == 32))) ||
+        (rle && d.height < 0))
         return false;
     uint64_t rows = d.height < 0 ? -int64_t(d.height) : d.height;
     uint64_t stride = ((uint64_t(d.width) * d.bpp + 31) / 32) * 4;
@@ -353,6 +406,25 @@ bool gdi_decode_image(uint32_t at, uint32_t bytes, GdiImage *image, uint32_t pix
         if (pixel_offset < offset)
             return false;
         offset = pixel_offset;
+    }
+    if (rle) {
+        if (offset >= bytes || stride * rows > GUEST_SIZE / 4)
+            return false;
+        std::vector<uint8_t> pixels;
+        if (!expand_rle(at + uint32_t(offset), bytes - uint32_t(offset), d.bpp == 4, d.width,
+                        uint32_t(rows), uint32_t(stride), &pixels))
+            return false;
+        uint32_t tmp = heap_alloc(uint32_t(pixels.size()), false);
+        if (!tmp)
+            return false;
+        memcpy(g_mem + tmp, pixels.data(), pixels.size());
+        d.compression = 0;
+        d.bits = tmp;
+        d.stride = uint32_t(stride);
+        d.size = uint32_t(pixels.size());
+        bool ok = snapshot_dib(d, image);
+        heap_free(tmp);
+        return ok;
     }
     if (offset + stride * rows > bytes)
         return false;

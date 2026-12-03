@@ -590,7 +590,13 @@ void win32_forget_scrollbars(uint32_t hwnd) {
             ++i;
 }
 namespace {
+// InitCommonControls(Ex): the controls the kit draws need no registration.
+void init_common_controls(X86 *c) {
+    set_eax(c, 1);
+}
 const ImportShim shims[] = {
+    {"COMCTL32.dll", "InitCommonControls", 0, init_common_controls},
+    {"COMCTL32.dll", "InitCommonControlsEx", 1, init_common_controls},
 #define I(name, n) {"COMCTL32.dll", "ImageList_" #name, n, il_##name}
     I(Create, 5),
     I(Add, 3),
