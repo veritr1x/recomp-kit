@@ -18,6 +18,11 @@ developer_exe = "original/STUB.EXE"
 # Report major.minor[.build]; default 4.10 uses build 2222, 6.1 uses 7601 (SP1).
 windows_version = "4.10"
 
+[setup]
+# A three-disc game in drive D:, for the runtime's disc tests.
+cd_drives = ["D"]
+discs = ["discs/one", "discs/two", "discs/three"]
+
 [translate]
 # Function-start scan alignment; 16 is the default, compilers may use less.
 function_alignment = 16

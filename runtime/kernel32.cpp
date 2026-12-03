@@ -423,10 +423,79 @@ static std::string resolve_in_game_dir(const std::vector<std::string> &norm, boo
     return os_path_is_within(g_game_dir.c_str(), host.c_str()) ? host : std::string();
 }
 
+// [setup] discs: a game on several discs, each disc's contents in a folder of
+// its own inside the install. A path on a cd_drives letter reads the disc in
+// the drive first, then the install itself. A file that only other discs hold
+// puts one of them in the drive, as a player does when the game asks for a
+// disc: of several, the one sharing the most file names with the disc already
+// in (its other half: a course spanning two discs whose videos share a
+// name), else the first listed. Nothing is in the drive at start.
+static const char *const k_discs[] = RECOMP_CD_DISCS;
+static const int k_disc_count = int(sizeof k_discs / sizeof k_discs[0]) - 1;
+static int g_disc = -1;
+static std::string host_path_for(const std::vector<std::string> &norm, int op);
+
+static bool on_cd_drive(const std::string &guest_path) {
+    return k_disc_count > 0 && guest_path.size() >= 2 && guest_path[1] == ':' &&
+           strchr(RECOMP_CD_DRIVES, toupper((unsigned char)guest_path[0])) != nullptr;
+}
+static std::vector<std::string> on_disc(int disc, const std::vector<std::string> &norm) {
+    std::vector<std::string> out = split_path(k_discs[disc]);
+    out.insert(out.end(), norm.begin(), norm.end());
+    return out;
+}
+// The lower-case names at the top of a disc, for telling a disc's other half.
+static const std::map<std::string, std::string> *disc_names(int disc) {
+    static std::map<int, std::map<std::string, std::string>> cache;
+    auto it = cache.find(disc);
+    if (it == cache.end()) {
+        std::string host = host_path_for(split_path(k_discs[disc]), WIN32_FILE_READ);
+        it =
+            cache.emplace(disc, host.empty() ? std::map<std::string, std::string>() : listing(host))
+                .first;
+    }
+    return &it->second;
+}
+static int shared_names(int a, int b) {
+    int n = 0;
+    const auto *other = disc_names(b);
+    for (const auto &kv : *disc_names(a))
+        n += other->count(kv.first) ? 1 : 0;
+    return n;
+}
+
 std::string win32_host_path_op(const std::string &guest_path, int op) {
     if (guest_path.empty())
         return std::string();
     std::vector<std::string> norm = normalise_components(guest_path);
+    if (on_cd_drive(guest_path) && (op == WIN32_FILE_READ || op == WIN32_FILE_LIST)) {
+        // Existence is asked as a read: a listing resolves whether or not the
+        // folder is there.
+        if (g_disc >= 0 && !host_path_for(on_disc(g_disc, norm), WIN32_FILE_READ).empty())
+            return host_path_for(on_disc(g_disc, norm), op);
+        if (norm.empty() || !host_path_for(norm, WIN32_FILE_READ).empty())
+            return host_path_for(norm, op);
+        int best = -1, best_score = -1;
+        for (int d = 0; d < k_disc_count; ++d) {
+            if (d == g_disc || host_path_for(on_disc(d, norm), WIN32_FILE_READ).empty())
+                continue;
+            int score = g_disc >= 0 ? shared_names(d, g_disc) : 0;
+            if (score > best_score) {
+                best = d;
+                best_score = score;
+            }
+        }
+        if (best < 0)
+            return host_path_for(norm, op);
+        LOGW("disc: %s is now in drive %c: (for %s)", k_discs[best], RECOMP_CD_DRIVES[0],
+             guest_path.c_str());
+        g_disc = best;
+        return host_path_for(on_disc(best, norm), op);
+    }
+    return host_path_for(norm, op);
+}
+
+static std::string host_path_for(const std::vector<std::string> &norm, int op) {
     if (g_file_resolve) {
         std::string rel = serialise_relative(norm);
         char out[1024];

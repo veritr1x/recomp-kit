@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+import re
 import tempfile
 import unittest
 
@@ -457,7 +458,8 @@ class LoadTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
             (game / "globals.toml").write_text((ROOT / "games/stub/globals.toml").read_text())
-            base = (ROOT / "games/stub/game.toml").read_text()
+            # The stub's own [setup] (its discs) would be a second table below.
+            base = re.sub(r"(?ms)^\[setup\]\n.*?\n\n", "", (ROOT / "games/stub/game.toml").read_text())
             (game / "game.toml").write_text(base)
             header = gen_game_config.render_header(game_config.load(game))
             self.assertIn('#define RECOMP_LAUNCHER_TITLE "Stub Game"', header)

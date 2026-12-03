@@ -4443,6 +4443,42 @@ static void test_mod_seams(X86 *c) {
     check(w == g_seam_root + "/write/data/shared.txt",
           "a write resolves through the write tier, not the read tier");
 
+    // [setup] discs (the stub lists three under discs/ in drive D:). A file on
+    // no disc reads from the install; a file one disc holds puts it in the
+    // drive; of two discs holding a file, the one sharing names with the disc
+    // already in wins; the disc in the drive then answers first.
+    if (RECOMP_CD_DRIVES[0] == 'D') {
+        auto put = [&](const std::string &rel, const char *text) {
+            std::string full = g_seam_root + "/read/" + rel;
+            mkdir_p(full.substr(0, full.rfind('/')));
+            FILE *df = fopen(full.c_str(), "wb");
+            fputs(text, df);
+            fclose(df);
+        };
+        put("ROOT.TXT", "install");
+        put("discs/one/ONLY1.TXT", "one");
+        put("discs/one/SHARED.TXT", "one");
+        put("discs/one/MARK.CD1", "one");
+        put("discs/two/SHARED.TXT", "two");
+        put("discs/two/MARK.CD2", "two");
+        put("discs/three/MARK.CD2", "three");
+        put("discs/three/OTHER.TXT", "three");
+        const std::string read = g_seam_root + "/read/";
+        check(win32_host_path_op("D:\\ROOT.TXT", WIN32_FILE_READ) == read + "ROOT.TXT",
+              "a file on no disc reads from the install");
+        check(win32_host_path_op("D:\\ONLY1.TXT", WIN32_FILE_READ) == read + "discs/one/ONLY1.TXT",
+              "a file only one disc holds puts that disc in the drive");
+        check(win32_host_path_op("D:\\MARK.CD2", WIN32_FILE_READ) == read + "discs/two/MARK.CD2",
+              "of two discs, the one sharing names with the disc in the drive is put in");
+        check(win32_host_path_op("D:\\SHARED.TXT", WIN32_FILE_READ) ==
+                  read + "discs/two/SHARED.TXT",
+              "the disc in the drive answers first");
+        check(win32_host_path_op("C:\\ONLY1.TXT", WIN32_FILE_READ).empty(),
+              "a disc is reached only through the CD drive");
+        check(win32_host_path_op("D:\\NOWHERE.TXT", WIN32_FILE_READ).empty(),
+              "a file on no disc and not in the install is missing");
+    }
+
     // CreateFileA with GENERIC_WRITE and OPEN_EXISTING opens through the READ
     // tier and defers the write classification to the first WriteFile. A game
     // opens its archives read/write and never writes them; classifying the
