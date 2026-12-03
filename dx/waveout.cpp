@@ -33,12 +33,19 @@ struct Wave {
     uint32_t callback = 0, instance = 0;
     std::deque<uint32_t> done;
     // A header written with WHDR_BEGINLOOP and WHDR_ENDLOOP both set and more
-    // than one loop: a ring the guest keeps rewriting behind the play cursor
-    // (Adi 4's sound engine). It plays as a host loop whose samples are copied
-    // again from guest memory at every pump; `laps` counts wraps of the host
-    // position so the reported position keeps growing as Windows' does.
-    uint32_t ring_header = 0, ring_ptr = 0, ring_size = 0, ring_last = 0;
+    // than one loop (a software mixer plays every sound this way, 0xffffffff for "until
+    // reset"). It plays as a host loop whose samples are copied again from
+    // guest memory at every pump, in case the guest rewrites them; `laps`
+    // counts wraps of the host position so the reported position keeps growing
+    // as Windows' does, and after dwLoops laps the header is done.
+    uint32_t ring_header = 0, ring_ptr = 0, ring_size = 0, ring_last = 0, ring_loops = 0;
     uint64_t ring_laps = 0;
+    // Once the host has made the ring a stream (host_audio_stream), its
+    // position is where the stream began plus what it has played since.
+    bool ring_streamed = false;
+    uint32_t ring_base = 0;
+    // What the host was last given, so a pump hands over only what changed.
+    std::vector<uint8_t> ring_shadow;
 #ifdef RECOMP_HAVE_FFMPEG
     AVCodecContext *decoder = nullptr;
     AVFrame *frame = nullptr;
@@ -106,17 +113,53 @@ void deliver(X86 *c, uint32_t id) {
 }
 // Bytes a ring has played: the host's lap position plus the laps seen so far.
 uint64_t ring_played(Wave &w) {
+    if (w.ring_streamed)
+        return uint64_t(w.ring_base) + host_audio_played_bytes(w.channel);
     uint32_t pos = host_audio_position(w.channel) % w.ring_size;
     if (pos < w.ring_last)
         ++w.ring_laps;
     w.ring_last = pos;
     return w.ring_laps * w.ring_size + pos;
 }
+void end_ring(Wave &w);
+// Hands the host the runs of the ring the guest changed since the last pump,
+// in 512-byte blocks: rewriting unchanged samples next to the play cursor is
+// a join the host has to fade, and the guest only ever touches a chunk or two.
+void ring_feed(Wave &w) {
+    const uint8_t *now = g_mem + w.ring_ptr;
+    constexpr uint32_t block = 512;
+    uint32_t run = 0, n = 0;
+    for (uint32_t at = 0; at <= w.ring_size; at += block) {
+        uint32_t len = std::min(block, w.ring_size - std::min(at, w.ring_size));
+        bool changed = len && memcmp(now + at, w.ring_shadow.data() + at, len) != 0;
+        if (changed) {
+            if (!n)
+                run = at;
+            n += len;
+            continue;
+        }
+        if (n) {
+            host_audio_write(w.channel, now + run, run, n);
+            memcpy(w.ring_shadow.data() + run, now + run, n);
+            n = 0;
+        }
+    }
+    if (n) { // a changed run reaching a ring that is not a whole number of blocks
+        host_audio_write(w.channel, now + run, run, n);
+        memcpy(w.ring_shadow.data() + run, now + run, n);
+    }
+}
 void pump(Wave &w) {
     if (w.ring_header) {
-        if (!w.paused && gm_valid(w.ring_ptr, w.ring_size))
-            host_audio_write(w.channel, g_mem + w.ring_ptr, 0, w.ring_size);
         w.completed = ring_played(w);
+        const uint64_t end = uint64_t(w.ring_loops) * w.ring_size;
+        if (w.ring_loops != 0xffffffffu && w.completed >= end) {
+            w.completed = end;
+            end_ring(w);
+            return;
+        }
+        if (!w.paused && gm_valid(w.ring_ptr, w.ring_size))
+            ring_feed(w);
         return;
     }
     collect(w);
@@ -157,16 +200,23 @@ void pump(Wave &w) {
         }
     }
 }
+// A ring's header is done: its laps are played, or the wave was reset.
+void end_ring(Wave &w) {
+    host_audio_stop(w.channel);
+    if (gm_valid(w.ring_header, 32))
+        wr32(w.ring_header + 16, (rd32(w.ring_header + 16) & ~0x10u) | 1);
+    if (w.callback)
+        w.done.push_back(w.ring_header);
+    w.ring_header = w.ring_ptr = w.ring_size = w.ring_last = w.ring_loops = 0;
+    w.ring_laps = 0;
+    w.ring_streamed = false;
+    w.ring_base = 0;
+    w.ring_shadow.clear();
+}
 void reset(Wave &w) {
     host_audio_stop(w.channel);
-    if (w.ring_header) {
-        if (gm_valid(w.ring_header, 32))
-            wr32(w.ring_header + 16, (rd32(w.ring_header + 16) & ~0x10u) | 1);
-        if (w.callback)
-            w.done.push_back(w.ring_header);
-        w.ring_header = w.ring_ptr = w.ring_size = w.ring_last = 0;
-        w.ring_laps = 0;
-    }
+    if (w.ring_header)
+        end_ring(w);
     for (auto &b : w.buffers) {
         if (gm_valid(b.header, 32))
             wr32(b.header + 16, (rd32(b.header + 16) & ~0x10u) | 1);
@@ -347,7 +397,11 @@ void write_wave(X86 *c) {
         set_eax(c, 33);
         return;
     }
-    const bool ring = (flags & 0xc) == 0xc && rd32(h + 20) > 1;
+    // Both loop flags on one header: dwLoops plays of it. Until reset
+    // (0xffffffff) is a host loop; a count is one buffer holding that many
+    // copies, so it ends on its last sample like any other.
+    const uint32_t loops = (flags & 0xc) == 0xc ? rd32(h + 20) : 1;
+    const bool ring = loops == 0xffffffffu;
     if (((flags & 0xc) && !ring && (flags & 0xc) != 0xc) || !ptr || size > 16 * 1024 * 1024 ||
         !gm_valid(ptr, size)) {
         set_eax(c, 11);
@@ -364,6 +418,8 @@ void write_wave(X86 *c) {
         w->ring_size = size - size % uint32_t(w->block);
         w->ring_last = 0;
         w->ring_laps = 0;
+        w->ring_loops = rd32(h + 20);
+        w->ring_shadow.assign(g_mem + ptr, g_mem + ptr + w->ring_size);
         w->completed = 0;
         HostAudioPlay p{};
         p.channel = w->channel;
@@ -375,8 +431,14 @@ void write_wave(X86 *c) {
         p.loop = 1;
         p.volume = gain(*w);
         host_audio_play(&p);
+        // A ring the guest rewrites is a stream to the host, as a DirectSound
+        // one is: in-place writes land in what is sounding, and the position
+        // keeps counting past the end of the buffer instead of stopping there.
+        int32_t at = host_audio_stream(w->channel);
+        w->ring_streamed = at >= 0;
+        w->ring_base = at > 0 ? uint32_t(at) : 0;
         wr32(h + 16, (flags & ~1u) | 0x10);
-        LOGV("waveOut: %08x plays a %u-byte ring", arg(c, 0), w->ring_size);
+        LOGV("waveOut: %08x loops %u bytes %u times", arg(c, 0), w->ring_size, w->ring_loops);
         set_eax(c, 0);
         return;
     }
@@ -387,13 +449,21 @@ void write_wave(X86 *c) {
         set_eax(c, 32);
         return;
     }
+    if (loops > 1 && loops != 0xffffffffu) {
+        const size_t one = b.pcm.size();
+        if (one && one * loops <= 64u * 1024 * 1024) {
+            b.pcm.resize(one * loops);
+            for (uint32_t i = 1; i < loops; ++i)
+                memcpy(b.pcm.data() + one * i, b.pcm.data(), one);
+        }
+    }
     b.end = b.start + b.pcm.size();
     w->total = b.end;
     w->buffers.push_back(std::move(b));
     wr32(h + 16, (flags & ~1u) | 0x10);
     pump(*w);
+    deliver(c, arg(c, 0)); // a callback leaves its own EAX behind
     set_eax(c, 0);
-    deliver(c, arg(c, 0));
 }
 void pause_wave(X86 *c) {
     auto w = get(arg(c, 0));
@@ -421,8 +491,8 @@ void reset_wave(X86 *c) {
     set_eax(c, 5);
     if (w) {
         reset(*w);
+        deliver(c, arg(c, 0)); // a callback leaves its own EAX behind
         set_eax(c, 0);
-        deliver(c, arg(c, 0));
     }
 }
 void close_wave(X86 *c) {
@@ -478,7 +548,7 @@ void set_volume(X86 *c) {
 void get_volume(X86 *c) {
     auto w = get(arg(c, 0));
     uint32_t out = arg(c, 1);
-    if (!out) {
+    if (!out || !gm_valid(out, 4)) {
         set_eax(c, 11); // MMSYSERR_INVALPARAM
         return;
     }
