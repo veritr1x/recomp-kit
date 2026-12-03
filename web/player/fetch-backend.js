@@ -74,8 +74,14 @@ addToLibrary({
         const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(base + '\n' + text)));
         const key = Array.from(digest.subarray(0, 12), b => b.toString(16).padStart(2, '0')).join('');
         const root = await (await navigator.storage.getDirectory()).getDirectoryHandle('stream-cache', { create: true });
-        for await (const name of root.keys())
-          if (name !== key) await root.removeEntry(name, { recursive: true }).catch(() => {});
+        // Only this game's earlier caches go: a launcher serving several games
+        // keeps one cache per game, each marked with its base URL (base.txt).
+        for await (const [name, handle] of root.entries()) {
+          if (name === key || handle.kind !== 'directory') continue;
+          let owner = null;
+          try { owner = await (await (await handle.getFileHandle('base.txt')).getFile()).text(); } catch {}
+          if (owner === null || owner === base) await root.removeEntry(name, { recursive: true }).catch(() => {});
+        }
         disk = await root.getDirectoryHandle(key, { create: true });
         for await (const [name, handle] of disk.entries())
           if (name === 'base.txt') continue;

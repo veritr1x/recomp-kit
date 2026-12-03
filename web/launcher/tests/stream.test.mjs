@@ -127,7 +127,9 @@ test("the manifest is sized from its body, so a proxy that drops Content-Length 
   assert.equal(await api.getSize(1),text.length);
   assert.equal(await api.read(1,0,64,0),text.length);
   assert.equal(new TextDecoder().decode(context.HEAPU8.slice(0,text.length)),text);
-  assert.deepEqual(requests.map(r=>r.method),["GET"]);
+  // The manifest itself is one GET; the folders it fetches on demand are a second file.
+  assert.deepEqual(requests.filter(r=>!r.url.endsWith("/on-demand.txt")).map(r=>r.method),["GET"]);
+  assert.equal(requests.filter(r=>r.url.endsWith("/on-demand.txt")).length,1);
 });
 test("one read fetches all of its chunks at once and reads ahead",async()=>{
   const {api,context,bytes,requests}=await backend({length:96,delay:20});
