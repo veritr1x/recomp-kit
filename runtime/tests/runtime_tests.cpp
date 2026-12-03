@@ -4477,6 +4477,19 @@ static void test_mod_seams(X86 *c) {
               "a disc is reached only through the CD drive");
         check(win32_host_path_op("D:\\NOWHERE.TXT", WIN32_FILE_READ).empty(),
               "a file on no disc and not in the install is missing");
+        // A listing of the drive sees every disc at once, each name once.
+        uint32_t fd = scratch_block(320);
+        uint32_t hf =
+            call_import(c, "KERNEL32.dll", "FindFirstFileA", {put_str("D:\\MARK.CD?"), fd});
+        std::set<std::string> marks;
+        if (hf != 0xffffffffu) {
+            do
+                marks.insert(gm_str(fd + 44));
+            while (call_import(c, "KERNEL32.dll", "FindNextFileA", {hf, fd}));
+            call_import(c, "KERNEL32.dll", "FindClose", {hf});
+        }
+        check(marks.size() == 2 && marks.count("MARK.CD1") && marks.count("MARK.CD2"),
+              "a listing of the CD drive sees the files of every disc, each name once");
     }
 
     // CreateFileA with GENERIC_WRITE and OPEN_EXISTING opens through the READ
