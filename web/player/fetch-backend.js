@@ -135,7 +135,9 @@ addToLibrary({
         await out.close();
         await part.move(name);
         onDisk.add(name);
-        stats.filled += bytes.length;
+        // Only the chunks the background fill counts towards its total: an
+        // on-demand folder's files, fetched as the game opens them, are not.
+        if (!fillChunks || fillChunks.has(name)) stats.filled += bytes.length;
       } catch (error) {
         if (error && error.name === 'QuotaExceededError') {
           diskWritable = false;
@@ -326,6 +328,14 @@ addToLibrary({
         manifest.byName.set(path.toLowerCase(), [path, size]);
         manifest.sizes.set(path, size);
       }
+      // Folders the background fill leaves alone (on-demand.txt beside the
+      // manifest, [web] on_demand); a game reads them as it needs them.
+      manifest.onDemand = [];
+      try {
+        const listed = await fetch(info.base + '/on-demand.txt', { cache: 'no-cache' });
+        if (listed.ok)
+          manifest.onDemand = (await listed.text()).split('\n').map(s => s.trim().toLowerCase()).filter(Boolean);
+      } catch {}
       ready = openCache(text, info.base).then(() => { setTimeout(fill, 0); setInterval(report, 30000); });
       return manifest;
     }
@@ -401,11 +411,14 @@ addToLibrary({
     // streams from is then completed early), then everything else from the
     // smallest up, so large movies and music arrive last.
     const touched = new Set();
+    let fillChunks = null; // chunk names the fill's total counts
     async function fill() {
       if (!disk || !manifest) return;
+      const onDemand = path => manifest.onDemand.some(folder => path.toLowerCase().startsWith(folder));
+      const filling = manifest.files.filter(([path]) => !onDemand(path));
       try {
         const estimate = navigator.storage.estimate ? await navigator.storage.estimate() : null;
-        const total = manifest.files.reduce((sum, [, size]) => sum + size, 0);
+        const total = filling.reduce((sum, [, size]) => sum + size, 0);
         if (estimate && estimate.quota - estimate.usage < total * 1.05) {
           console.warn('[stream] not enough browser storage to keep the whole installation; streaming on demand only');
           return;
@@ -413,12 +426,14 @@ addToLibrary({
       } catch {}
       const files = new Map();
       let filled = 0, total = 0;
-      for (const [path, size] of manifest.files) {
+      fillChunks = new Set();
+      for (const [path, size] of filling) {
         const step = span(size), count = Math.max(1, Math.ceil(size / step));
         files.set(path, { path, size, count, cursor: 0 });
         for (let index = 0; index < count; ++index) {
           const bytes = Math.min(size, (index + 1) * step) - index * step;
           total += bytes;
+          fillChunks.add(chunkName(path, index));
           if (onDisk.has(chunkName(path, index))) filled += bytes;
         }
       }

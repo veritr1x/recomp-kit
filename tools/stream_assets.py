@@ -10,6 +10,9 @@ import stage_game_files
 HEADER = "recomp-stream-v1"
 MANIFEST = "manifest.txt"
 MARKER = ".recomp-stream"
+# Folders the background download leaves for the game to fetch as it opens
+# them ([web] on_demand), one per line, '/' separated and ending in '/'.
+ON_DEMAND = "on-demand.txt"
 
 
 def relative_path(name):
@@ -83,7 +86,7 @@ def stage(cfg, dest):
             raise ValueError("Prepared auxiliary module has the wrong hash: %s" % name)
         inputs[name.casefold()] = (name, module["path"])
     for name, _ in inputs.values():
-        if name.casefold() in (MANIFEST, MARKER):
+        if name.casefold() in (MANIFEST, MARKER, ON_DEMAND):
             raise ValueError("Reserved asset name: %s" % name)
         if any("/".join(name.split("/")[:i]).casefold() in inputs
                for i in range(1, len(name.split("/")))):
@@ -126,4 +129,6 @@ def stage(cfg, dest):
     with temporary.open("w", encoding="utf-8", newline="\n") as file:
         file.write(text)
     temporary.replace(dest / MANIFEST)
+    folders = [d.strip("/") + "/" for d in cfg.get("web", {}).get("on_demand", [])]
+    (dest / ON_DEMAND).write_text("".join(f + "\n" for f in folders), encoding="utf-8")
     return files
