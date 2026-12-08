@@ -12950,6 +12950,39 @@ static void test_mci_device() {
     win32_init(previous_dir);
 }
 
+// Optional film probe: a generated film (CI makes an MPEG-1 program stream
+// and a Cinepak AVI with ffmpeg) decodes to frames of its own size, with a
+// picture in them and audio beside, through the decoder the MCI and
+// DirectShow film paths share.
+static void test_film_asset(const char *path) {
+    mf::Media media;
+    std::string why;
+    bool opened = media.open(path, &why);
+    CHECK(opened);
+    if (!opened) {
+        printf("Film open failed: %s\n", why.c_str());
+        return;
+    }
+    CHECK(media.has_video());
+    CHECK(media.width() > 0 && media.height() > 0);
+    mf::VideoFrame frame;
+    int frames = 0;
+    bool picture = false;
+    while (frames < 5 && media.next_video(&frame)) {
+        ++frames;
+        CHECK_EQ(frame.width, media.width());
+        CHECK_EQ(frame.height, media.height());
+        CHECK_EQ(frame.argb.size(), size_t(frame.width) * size_t(frame.height));
+        for (uint32_t px : frame.argb)
+            if (px & 0xffffffu)
+                picture = true;
+    }
+    CHECK(frames > 0);
+    CHECK(picture);
+    printf("Film decoded: %d frames, %dx%d, audio %s\n", frames, media.width(), media.height(),
+           media.has_audio() ? "yes" : "no");
+}
+
 // Optional audio probe uses the same decoder as file-backed CD music. A
 // generated Ogg tone works in CI; private tracks can be checked locally.
 static void test_audio_asset(const char *path) {
@@ -13005,6 +13038,10 @@ int main() {
 
     if (const char *path = getenv("RECOMP_TEST_AVI")) {
         test_avi_asset(path);
+        return g_failures ? 1 : 0;
+    }
+    if (const char *path = getenv("RECOMP_TEST_FILM")) {
+        test_film_asset(path);
         return g_failures ? 1 : 0;
     }
     if (const char *path = getenv("RECOMP_TEST_AUDIO")) {
