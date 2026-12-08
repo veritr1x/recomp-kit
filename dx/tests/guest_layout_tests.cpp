@@ -39,6 +39,7 @@ int main() {
     CHECK(root == "C:/Games/Title");
     CHECK(!guest_layout::root_from_exe("/Games/NotBinaries/", "Binaries", &root));
     CHECK(root == "/Games/NotBinaries");
+    os_setenv("RECOMP_GUEST_ARGS", ""); // the bare command line, whatever the game configures
     CHECK(guest_layout::root_from_exe("/Binaries", "Binaries", &root) && root == "/");
     const std::string base = "build/recomp/guest-layout-test";
     os_mkdir("build/recomp");

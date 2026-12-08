@@ -382,6 +382,10 @@ def load(game_dir):
     setup_dirs = cfg.setdefault("setup", {}).setdefault("required_dirs", [])
     if not isinstance(setup_dirs, list):
         raise ValueError("%s: [setup] required_dirs must be a list" % source)
+    # The switches the original launcher passed, which a game may refuse to
+    # start without (its folder, a CD drive, a graphics card).
+    if not isinstance(cfg["setup"].setdefault("guest_args", ""), str):
+        raise ValueError("%s: [setup] guest_args must be a string" % source)
     globals_path = game_dir / translate.get("globals", "globals.toml")
     with globals_path.open("rb") as fh:
         cfg["globals"] = tomllib.load(fh).get("globals", {})

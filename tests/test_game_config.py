@@ -503,11 +503,12 @@ class LoadTests(unittest.TestCase):
             self.assertIn("#define RECOMP_LAUNCHER_INSTALL_NAMES {0}", header)
             self.assertIn("#define RECOMP_LAUNCHER_MIN_FREE_MB 0u", header)
             self.assertIn("#define RECOMP_REQUIRED_DIRS {0}", header)
+            self.assertIn('#define RECOMP_GUEST_ARGS_DEFAULT ""', header)
             (game / "game.toml").write_text(
                 base.replace("[bundle]\nexclude = []", '[bundle]\nexclude = ["*.dll", "app"]')
                 + '\n[launcher]\ntitle = "Stub \\"Deluxe\\""\nstore = "https://example.test/stub"\n'
                   'install_names = ["Stub Game", "STUB"]\ngog_ids = ["123"]\nmin_free_mb = 50\n'
-                  '\n[setup]\nrequired_dirs = ["data", "levels"]\n')
+                  '\n[setup]\nrequired_dirs = ["data", "levels"]\nguest_args = "-window 2"\n')
             header = gen_game_config.render_header(game_config.load(game))
             self.assertIn('#define RECOMP_LAUNCHER_TITLE "Stub \\"Deluxe\\""', header)
             self.assertIn('#define RECOMP_LAUNCHER_INSTALL_NAMES {"Stub Game", "STUB", 0}', header)
@@ -515,6 +516,7 @@ class LoadTests(unittest.TestCase):
             self.assertIn("#define RECOMP_LAUNCHER_STEAM_IDS {0}", header)
             self.assertIn("#define RECOMP_LAUNCHER_MIN_FREE_MB 50u", header)
             self.assertIn('#define RECOMP_REQUIRED_DIRS {"data", "levels", 0}', header)
+            self.assertIn('#define RECOMP_GUEST_ARGS_DEFAULT "-window 2"', header)
             self.assertIn('#define RECOMP_BUNDLE_EXCLUDE {"*.dll", "app", 0}', header)
             for bad in ('min_free_mb = -1', 'gog_ids = "123"', 'title = 5'):
                 (game / "game.toml").write_text(base + "\n[launcher]\n" + bad + "\n")
