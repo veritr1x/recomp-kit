@@ -14,6 +14,7 @@
 #include "dx.h"
 #include "host_api.h"
 #include "../runtime/imports_cs.h"
+#include "../runtime/guest.h"
 #include "../runtime/memory.h"
 #include "../runtime/win32.h"
 
@@ -1746,9 +1747,32 @@ static ComObj *dsound_create() {
     return com_new(K_DSOUND);
 }
 
+// DirectSoundEnumerateA(callback, context): one device, the primary one
+// (NULL GUID), as on a machine with a single sound card. The callback is
+// BOOL CALLBACK (GUID *, description, module, context).
+static void DirectSoundEnumerateA(X86 *c) {
+    static uint32_t description = 0, module = 0;
+    if (!description) {
+        static const char text[] = "Primary Sound Driver";
+        description = heap_alloc(sizeof text + 1, true);
+        if (description) {
+            memcpy(gm_ptr(description), text, sizeof text);
+            module = description + sizeof text; // an empty string
+        }
+    }
+    const uint32_t callback = arg(c, 0), context = arg(c, 1);
+    if (callback && description) {
+        const uint32_t args[4] = {0, description, module, context};
+        guest_call(c, callback, args, 4);
+    }
+    set_eax(c, 0); // DS_OK
+}
+
 const ImportShim g_dsound_exports[] = {
     {"DSOUND.dll", "ord1", 3, DirectSoundCreate},
     {"DSOUND.dll", "DirectSoundCreate", 3, DirectSoundCreate},
+    {"DSOUND.dll", "ord2", 2, DirectSoundEnumerateA},
+    {"DSOUND.dll", "DirectSoundEnumerateA", 2, DirectSoundEnumerateA},
 };
 
 // A DirectSound object also answers to IDirectSound3DListener, and a buffer to
