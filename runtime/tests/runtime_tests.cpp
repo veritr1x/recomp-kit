@@ -2926,8 +2926,7 @@ static void fake_baton_free_thread(X86 *c) {
         call_import(c, "KERNEL32.dll", "LeaveCriticalSection", {g_bf_cs});
         call_import(c, "KERNEL32.dll", "LeaveCriticalSection", {g_bf_cs});
         call_import(c, "KERNEL32.dll", "LeaveCriticalSection", {g_bf_cs});
-        ok &= rd32(g_bf_cs + 12) == 0 && rd32(g_bf_cs + 8) == 0 &&
-              rd32(g_bf_cs + 4) == 0xffffffffu;
+        ok &= rd32(g_bf_cs + 12) == 0 && rd32(g_bf_cs + 8) == 0 && rd32(g_bf_cs + 4) == 0xffffffffu;
         ok &= call_import(c, "KERNEL32.dll", "TlsSetValue", {g_bf_tls, 0x5000u + i}) == 1 &&
               call_import(c, "KERNEL32.dll", "TlsGetValue", {g_bf_tls}) == 0x5000u + i;
         ok &= call_import(c, "KERNEL32.dll", "InterlockedIncrement", {g_bf_out + 8}) ==
@@ -3407,10 +3406,10 @@ static void test_scheduling(X86 *c) {
         g_bf_tls = call_import(c, "KERNEL32.dll", "TlsAlloc", {});
         // The worker's imports already have their trampolines: allocating one changes the
         // import table, which only the baton holder may do.
-        for (const char *name : {"GetCurrentThreadId", "EnterCriticalSection",
-                                 "TryEnterCriticalSection", "LeaveCriticalSection", "TlsSetValue",
-                                 "TlsGetValue", "InterlockedIncrement", "QueryPerformanceCounter",
-                                 "Sleep"})
+        for (const char *name :
+             {"GetCurrentThreadId", "EnterCriticalSection", "TryEnterCriticalSection",
+              "LeaveCriticalSection", "TlsSetValue", "TlsGetValue", "InterlockedIncrement",
+              "QueryPerformanceCounter", "Sleep"})
             imports_resolve("KERNEL32.dll", name);
         uint32_t fn =
             imports_alloc_trampoline("test", "baton_free_thread", fake_baton_free_thread, 1);

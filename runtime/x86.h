@@ -295,7 +295,7 @@ RECOMP_HOT_INLINE void wrf64(uint32_t a, double v) {
         recomp_watch(a, sizeof(T), v);                                                             \
         return old;                                                                                \
     }                                                                                              \
-    /* Stores `desired` only if the memory held `expected`; the old value either way. */          \
+    /* Stores `desired` only if the memory held `expected`; the old value either way. */           \
     RECOMP_HOT_INLINE T recomp_lock_cmpxchg##N(uint32_t a, T expected, T desired) {                \
         RECOMP_NULL_GUARD(a, 1);                                                                   \
         T old = expected;                                                                          \

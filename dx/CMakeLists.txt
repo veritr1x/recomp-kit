@@ -42,7 +42,9 @@ target_compile_options(d3d9_device_tests PRIVATE ${POP_WARN_WERROR})
 pop_optimize(d3d9_device_tests 1)
 pop_test_binary(d3d9_device_tests)
 add_test(NAME d3d9_device_tests COMMAND d3d9_device_tests WORKING_DIRECTORY ${POP_ROOT})
-set_tests_properties(d3d9_device_tests PROPERTIES LABELS nogame)
+# The checks read each call's result and state at once, so the device runs
+# without the import command stream, which applies setters later on a worker.
+set_tests_properties(d3d9_device_tests PROPERTIES LABELS nogame ENVIRONMENT RECOMP_CS=0)
 add_executable(guest_layout_tests tests/guest_layout_tests.cpp
   ${POP_ROOT}/runtime/tests/stub_recomp_call.cpp)
 target_link_libraries(guest_layout_tests PRIVATE recomp_platform recomp_dx recomp_runtime)

@@ -130,7 +130,6 @@ struct alignas(16) RingHeader {
 
 // The processor is web/player/audio-worklet.js, served beside the player.
 
-
 class WebSink final : public AudioSink {
   public:
     explicit WebSink(std::unique_ptr<AudioSink> fallback) : fallback_(std::move(fallback)) {}
@@ -163,9 +162,9 @@ class WebSink final : public AudioSink {
             [](void *p) {
                 auto *o = static_cast<Open *>(p);
                 WebSink *s = o->self;
-                *o->out = recomp_web_audio_open(
-                    s->rate_, uint32_t(uintptr_t(&s->header_)),
-                    uint32_t(uintptr_t(s->samples_.data())), s->capacity_, s->ahead_ / 2);
+                *o->out = recomp_web_audio_open(s->rate_, uint32_t(uintptr_t(&s->header_)),
+                                                uint32_t(uintptr_t(s->samples_.data())),
+                                                s->capacity_, s->ahead_ / 2);
             },
             &open);
         if (opened <= 0) {
@@ -233,8 +232,7 @@ class WebSink final : public AudioSink {
         while (running_) {
             if (header_.failed.load(std::memory_order_acquire)) {
                 // The worklet never loaded: nothing reads the ring. Play through SDL's sink.
-                fprintf(stderr,
-                        "[host] audio: the Web Audio worklet did not load; trying SDL's\n");
+                fprintf(stderr, "[host] audio: the Web Audio worklet did not load; trying SDL's\n");
                 if (fallback_ && fallback_->start(rate_, render_))
                     on_fallback_ = true;
                 return;
