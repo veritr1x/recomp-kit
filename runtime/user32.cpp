@@ -536,6 +536,33 @@ void u_SetWindowPos(X86 *c) {
                        int32_t(arg(c, 5)), arg(c, 6));
     set_eax(c, 1);
 }
+// MoveWindow(window, x, y, width, height, repaint): SetWindowPos without
+// changing the stacking or activation.
+void u_MoveWindow(X86 *c) {
+    Window *w = find_window(arg(c, 0));
+    if (!w) {
+        set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        set_eax(c, 0);
+        return;
+    }
+    set_window_pos(c, w, 0, int32_t(arg(c, 1)), int32_t(arg(c, 2)), int32_t(arg(c, 3)),
+                   int32_t(arg(c, 4)), 0x0014 /* SWP_NOZORDER | SWP_NOACTIVATE */);
+    set_eax(c, 1);
+}
+// BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos: each deferred
+// move is made at once, so the end has nothing left to do.
+void u_BeginDeferWindowPos(X86 *c) {
+    set_eax(c, 0x00074001u);
+}
+void u_DeferWindowPos(X86 *c) {
+    if (Window *w = find_window(arg(c, 1)))
+        set_window_pos(c, w, arg(c, 2), int32_t(arg(c, 3)), int32_t(arg(c, 4)), int32_t(arg(c, 5)),
+                       int32_t(arg(c, 6)), arg(c, 7));
+    set_eax(c, arg(c, 0));
+}
+void u_EndDeferWindowPos(X86 *c) {
+    set_eax(c, 1);
+}
 // The bounds a window had before a display took it over, by handle.
 std::map<uint32_t, std::array<int32_t, 4>> &covered_bounds() {
     static std::map<uint32_t, std::array<int32_t, 4>> m;
@@ -1831,6 +1858,12 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "ShowWindow", 2, u_ShowWindow},
     {"USER32.dll", "UpdateWindow", 1, u_UpdateWindow},
     {"USER32.dll", "SetWindowPos", 7, u_SetWindowPos},
+    {"USER32.dll", "MoveWindow", 6, u_MoveWindow},
+    {"USER32.dll", "BeginDeferWindowPos", 1, u_BeginDeferWindowPos},
+    {"USER32.dll", "DeferWindowPos", 8, u_DeferWindowPos},
+    {"USER32.dll", "EndDeferWindowPos", 1, u_EndDeferWindowPos},
+    {"USER32.dll", "InvalidateRgn", 3,
+     u_InvalidateRect}, // the whole window, as InvalidateRect does
     {"USER32.dll", "GetWindowRect", 2, u_GetWindowRect},
     {"USER32.dll", "GetClientRect", 2, u_GetClientRect},
     {"USER32.dll", "SystemParametersInfoA", 4, u_SystemParametersInfoA},

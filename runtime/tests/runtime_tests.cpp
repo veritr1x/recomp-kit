@@ -1377,13 +1377,43 @@ static void test_files(X86 *c) {
           "OpenFile(OF_EXIST) finds the executable");
     check(g_mem[of] == 136 && rd16(of + 2) == 0, "OFSTRUCT has cBytes 136 and no error");
     uint32_t hf = call_import(c, "KERNEL32.dll", "OpenFile", {name, of, 0});
-    check(hf != 0xffffffffu && call_import(c, "KERNEL32.dll", "ReadFile", {hf, buf, 8, read_count, 0}) == 1 &&
+    check(hf != 0xffffffffu &&
+              call_import(c, "KERNEL32.dll", "ReadFile", {hf, buf, 8, read_count, 0}) == 1 &&
               memcmp(host, g_mem + buf, 8) == 0,
           "OpenFile(OF_READ) gives a handle ReadFile reads the executable through");
-    check(call_import(c, "KERNEL32.dll", "CloseHandle", {hf}) == 1, "CloseHandle of an OpenFile handle");
+    check(call_import(c, "KERNEL32.dll", "CloseHandle", {hf}) == 1,
+          "CloseHandle of an OpenFile handle");
     check(call_import(c, "KERNEL32.dll", "OpenFile", {missing, of, 0x4000}) == 0xffffffffu &&
               rd16(of + 2) == 2,
           "OpenFile of a missing file gives HFILE_ERROR and nErrCode ERROR_FILE_NOT_FOUND");
+
+    // The 16-bit file calls: a small HFILE (code from Windows 3.1 keeps it in a
+    // 16-bit variable) that _lread, _llseek and _lclose take back.
+    uint32_t lf = call_import(c, "KERNEL32.dll", "_lopen", {name, 0 /*OF_READ*/});
+    check(lf >= 0x100 && lf < 0x8000, "_lopen hands out a small HFILE: %08x", lf);
+    check(call_import(c, "KERNEL32.dll", "_lread", {lf, buf, 8}) == 8 &&
+              memcmp(host, g_mem + buf, 8) == 0,
+          "_lread reads the executable's first bytes");
+    check(call_import(c, "KERNEL32.dll", "_llseek", {lf, 16, 0}) == 16 &&
+              call_import(c, "KERNEL32.dll", "_lread", {lf, buf, 8}) == 8 &&
+              memcmp(host + 16, g_mem + buf, 8) == 0,
+          "_llseek then _lread continue at offset 16");
+    check(call_import(c, "KERNEL32.dll", "_lclose", {lf}) == 0, "_lclose");
+    check(call_import(c, "KERNEL32.dll", "_lopen", {missing, 0}) == 0xffffffffu,
+          "_lopen of a missing file gives HFILE_ERROR");
+
+    // GetFileTime: the host file's times; any of the three pointers may be null.
+    uint32_t ft =
+        call_import(c, "KERNEL32.dll", "CreateFileA", {name, 0x80000000u, 1, 0, 3, 0x80, 0});
+    uint32_t written = scratch_block(8);
+    wr32(written, 0);
+    wr32(written + 4, 0);
+    check(call_import(c, "KERNEL32.dll", "GetFileTime", {ft, 0, 0, written}) == 1 &&
+              rd32(written + 4) != 0,
+          "GetFileTime fills the last-write FILETIME");
+    call_import(c, "KERNEL32.dll", "CloseHandle", {ft});
+    check(call_import(c, "KERNEL32.dll", "GetFileTime", {0x1234, 0, 0, written}) == 0,
+          "GetFileTime of a bad handle fails");
 
     uint32_t dirname = put_str(RECOMP_GUEST_ROOT);
     uint32_t attributes = call_import(c, "KERNEL32.dll", "GetFileAttributesA", {dirname});
@@ -1903,8 +1933,8 @@ static void test_misc_shims(X86 *c) {
     check(gm_str(out) == "blue has 12 units (002a)", "wvsprintfA -> \"%s\"", gm_str(out).c_str());
     uint32_t out2 = scratch_block(128);
     call_import(c, "USER32.dll", "wsprintfA", {out2, fmt, put_str("red"), 7, 0xbeef});
-    check(gm_str(out2) == "red has 7 units (beef)", "wsprintfA reads its inline arguments -> \"%s\"",
-          gm_str(out2).c_str());
+    check(gm_str(out2) == "red has 7 units (beef)",
+          "wsprintfA reads its inline arguments -> \"%s\"", gm_str(out2).c_str());
 
     uint32_t spc = scratch_block(4), bps = scratch_block(4), fr = scratch_block(4),
              tot = scratch_block(4);
@@ -1919,6 +1949,31 @@ static void test_misc_shims(X86 *c) {
           "GetSystemDirectoryA");
     check(call_import(c, "KERNEL32.dll", "GetSystemDirectoryA", {sysdir, 4}) == 20,
           "GetSystemDirectoryA reports the size needed when the buffer is short");
+    check(call_import(c, "KERNEL32.dll", "GetWindowsDirectoryA", {sysdir, 64}) == 10 &&
+              gm_str(sysdir) == "C:\\Windows",
+          "GetWindowsDirectoryA");
+    check(call_import(c, "KERNEL32.dll", "GetWindowsDirectoryA", {sysdir, 4}) == 11,
+          "GetWindowsDirectoryA reports the size needed when the buffer is short");
+    uint32_t text = put_str("abcdef");
+    check(call_import(c, "KERNEL32.dll", "lstrcpynA", {sysdir, text, 4}) == sysdir &&
+              gm_str(sysdir) == "abc",
+          "lstrcpynA copies at most n - 1 characters and terminates");
+    uint32_t path = put_str("C:\\Games\\Game.exe");
+    call_import(c, "SHLWAPI.dll", "PathRemoveExtensionA", {path});
+    check(gm_str(path) == "C:\\Games\\Game", "PathRemoveExtensionA");
+    check(call_import(c, "SHLWAPI.dll", "PathRemoveFileSpecA", {path}) == 1 &&
+              gm_str(path) == "C:\\Games",
+          "PathRemoveFileSpecA");
+    uint32_t quoted = put_str("\"C:\\My Game\\run.exe\" -window");
+    call_import(c, "SHLWAPI.dll", "PathRemoveArgsA", {quoted});
+    call_import(c, "SHLWAPI.dll", "PathUnquoteSpacesA", {quoted});
+    check(gm_str(quoted) == "C:\\My Game\\run.exe", "PathRemoveArgsA then PathUnquoteSpacesA");
+    uint32_t oem = put_str("caf\xe9");
+    check(call_import(c, "USER32.dll", "CharToOemA", {oem, sysdir}) == 1 &&
+              gm_str(sysdir) == "caf\xe9",
+          "CharToOemA copies the text: one code page for both");
+    check(call_import(c, "WINMM.dll", "joyGetNumDevs", {}) == 0,
+          "joyGetNumDevs: no joystick slots");
 }
 
 // What a C++ throw looks like from the runtime: the MSVC exception record
@@ -2098,6 +2153,18 @@ static void test_gdi_and_com(X86 *c) {
     check(call_import(c, "GDI32.dll", "SelectPalette", {hdc, hpal, 0}) != 0 &&
               call_import(c, "GDI32.dll", "RealizePalette", {hdc}) == 4,
           "SelectPalette / RealizePalette report the entries");
+    // The 256-colour system palette: the twenty static colours at both ends,
+    // and a realized palette's entries from index 10, which a program reads
+    // back to build its 8-bit DIBs' identity palette.
+    uint32_t sys = scratch_block(256 * 4);
+    check(call_import(c, "GDI32.dll", "GetSystemPaletteEntries", {hdc, 0, 0, 0}) == 256 &&
+              call_import(c, "GDI32.dll", "GetSystemPaletteEntries", {hdc, 0, 256, sys}) == 256,
+          "GetSystemPaletteEntries reads all 256 entries");
+    check(rd32(sys) == 0 && rd32(sys + 255 * 4) == 0xffffff && rd32(sys + 10 * 4) == 0x00102030u &&
+              rd32(sys + 13 * 4) == 0x00102033u,
+          "static black and white at the ends, the realized entries from 10");
+    check(call_import(c, "GDI32.dll", "GetSystemPaletteEntries", {hdc, 250, 10, sys}) == 6,
+          "a range past the end is cut at 256");
     call_import(c, "GDI32.dll", "DeleteObject", {hpal});
     call_import(c, "USER32.dll", "ReleaseDC", {0, hdc});
 
@@ -4495,6 +4562,24 @@ static void test_mod_seams(X86 *c) {
     check(!g_seam_calls.empty() && g_seam_calls.back().second == WIN32_FILE_WRITE,
           "and is what resolves the write tier");
     call_import(c, "KERNEL32.dll", "CloseHandle", {hw});
+    // OpenFile with OF_CREATE alone (no OF_WRITE) still creates for writing,
+    // through the write tier, as a game saving its settings that way expects.
+    {
+        g_seam_calls.clear();
+        uint32_t of = scratch + 0xa00;
+        uint32_t hc = call_import(c, "KERNEL32.dll", "OpenFile",
+                                  {put_str("data\\saved.cfg"), of, 0x1000 /*OF_CREATE*/});
+        check(hc != 0xffffffffu && !g_seam_calls.empty() &&
+                  g_seam_calls.back().second == WIN32_FILE_WRITE,
+              "OpenFile(OF_CREATE) resolves through the write tier");
+        check(call_import(c, "KERNEL32.dll", "WriteFile", {hc, put_str("CFG!"), 4, got, 0}) == 1 &&
+                  rd32(got) == 4,
+              "and the new file takes a write");
+        call_import(c, "KERNEL32.dll", "CloseHandle", {hc});
+        OsStat st;
+        check(os_stat((g_seam_root + "/write/data/saved.cfg").c_str(), &st) == 0,
+              "the created file is in the write tier");
+    }
     {
         FILE *wf = fopen((g_seam_root + "/write/data/shared.txt").c_str(), "rb");
         check(wf != nullptr, "the write tier now holds the file");
@@ -5281,6 +5366,28 @@ static void test_kernel32_wide() {
     n = call_import(&c, "KERNEL32.dll", "GetPrivateProfileStringW",
                     {s, s + 128, s + 512, s + 0x800, 64, s + 384});
     check(n == 1 && gm_wstr(s + 0x800) == "0", "missing profile key uses the default");
+    section("kernel32 ANSI profile strings and numbers");
+    gm_put_str(s, "Options", 64);
+    gm_put_str(s + 128, "Volume", 64);
+    gm_put_str(s + 256, "75 percent", 64);
+    gm_put_str(s + 384, "ansi-test.ini", 64);
+    gm_put_str(s + 512, "x", 64);
+    check(call_import(&c, "KERNEL32.dll", "WritePrivateProfileStringA",
+                      {s, s + 128, s + 256, s + 384}) == 1,
+          "WritePrivateProfileStringA");
+    n = call_import(&c, "KERNEL32.dll", "GetPrivateProfileStringA",
+                    {s, s + 128, s + 512, s + 0x800, 64, s + 384});
+    check(n == 10 && gm_str(s + 0x800) == "75 percent", "GetPrivateProfileStringA counts bytes");
+    check(call_import(&c, "KERNEL32.dll", "GetPrivateProfileIntA", {s, s + 128, 9, s + 384}) == 75,
+          "GetPrivateProfileIntA reads the leading digits");
+    gm_put_str(s + 128, "Mode", 64);
+    gm_put_str(s + 256, "loud", 64);
+    call_import(&c, "KERNEL32.dll", "WritePrivateProfileStringA", {s, s + 128, s + 256, s + 384});
+    check(call_import(&c, "KERNEL32.dll", "GetPrivateProfileIntA", {s, s + 128, 9, s + 384}) == 0,
+          "GetPrivateProfileIntA reads a value that is not a number as 0");
+    gm_put_str(s + 128, "Missing", 64);
+    check(call_import(&c, "KERNEL32.dll", "GetPrivateProfileIntA", {s, s + 128, 9, s + 384}) == 9,
+          "GetPrivateProfileIntA falls back to the default");
     win32_set_file_ops(nullptr, nullptr);
     remove_tree(g_wide_root);
 
@@ -5470,6 +5577,11 @@ static void test_kernel32_wide() {
           "global wide atoms are case-insensitive");
     check(call_import(&c, "KERNEL32.dll", "GlobalAddAtomW", {s}) == atom,
           "GlobalAddAtomW retains an existing atom");
+    gm_put_str(s + 0x100, "WIDE-ATOM", 64);
+    check(call_import(&c, "KERNEL32.dll", "GlobalFindAtomA", {s + 0x100}) == atom &&
+              call_import(&c, "KERNEL32.dll", "GlobalAddAtomA", {s + 0x100}) == atom,
+          "the ANSI atom calls share the wide table");
+    call_import(&c, "KERNEL32.dll", "GlobalDeleteAtom", {atom});
     call_import(&c, "KERNEL32.dll", "GlobalDeleteAtom", {atom});
     check(call_import(&c, "KERNEL32.dll", "GlobalFindAtomW", {s}) == atom,
           "atom remains until all references are deleted");
@@ -6230,6 +6342,30 @@ static void test_user32_window_model() {
               call_import(&c, "USER32.dll", "IsChild", {hwnd, child}) == 1,
           "child parent relationship");
     check(call_import(&c, "USER32.dll", "GetDlgCtrlID", {child}) == 42, "child control ID");
+    check(call_import(&c, "USER32.dll", "ChildWindowFromPoint", {hwnd, 10, 10}) == child &&
+              call_import(&c, "USER32.dll", "ChildWindowFromPoint", {hwnd, 150, 80}) == hwnd &&
+              call_import(&c, "USER32.dll", "ChildWindowFromPoint", {hwnd, 500, 80}) == 0,
+          "ChildWindowFromPoint: the child, the parent itself, nothing outside");
+    uint32_t rect = msg + 0x100;
+    check(call_import(&c, "USER32.dll", "MoveWindow", {child, 30, 40, 60, 20, 1}) == 1 &&
+              call_import(&c, "USER32.dll", "GetClientRect", {child, rect}) == 1 &&
+              rd32(rect + 8) == 60 &&
+              call_import(&c, "USER32.dll", "ChildWindowFromPoint", {hwnd, 35, 45}) == child,
+          "MoveWindow moves and sizes a child");
+    check(call_import(&c, "USER32.dll", "MoveWindow", {0x7ff0, 0, 0, 10, 10, 1}) == 0,
+          "MoveWindow fails for a window that does not exist");
+    gm_put_str(rect, "caf\xe9 \xff", 16);
+    check(call_import(&c, "USER32.dll", "CharUpperA", {rect}) == rect &&
+              gm_str(rect) == "CAF\xc9 \x9f" &&
+              call_import(&c, "USER32.dll", "CharUpperA", {0xe0}) == 0xc0,
+          "CharUpperA upper-cases Windows-1252 letters");
+    uint32_t defer = call_import(&c, "USER32.dll", "BeginDeferWindowPos", {1});
+    defer = call_import(&c, "USER32.dll", "DeferWindowPos", {defer, child, 0, 3, 4, 50, 30, 0x14});
+    check(defer && call_import(&c, "USER32.dll", "EndDeferWindowPos", {defer}) == 1 &&
+              call_import(&c, "USER32.dll", "ChildWindowFromPoint", {hwnd, 10, 10}) == child,
+          "a deferred move has happened by EndDeferWindowPos");
+    check(call_import(&c, "USER32.dll", "GetDialogBaseUnits", {}) == (16u << 16 | 8u),
+          "GetDialogBaseUnits: the system font's 8 x 16 cell");
     uint32_t popup = call_import(&c, "USER32.dll", "CreateWindowExW",
                                  {0, s, 0, 0x90000000u, 0, 0, 40, 30, hwnd, 0, IMAGE_BASE, 0});
     call_import(&c, "USER32.dll", "ShowOwnedPopups", {hwnd, 0});
