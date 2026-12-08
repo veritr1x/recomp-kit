@@ -12847,6 +12847,159 @@ static void test_avi_asset(const char *path) {
     heap_free(output);
 }
 
+// Unsigned 8-bit PCM, the soundtrack format of 1990s AVI and WAV files,
+// decodes to centred signed samples rather than to silence.
+static void test_media_u8_wav() {
+#ifdef RECOMP_HAVE_FFMPEG
+    const char *path = "build/recomp/u8-test.wav";
+    const uint8_t pcm[] = {128, 255, 0, 192, 64, 128, 128, 128};
+    std::vector<uint8_t> f;
+    auto put32 = [&](uint32_t v) {
+        for (int k = 0; k < 4; ++k)
+            f.push_back(uint8_t(v >> (8 * k)));
+    };
+    auto put16 = [&](uint16_t v) {
+        f.push_back(uint8_t(v));
+        f.push_back(uint8_t(v >> 8));
+    };
+    f.insert(f.end(), {'R', 'I', 'F', 'F'});
+    put32(36 + sizeof pcm);
+    f.insert(f.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+    put32(16);
+    put16(1);    // PCM
+    put16(1);    // mono
+    put32(8000); // Hz
+    put32(8000);
+    put16(1);
+    put16(8);
+    f.insert(f.end(), {'d', 'a', 't', 'a'});
+    put32(sizeof pcm);
+    f.insert(f.end(), pcm, pcm + sizeof pcm);
+    FILE *out = fopen(path, "wb");
+    CHECK(out != nullptr);
+    if (!out)
+        return;
+    fwrite(f.data(), 1, f.size(), out);
+    fclose(out);
+    mf::Media media;
+    CHECK(media.open(path));
+    CHECK(media.has_audio());
+    media.fill_audio(64);
+    auto got = media.take_audio();
+    CHECK(got.size() >= 4);
+    if (got.size() >= 4) {
+        CHECK_EQ(got[0], 0);
+        CHECK(got[1] > 32000);
+        CHECK(got[2] < -32000);
+        CHECK(got[3] > 16000 && got[3] < 16500);
+    }
+    remove(path);
+#endif
+}
+
+// MCI digital video: the paths a game takes before and around a film.
+static void test_mci_device() {
+    cpu_reset();
+    uint32_t send = tramp("WINMM.dll", "mciSendCommandA"),
+             getid = tramp("WINMM.dll", "mciGetDeviceIDA");
+    uint32_t p = sc(0x100);
+    gm_zero(p, 32);
+    // MCI_OPEN with MCI_OPEN_TYPE alone loads the driver and names a device.
+    CHECK_EQ(call_shim(send, {0, 0x803, 0x2000, p}), 0u);
+    CHECK(rd32(p + 4) != 0);
+    gm_put_str(sc(0x200), "avivideo", 32);
+    CHECK_EQ(call_shim(getid, {sc(0x200)}), 0u); // no film open
+    // A film that is not there is MCIERR_FILE_NOT_FOUND.
+    gm_zero(p, 32);
+    gm_put_str(sc(0x240), "video\\no-such-film.avi", 64);
+    wr32(p + 12, sc(0x240));
+    CHECK_EQ(call_shim(send, {0, 0x803, 0x30200, p}), 275u);
+    // Commands to a device that is not open are MCIERR_INVALID_DEVICE_ID; a close is harmless.
+    CHECK_EQ(call_shim(send, {1, 0x806, 1, p}), 257u);
+    CHECK_EQ(call_shim(send, {1, 0x804, 0, p}), 0u);
+
+    // A film that is there but cannot be decoded opens and, once played, is
+    // over at once: a game waiting for its end moves on.
+    std::string previous_dir = win32_game_dir();
+    char cwd[4096] = ".";
+    os_getcwd(cwd, sizeof cwd);
+    std::string dir = std::string(cwd) + "/build";
+    win32_init(dir);
+    std::string host = dir + "/undecodable-film.avi";
+    if (FILE *f = fopen(host.c_str(), "wb")) {
+        fputs("not a film", f);
+        fclose(f);
+    }
+    gm_zero(p, 32);
+    gm_put_str(sc(0x240), "undecodable-film.avi", 64);
+    wr32(p + 12, sc(0x240));
+    CHECK_EQ(call_shim(send, {0, 0x803, 0x30200, p}), 0u);
+    uint32_t device = rd32(p + 4);
+    uint32_t status = sc(0x300);
+    gm_zero(status, 16);
+    wr32(status + 8, 4); // MCI_STATUS_MODE
+    CHECK_EQ(call_shim(send, {device, 0x814, 0x100, status}), 0u);
+    CHECK_EQ(rd32(status + 4), 525u);                     // opened, never played: MCI_MODE_STOP
+    CHECK_EQ(call_shim(send, {device, 0x806, 0, p}), 0u); // MCI_PLAY
+    X86 cpu{};
+    mci_frame_pump(&cpu);
+    CHECK_EQ(call_shim(send, {device, 0x814, 0x100, status}), 0u);
+    CHECK_EQ(rd32(status + 4), 525u); // MCI_MODE_STOP
+    CHECK_EQ(call_shim(send, {device, 0x804, 0, p}), 0u);
+    remove(host.c_str());
+    win32_init(previous_dir);
+}
+
+// Optional film probe: a generated film (CI makes an MPEG-1 program stream
+// and a Cinepak AVI with ffmpeg) decodes to frames of its own size, with a
+// picture in them and audio beside, through the decoder the MCI and
+// DirectShow film paths share.
+static void test_film_asset(const char *path) {
+    mf::Media media;
+    std::string why;
+    bool opened = media.open(path, &why);
+    CHECK(opened);
+    if (!opened) {
+        printf("Film open failed: %s\n", why.c_str());
+        return;
+    }
+    CHECK(media.has_video());
+    CHECK(media.width() > 0 && media.height() > 0);
+    mf::VideoFrame frame;
+    int frames = 0;
+    bool picture = false;
+    while (frames < 5 && media.next_video(&frame)) {
+        ++frames;
+        CHECK_EQ(frame.width, media.width());
+        CHECK_EQ(frame.height, media.height());
+        CHECK_EQ(frame.argb.size(), size_t(frame.width) * size_t(frame.height));
+        for (uint32_t px : frame.argb)
+            if (px & 0xffffffu)
+                picture = true;
+    }
+    CHECK(frames > 0);
+    CHECK(picture);
+    printf("Film decoded: %d frames, %dx%d, audio %s\n", frames, media.width(), media.height(),
+           media.has_audio() ? "yes" : "no");
+}
+
+// MCI cdaudio: the stub game configures no CD tracks, which is a drive with
+// no disc in it. A renamed WinMM (WIN32.dll) reaches the same device.
+static void test_mci_cdaudio_without_tracks() {
+    cpu_reset();
+    uint32_t send = tramp("WIN32.dll", "mciSendCommandA");
+    CHECK(send != 0);
+    uint32_t p = sc(0x100);
+    gm_zero(p, 32);
+    gm_put_str(sc(0x200), "CDAudio", 32);
+    wr32(p + 8, sc(0x200));
+    CHECK_EQ(call_shim(send, {0, 0x803, 0x2002, p}), 276u); // MCIERR_DEVICE_NOT_READY
+    CHECK_EQ(rd32(p + 4), 0u);
+    // Commands to the CD device it never opened are MCIERR_INVALID_DEVICE_ID.
+    CHECK_EQ(call_shim(send, {2, 0x806, 0xd, p}), 257u);
+    CHECK_EQ(call_shim(send, {2, 0x804, 2, p}), 0u);
+}
+
 // Optional audio probe uses the same decoder as file-backed CD music. A
 // generated Ogg tone works in CI; private tracks can be checked locally.
 static void test_audio_asset(const char *path) {
@@ -12902,6 +13055,10 @@ int main() {
 
     if (const char *path = getenv("RECOMP_TEST_AVI")) {
         test_avi_asset(path);
+        return g_failures ? 1 : 0;
+    }
+    if (const char *path = getenv("RECOMP_TEST_FILM")) {
+        test_film_asset(path);
         return g_failures ? 1 : 0;
     }
     if (const char *path = getenv("RECOMP_TEST_AUDIO")) {
@@ -13024,6 +13181,9 @@ int main() {
         {"SetRenderTarget self", test_setrendertarget_same_surface},
         {"FindDevice, literal", test_find_device_literal},
         {"viewport record", test_viewport_record},
+        {"unsigned 8-bit media audio", test_media_u8_wav},
+        {"MCI digital video device", test_mci_device},
+        {"MCI cdaudio without tracks", test_mci_cdaudio_without_tracks},
         {"GetDeviceData stride", test_device_data_stride16},
         {"GetClipStatus canary", test_clipstatus_canary},
         {"overflow rejection", test_overflow_rejection},

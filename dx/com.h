@@ -88,6 +88,8 @@ enum ComIface : uint16_t {
     IF_BASICAUDIO,       // IBasicAudio
     IF_MEDIAPOSITION,    // IMediaPosition
     IF_ENUMFILTERS,      // IEnumFilters over the graph's (empty) filter list
+    IF_DDMEDIASTREAM,    // IDirectDrawMediaStream: a multimedia stream's video
+    IF_DDSTREAMSAMPLE,   // IDirectDrawStreamSample: one frame in a DirectDraw surface
     IF_D3D11_DEVICE,
     IF_D3D11_CONTEXT,
     IF_D3D11_TEXTURE,
@@ -396,6 +398,8 @@ struct ComObj {
     uint32_t dsh_data = 0;         // sample: the audio data object it fills
     bool dsh_initialised = false;
     uint32_t dsh_state = 0;                               // STREAMSTATE_STOP 0 / STREAMSTATE_RUN 1
+    uint32_t dsh_video = 0;    // multimedia stream: its video media stream, once added
+    bool dsh_is_video = false; // media stream: the video one (IDirectDrawMediaStream)
     uint32_t md_buffer = 0, md_length = 0, md_actual = 0; // audio data: the guest buffer
     bool md_has_format = false;
     uint32_t md_rate = 0;

@@ -5021,3 +5021,29 @@ extern "C" void ddraw_gdi_end_primary(uint32_t dc) {
         baseline_note_revision(s, before);
     }
 }
+
+// An off-screen plain surface in the display's format, made by the runtime for
+// an object that owns one rather than by a guest CreateSurface call: a
+// DirectDraw media stream's sample. It belongs to `dd` like any other surface
+// and is returned with one reference, the caller's.
+ComObj *ddraw_create_offscreen(ComObj *dd, uint32_t width, uint32_t height) {
+    if (!dd || dd->kind != K_DDRAW || !width || !height)
+        return nullptr;
+    ComObj *s = com_new(K_SURFACE);
+    if (!s)
+        return nullptr;
+    s->caps = DDSCAPS_OFFSCREENPLAIN;
+    s->owner_dd = dd->id;
+    s->width = width;
+    s->height = height;
+    s->bpp = dd->mode_bpp ? dd->mode_bpp : 16;
+    set_rgb_masks(s);
+    if (!surface_alloc_pixels(s)) {
+        com_release(s);
+        return nullptr;
+    }
+    dd->surfaces.push_back(s->id);
+    LOGV("ddraw: the runtime made a %ux%ux%u surface (pitch %u, pixels %08x)", s->width, s->height,
+         s->bpp, s->pitch, s->pixels);
+    return s;
+}

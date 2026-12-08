@@ -108,8 +108,12 @@ if(RECOMP_VIDEO)
     # Windows Media Encoder era usually holds one of these rather than a
     # WMV-numbered codec, and the demuxer that reads the container is no
     # use without the decoder that reads the frames.
-    --enable-decoder=msmpeg4v1,msmpeg4v2,msmpeg4v3,indeo5,vorbis,adpcm_ima_wav,pcm_s16le,pcm_u8
-    --enable-demuxer=bink,smacker,asf,mp3,avi,ogg --enable-parser=vc1,mpegaudio
+    --enable-decoder=msmpeg4v1,msmpeg4v2,msmpeg4v3,indeo5,cinepak,vorbis,adpcm_ima_wav,pcm_s16le,pcm_u8
+    # MPEG-1 films (a program stream of mpeg1video and MP2), which DirectX
+    # Media games play through IAMMultiMediaStream.
+    --enable-decoder=mpeg1video,mpeg2video,mp2,mp2float
+    --enable-demuxer=bink,smacker,asf,mp3,avi,ogg,wav,mpegps,mpegvideo
+    --enable-parser=vc1,mpegaudio,mpegvideo
     --enable-protocol=file
     --disable-autodetect --disable-xlib --disable-libxcb --disable-sdl2
     --disable-iconv --disable-zlib --disable-bzlib --disable-lzma
