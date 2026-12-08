@@ -153,6 +153,22 @@ jobs:
       - name: Enter the Visual Studio developer environment (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
+      - name: Install the pinned LLVM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # The image's LLVM 20 is older than MSVC 14.52's STL allows (STL1000:
+          # Clang 22 or newer), so clang comes from the release installer.
+          $msi = "$env:RUNNER_TEMP\llvm.msi"
+          Invoke-WebRequest -Uri https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.1/LLVM-23.1.1-win64.msi -OutFile $msi
+          if ((Get-FileHash -Algorithm SHA256 $msi).Hash -ne '11af43ba261a1158090dd6f0da40d7a34f32dbfb4a76b43240bffa1ebb140984') { throw 'LLVM installer checksum mismatch' }
+          $dir = "$env:RUNNER_TEMP\llvm"
+          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/a', $msi, '/qn', "TARGETDIR=$dir"
+          if ($p.ExitCode -ne 0) { throw "msiexec exited with $($p.ExitCode)" }
+          $clang = Get-ChildItem -Path $dir -Recurse -Filter clang.exe | Select-Object -First 1
+          if (-not $clang) { throw 'clang.exe not found in the LLVM installer' }
+          & $clang.FullName --version
+          $clang.DirectoryName >> $env:GITHUB_PATH
       - name: Install CMake and Ninja
         shell: bash
         run: |
