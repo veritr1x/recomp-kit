@@ -200,4 +200,4 @@ jobs:
         run: cmake --build --preset ${{ matrix.preset }} --target recomp_app -- CODE_SIGNING_ALLOWED=NO
       - name: Run the suites that need no game files
         if: matrix.preset != 'ios-stub'
-        run: ctest --preset ${{ matrix.preset }} -L "${{ matrix.labels }}" --output-on-failure
+        run: ctest --preset ${{ matrix.preset }} -L "${{ matrix.labels }}" --output-on-failure --timeout 900
