@@ -453,6 +453,18 @@ class LoadTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gen_game_config.render_header(game_config.load(game))
 
+    def test_web_on_demand(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            (game / "globals.toml").write_text("")
+            stub = (ROOT / "games/stub/game.toml").read_text()
+            (game / "game.toml").write_text(stub + '\n[web]\non_demand = ["discs/one", "Video"]\n')
+            self.assertEqual(game_config.load(game)["web"]["on_demand"], ["discs/one", "Video"])
+            for bad in ('"Video"', '["/abs"]', '["a\\\\b"]', '["../up"]', '[""]'):
+                (game / "game.toml").write_text(stub + "\n[web]\non_demand = %s\n" % bad)
+                with self.assertRaisesRegex(ValueError, "on_demand"):
+                    game_config.load(game)
+
     def test_launcher_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)

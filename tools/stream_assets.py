@@ -3,6 +3,8 @@
 import hashlib
 from pathlib import Path, PurePosixPath
 import shutil
+import subprocess
+import sys
 import tempfile
 
 import stage_game_files
@@ -10,6 +12,21 @@ import stage_game_files
 HEADER = "recomp-stream-v1"
 MANIFEST = "manifest.txt"
 MARKER = ".recomp-stream"
+# Folders the background download leaves for the game to fetch as it opens
+# them ([web] on_demand), one per line, '/' separated and ending in '/'.
+ON_DEMAND = "on-demand.txt"
+
+
+def clone_or_copy(source, target):
+    """An APFS clone where the platform has one (no space, metadata kept),
+    else a copy. A staged installation of several gigabytes is otherwise a
+    second copy of it on the same disk."""
+    if sys.platform == "darwin":
+        if subprocess.run(["cp", "-c", "-p", str(source), str(target)],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+            return True
+    shutil.copy2(source, target)
+    return False
 
 
 def relative_path(name):
@@ -83,7 +100,7 @@ def stage(cfg, dest):
             raise ValueError("Prepared auxiliary module has the wrong hash: %s" % name)
         inputs[name.casefold()] = (name, module["path"])
     for name, _ in inputs.values():
-        if name.casefold() in (MANIFEST, MARKER):
+        if name.casefold() in (MANIFEST, MARKER, ON_DEMAND):
             raise ValueError("Reserved asset name: %s" % name)
         if any("/".join(name.split("/")[:i]).casefold() in inputs
                for i in range(1, len(name.split("/")))):
@@ -102,13 +119,16 @@ def stage(cfg, dest):
         if dest not in target.resolve().parents:
             raise ValueError("Output path leaves data directory: %s" % target)
         stat = path.stat()
-        if (not target.is_file() or target.stat().st_size != stat.st_size
+        # On macOS every file is cloned afresh: cheap, and it turns a full copy
+        # staged before cloning into a clone, giving its space back.
+        if (sys.platform == "darwin" or not target.is_file() or target.stat().st_size != stat.st_size
                 or target.stat().st_mtime_ns != stat.st_mtime_ns):
             target.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
                 temporary = Path(tmp.name)
             try:
-                shutil.copy2(path, temporary)
+                temporary.unlink()
+                clone_or_copy(path, temporary)
                 temporary.replace(target)
             finally:
                 temporary.unlink(missing_ok=True)
@@ -126,4 +146,6 @@ def stage(cfg, dest):
     with temporary.open("w", encoding="utf-8", newline="\n") as file:
         file.write(text)
     temporary.replace(dest / MANIFEST)
+    folders = [d.strip("/") + "/" for d in cfg.get("web", {}).get("on_demand", [])]
+    (dest / ON_DEMAND).write_text("".join(f + "\n" for f in folders), encoding="utf-8")
     return files

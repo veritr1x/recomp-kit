@@ -55,6 +55,25 @@ def test_staging_hash_exclusions_auxiliary_override_and_stale_files(install, tmp
     assert (install["developer_game_dir_path"] / "data/space #%.bin").is_file()
 
 
+def test_on_demand_folders_are_listed_beside_the_manifest(install, tmp_path):
+    """[web] on_demand: the folders the background download leaves for the
+    game to fetch as it opens them, one per line, '/' separated."""
+    install["web"] = {"on_demand": ["data", "Binaries/Win32/"]}
+    out = tmp_path / "site/sample/data"
+    files = stream_assets.stage(install, out)
+    assert (out / stream_assets.ON_DEMAND).read_text() == "data/\nBinaries/Win32/\n"
+    assert stream_assets.ON_DEMAND not in files
+
+
+def test_staged_files_are_identical_clone_or_copy(tmp_path):
+    source = tmp_path / "source.bin"
+    source.write_bytes(bytes(range(256)) * 16)
+    target = tmp_path / "target.bin"
+    stream_assets.clone_or_copy(source, target)
+    assert target.read_bytes() == source.read_bytes()
+    assert target.stat().st_mtime_ns == source.stat().st_mtime_ns
+
+
 def test_wrong_hash_or_unmanaged_output_is_preserved(install, tmp_path):
     dest = tmp_path / "data"
     dest.mkdir()

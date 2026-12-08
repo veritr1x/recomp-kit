@@ -25,7 +25,7 @@ addToLibrary({
     siblingSize: 4 * 1024 * 1024,   // small files fetched with the first one opened in their folder
     siblingBudget: 32 * 1024 * 1024,
     demandSlots: 8,          // concurrent requests for waiting reads
-    backgroundSlots: 3,      // concurrent requests for the background fill
+    backgroundSlots: 4,      // concurrent requests for the background fill
     timeoutMs: 45000,        // a request that delivers nothing is retried
     attempts: 6,
     prefetchBudget: 64 * 1024 * 1024,  // bytes one prefetch hint may queue
@@ -74,8 +74,14 @@ addToLibrary({
         const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(base + '\n' + text)));
         const key = Array.from(digest.subarray(0, 12), b => b.toString(16).padStart(2, '0')).join('');
         const root = await (await navigator.storage.getDirectory()).getDirectoryHandle('stream-cache', { create: true });
-        for await (const name of root.keys())
-          if (name !== key) await root.removeEntry(name, { recursive: true }).catch(() => {});
+        // Only this game's earlier caches go: a launcher serving several games
+        // keeps one cache per game, each marked with its base URL (base.txt).
+        for await (const [name, handle] of root.entries()) {
+          if (name === key || handle.kind !== 'directory') continue;
+          let owner = null;
+          try { owner = await (await (await handle.getFileHandle('base.txt')).getFile()).text(); } catch {}
+          if (owner === null || owner === base) await root.removeEntry(name, { recursive: true }).catch(() => {});
+        }
         disk = await root.getDirectoryHandle(key, { create: true });
         for await (const [name, handle] of disk.entries())
           if (name === 'base.txt') continue;
@@ -135,7 +141,9 @@ addToLibrary({
         await out.close();
         await part.move(name);
         onDisk.add(name);
-        stats.filled += bytes.length;
+        // Only the chunks the background fill counts towards its total: an
+        // on-demand folder's files, fetched as the game opens them, are not.
+        if (!fillChunks || fillChunks.has(name)) stats.filled += bytes.length;
       } catch (error) {
         if (error && error.name === 'QuotaExceededError') {
           diskWritable = false;
@@ -193,15 +201,14 @@ addToLibrary({
         .finally(() => { active[p]--; running.delete(job); pump(); });
     }
     function pump() {
-      // A read the guest waits on gets the whole connection: background
-      // downloads in flight are cancelled and fetched again later.
-      if (waitingReads || queue[0].length)
-        for (const job of running)
-          if (job.entry.priority === 2) job.controller.abort();
       for (let p = 0; p < 2; ++p)
         while (queue[p].length && active[0] + active[1] < cfg.demandSlots) start(p);
-      // The background fill never competes with a read the guest waits on.
-      if (!waitingReads && !queue[0].length && !queue[1].length && !active[0] && !active[1])
+      // The background fill runs beside the guest's reads, which have their
+      // own slots: it only holds back while reads are still queued. Cancelling
+      // it for every waiting read starved it completely in a game that streams
+      // its music (a read every few seconds), and a remote connection has
+      // bandwidth for both.
+      if (!queue[0].length)
         while (queue[2].length && active[2] < cfg.backgroundSlots) start(2);
     }
     function promote(key, priority) {
@@ -327,6 +334,14 @@ addToLibrary({
         manifest.byName.set(path.toLowerCase(), [path, size]);
         manifest.sizes.set(path, size);
       }
+      // Folders the background fill leaves alone (on-demand.txt beside the
+      // manifest, [web] on_demand); a game reads them as it needs them.
+      manifest.onDemand = [];
+      try {
+        const listed = await fetch(info.base + '/on-demand.txt', { cache: 'no-cache' });
+        if (listed.ok)
+          manifest.onDemand = (await listed.text()).split('\n').map(s => s.trim().toLowerCase()).filter(Boolean);
+      } catch {}
       ready = openCache(text, info.base).then(() => { setTimeout(fill, 0); setInterval(report, 30000); });
       return manifest;
     }
@@ -402,11 +417,14 @@ addToLibrary({
     // streams from is then completed early), then everything else from the
     // smallest up, so large movies and music arrive last.
     const touched = new Set();
+    let fillChunks = null; // chunk names the fill's total counts
     async function fill() {
       if (!disk || !manifest) return;
+      const onDemand = path => manifest.onDemand.some(folder => path.toLowerCase().startsWith(folder));
+      const filling = manifest.files.filter(([path]) => !onDemand(path));
       try {
         const estimate = navigator.storage.estimate ? await navigator.storage.estimate() : null;
-        const total = manifest.files.reduce((sum, [, size]) => sum + size, 0);
+        const total = filling.reduce((sum, [, size]) => sum + size, 0);
         if (estimate && estimate.quota - estimate.usage < total * 1.05) {
           console.warn('[stream] not enough browser storage to keep the whole installation; streaming on demand only');
           return;
@@ -414,12 +432,14 @@ addToLibrary({
       } catch {}
       const files = new Map();
       let filled = 0, total = 0;
-      for (const [path, size] of manifest.files) {
+      fillChunks = new Set();
+      for (const [path, size] of filling) {
         const step = span(size), count = Math.max(1, Math.ceil(size / step));
         files.set(path, { path, size, count, cursor: 0 });
         for (let index = 0; index < count; ++index) {
           const bytes = Math.min(size, (index + 1) * step) - index * step;
           total += bytes;
+          fillChunks.add(chunkName(path, index));
           if (onDisk.has(chunkName(path, index))) filled += bytes;
         }
       }
@@ -436,9 +456,7 @@ addToLibrary({
         }
         return -1;
       };
-      const later = [];  // chunks whose download a guest read preempted
       const pick = () => {
-        if (later.length) return later.shift();
         for (const path of touched) {
           const file = files.get(path);
           const index = file ? missing(file) : -1;
@@ -457,7 +475,6 @@ addToLibrary({
           try {
             await chunk({ url, path: file.path, size: file.size }, index, 2);
           } catch (error) {
-            if (error.preempted) { later.push(work); continue; }
             console.warn('[stream] background download skipped', file.path, error.message || error.status);
           }
         }
@@ -479,6 +496,8 @@ addToLibrary({
       const message = {
         filled: stats.filled, total: stats.fillTotal, network: stats.networkBytes,
         cached: !!disk, retries: stats.retries,
+        // Folders left to load as the game opens them: the total leaves them out.
+        onDemand: manifest && manifest.onDemand ? manifest.onDemand.length : 0,
       };
       if (channel) channel.postMessage(message);
       console.log(`[stream] ${(stats.filled / 1048576).toFixed(0)}/${(stats.fillTotal / 1048576).toFixed(0)} MiB kept locally; ` +

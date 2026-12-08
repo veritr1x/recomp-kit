@@ -326,6 +326,13 @@ def load(game_dir):
         if len(set(free_run)) != len(free_run):
             raise ValueError("%s: [hooks] free_run must not name a function twice" % source)
     cfg.setdefault("bundle", {}).setdefault("exclude", [])
+    # Folders of a streamed install the browser fetches only when the game
+    # opens a file in them, and keeps; the background download skips them
+    # (a game with gigabytes of discs it reads one at a time).
+    on_demand = cfg.setdefault("web", {}).setdefault("on_demand", [])
+    if (not isinstance(on_demand, list) or not all(isinstance(d, str) and d for d in on_demand)
+            or any(d.startswith("/") or "\\" in d or ".." in d.split("/") for d in on_demand)):
+        raise ValueError("%s: [web] on_demand must be a list of folders inside the install" % source)
     touch = cfg.setdefault("touch", {})
     touch.setdefault("keypad", "auto")
     if touch["keypad"] not in ("auto", "hidden"):
