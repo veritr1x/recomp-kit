@@ -315,6 +315,25 @@ def load(game_dir):
     tracks = cfg.setdefault("media", {}).setdefault("cd_tracks", [])
     if not isinstance(tracks, list) or not all(isinstance(v, str) for v in tracks):
         raise ValueError("%s: [media] cd_tracks must be a list of strings" % source)
+    # [registry."HKEY_LOCAL_MACHINE\\SOFTWARE\\Vendor\\Game"] Name = "text" | 123:
+    # what an installer would have written. A profile starts with these, and a
+    # value the game writes itself replaces them (runtime/misc.cpp registry_load).
+    registry = cfg.setdefault("registry", {})
+    hives = ("HKEY_CLASSES_ROOT", "HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE", "HKEY_USERS",
+             "HKEY_CURRENT_CONFIG")
+    if not isinstance(registry, dict):
+        raise ValueError("%s: [registry] must be a table of keys" % source)
+    for key, values in registry.items():
+        if (not isinstance(values, dict) or key.split("\\", 1)[0].upper() not in hives
+                or any(ord(c) < 32 or c == '"' for c in key)):
+            raise ValueError("%s: [registry] %r must be a table under a full hive name such as "
+                             "HKEY_LOCAL_MACHINE" % (source, key))
+        for name, value in values.items():
+            if isinstance(value, bool) or not (
+                    (isinstance(value, int) and 0 <= value <= 0xffffffff)
+                    or (isinstance(value, str) and not any(ord(c) < 32 for c in value))):
+                raise ValueError("%s: [registry] %s value %r must be a string or a 32-bit "
+                                 "unsigned integer" % (source, key, name))
     hooks = cfg.setdefault("hooks", {})
     # [hooks] free_run: translated functions whose guest code runs without the scheduler's
     # baton (runtime/win32.h sched_free_run_enter); rendered as RECOMP_HOOK_FREE_RUN.
@@ -341,6 +360,12 @@ def load(game_dir):
         raise ValueError("%s: [settings] rows may name only %s, not %s"
                          % (source, ", ".join(SETTINGS_ROWS), ", ".join(map(repr, unknown))))
     settings["rows"] = rows
+    # [settings] wide_view: the wide view a new profile starts with. A game that
+    # composes whole screens on the CPU over its 3D (setup and pause screens,
+    # say) shows them at 4:3 only, so it starts narrow.
+    wide = settings.setdefault("wide_view", True)
+    if not isinstance(wide, bool):
+        raise ValueError("%s: [settings] wide_view must be true or false" % source)
     launcher = cfg.setdefault("launcher", {})
     launcher.setdefault("title", game["name"])
     launcher.setdefault("store", "")
@@ -357,6 +382,10 @@ def load(game_dir):
     setup_dirs = cfg.setdefault("setup", {}).setdefault("required_dirs", [])
     if not isinstance(setup_dirs, list):
         raise ValueError("%s: [setup] required_dirs must be a list" % source)
+    # The switches the original launcher passed, which a game may refuse to
+    # start without (its folder, a CD drive, a graphics card).
+    if not isinstance(cfg["setup"].setdefault("guest_args", ""), str):
+        raise ValueError("%s: [setup] guest_args must be a string" % source)
     globals_path = game_dir / translate.get("globals", "globals.toml")
     with globals_path.open("rb") as fh:
         cfg["globals"] = tomllib.load(fh).get("globals", {})

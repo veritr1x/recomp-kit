@@ -14,8 +14,12 @@ namespace {
 const char *keys[] = {"rendering",        "ui_scale",    "wide_view",           "window",
                       "classic_mode",     "frame_limit", "performance_overlay", "hd_textures",
                       "texture_filtering"};
-int desired[DISPLAY_ROW_COUNT] = {0, 0, 1, 0, 0, 0, 0, 1, 3};
-std::atomic<int> classic{0}, scale{0}, wide{1}, fps{0}, overlay{0}, textures{1}, filtering{3};
+#ifndef RECOMP_WIDE_VIEW_DEFAULT
+#define RECOMP_WIDE_VIEW_DEFAULT 1
+#endif
+int desired[DISPLAY_ROW_COUNT] = {0, 0, RECOMP_WIDE_VIEW_DEFAULT, 0, 0, 0, 0, 1, 3};
+std::atomic<int> classic{0}, scale{0}, wide{RECOMP_WIDE_VIEW_DEFAULT}, fps{0}, overlay{0},
+    textures{1}, filtering{3};
 int scene_w = 0, scene_h = 0; // guest baton only
 // -1 not reported (no renderer), 0 empty, 1 replacement textures, 2 terrain detail only
 std::atomic<int> pack_contents{-1};
@@ -35,7 +39,7 @@ void mods_display_reset() {
     probed = false;
     modes = {{640, 480, 16}};
     desired[0] = desired[1] = desired[3] = desired[4] = 0;
-    desired[2] = 1;
+    desired[2] = RECOMP_WIDE_VIEW_DEFAULT;
     desired[DISPLAY_FPS] = desired[DISPLAY_OVERLAY] = 0;
     desired[DISPLAY_TEXTURES] = 1;
     desired[DISPLAY_FILTERING] = 3;
@@ -44,7 +48,7 @@ void mods_display_reset() {
     pack_contents = -1;
     classic = 0;
     scale = 0;
-    wide = 1;
+    wide = RECOMP_WIDE_VIEW_DEFAULT;
     fps = overlay = 0;
     scene_w = scene_h = 0;
 }
@@ -92,7 +96,8 @@ void mods_display_init() {
         // older profile saved: Enhanced, automatic scale, wide view, the
         // game's own pacing, the pack and 8x filtering. The saved value stays
         // on disk for a build that lists the row again.
-        static const int neutral[DISPLAY_ROW_COUNT] = {0, 0, 1, 0, 0, 0, 0, 1, 3};
+        static const int neutral[DISPLAY_ROW_COUNT] = {0, 0, RECOMP_WIDE_VIEW_DEFAULT, 0, 0, 0, 0,
+                                                       1, 3};
         if (!mods_settings_row_listed(i) && i != DISPLAY_WINDOW && i != DISPLAY_OVERLAY)
             desired[i] = neutral[i];
     }

@@ -77,6 +77,13 @@ def render_header(cfg):
     lines.append("#define RECOMP_RESUMABLE_STACKS %d" %
                  int(cfg["translate"].get("resumable_stacks", False)))
     lines.append("#define RECOMP_CD_AUDIO_TRACKS %s" % c_string_list(cfg.get("media", {}).get("cd_tracks", [])))
+    # Registry values a new profile starts with: {key, name, type, string, dword},
+    # REG_SZ (1) for a string and REG_DWORD (4) for an integer, ending in a null key.
+    rows = ["{%s, %s, %du, %s, %su}" % (c_string(key), c_string(name), 1 if isinstance(v, str) else 4,
+                                      c_string(v) if isinstance(v, str) else "0",
+                                      0 if isinstance(v, str) else v)
+            for key, values in sorted(cfg["registry"].items()) for name, v in sorted(values.items())]
+    lines.append("#define RECOMP_REGISTRY_DEFAULTS {%s}" % "".join(r + ", " for r in rows + ["{0, 0, 0u, 0, 0u}"])[:-2])
     # Auxiliary modules the loader maps beside the image: {name, developer path, sha256, base, size}.
     lines.append("#define RECOMP_AUX_MODULE_COUNT %d" % len(cfg["aux_modules"]))
     lines.append("#define RECOMP_AUX_MODULES {%s}" % ", ".join(
@@ -93,6 +100,7 @@ def render_header(cfg):
     # One bit per settings-page row, in game_config.SETTINGS_ROWS order.
     mask = sum(1 << i for i, row in enumerate(game_config.SETTINGS_ROWS) if row in cfg["settings"]["rows"])
     lines.append("#define RECOMP_SETTINGS_ROWS 0x%03xu" % mask)
+    lines.append("#define RECOMP_WIDE_VIEW_DEFAULT %d" % int(cfg["settings"]["wide_view"]))
     # The launcher's data: what to call the game, where to get it, where an
     # install may be, and what an import copies (host/launcher/).
     launcher = cfg["launcher"]
@@ -103,6 +111,7 @@ def render_header(cfg):
     lines.append("#define RECOMP_LAUNCHER_STEAM_IDS %s" % c_string_list(launcher["steam_ids"]))
     lines.append("#define RECOMP_LAUNCHER_MIN_FREE_MB %du" % launcher["min_free_mb"])
     lines.append("#define RECOMP_REQUIRED_DIRS %s" % c_string_list(cfg["setup"]["required_dirs"]))
+    lines.append("#define RECOMP_GUEST_ARGS_DEFAULT %s" % c_string(cfg["setup"]["guest_args"]))
     lines.append("#define RECOMP_BUNDLE_EXCLUDE %s" % c_string_list(cfg["bundle"]["exclude"]))
     for key, value in sorted(cfg.get("hooks", {}).items()):
         macro = "RECOMP_HOOK_" + key.upper()
