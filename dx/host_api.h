@@ -185,6 +185,10 @@ struct HostAudioPlay {
     int32_t pan;           // hundredths of a dB, -10000..10000
     uint32_t start_offset; // bytes into pcm
 };
+// Whether a Direct3D target is drawn off screen and shown by the game blitting
+// it onto its screen, under [direct3d] render_target_write_only. Such a world
+// keeps the game's own width and is presented boxed at its aspect.
+int host_scene_is_offscreen(uint32_t surface);
 void host_audio_play(const HostAudioPlay *p);
 // Turns a looping channel into an appendable stream, continuing from where it
 // has reached rather than starting again: the remainder of the current lap is
@@ -445,6 +449,10 @@ uint32_t host_frame_record_count(HostFrameHandle f);
 const HostBlitRecord *host_frame_record(HostFrameHandle f, uint32_t i);
 uint32_t host_frame_first_hud_seq(HostFrameHandle f); /* UINT32_MAX when no HUD record */
 int host_frame_had_draws(HostFrameHandle f);
+// The sequence number of the frame's last 3D draw, 0 when it has none. Draws
+// and blit records are numbered from one counter, so a record with a lower
+// number was in the target before that draw.
+uint32_t host_frame_last_draw_seq(HostFrameHandle f);
 HostSurfaceId host_frame_render_surface(HostFrameHandle f);
 /* The display palette version this frame ended under. A frame whose only
  * change was a palette write - an 8-bit fade, a colour cycle - has a picture

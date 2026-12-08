@@ -78,6 +78,10 @@ static const uint8_t IID_IDirectDrawColorControl_[16] =
     IID_BYTES(0x4B9F0EE0, 0x0D7E, 0x11D0, 0x9B, 0x06, 0x00, 0xA0, 0xC9, 0x03, 0xA3, 0xB8);
 
 namespace {
+// [direct3d] render_target_write_only: the game never reads its 3D render
+// target back (see Surface_Lock and Blt). ddraw_set_render_target_write_only
+// changes it for tests.
+bool g_rt_write_only = RECOMP_RT_WRITE_ONLY != 0;
 void (*present_first_write)() = nullptr;
 void (*present_seal)() = nullptr;
 std::mutex present_release_mutex;
@@ -404,8 +408,18 @@ void fill_desc(uint32_t addr, const ComObj *s, bool v2, uint32_t lpsurface) {
         wr32(addr + DDSD_OFF_ckDestBlt + DDCK_OFF_lo, s->ckey_dst_lo);
         wr32(addr + DDSD_OFF_ckDestBlt + DDCK_OFF_hi, s->ckey_dst_hi);
     }
+    if (s->mip_levels) {
+        flags |= DDSD_MIPMAPCOUNT;
+        wr32(addr + DDSD_OFF_dwMipMapCount, s->mip_levels);
+    }
     wr32(addr + DDSD_OFF_dwFlags, flags);
-    wr32(addr + desc_caps_off(), s->caps); // DDSCAPS2's upper dwords stay zero
+    // DDSCAPS2's upper dwords stay zero. A texture created with no memory
+    // flag lands in video memory on a hardware device, and DirectDraw says
+    // so: a game may keep a texture only when Load left it there.
+    uint32_t caps = s->caps;
+    if ((caps & DDSCAPS_TEXTURE) && !(caps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_VIDEOMEMORY)))
+        caps |= DDSCAPS_VIDEOMEMORY | DDSCAPS_LOCALVIDMEM;
+    wr32(addr + desc_caps_off(), caps);
 }
 
 // ---------------------------------------------------------------------------
@@ -1707,6 +1721,15 @@ uint32_t host_frame_first_hud_seq(HostFrameHandle f) {
     auto it = frames().find(f.id);
     return it == frames().end() ? 0xffffffffu : it->second.first_hud_seq;
 }
+uint32_t host_frame_last_draw_seq(HostFrameHandle f) {
+    auto it = frames().find(f.id);
+    if (it == frames().end())
+        return 0;
+    uint32_t last = 0;
+    for (const auto *d : it->second.draws)
+        last = std::max(last, d->seq);
+    return last;
+}
 int host_frame_had_draws(HostFrameHandle f) {
     auto it = frames().find(f.id);
     return it == frames().end() ? 0 : (it->second.had_draws ? 1 : 0);
@@ -2888,7 +2911,14 @@ void Surface_Blt(X86 *c) {
         if (keys.dst)
             ++g_access_ref().dstkey_read;
         ddraw_refresh_retained_writes(src, sr);
-        d3d_read_surface(src, sr, HOST_READ_BLT_SOURCE);
+        // Showing the 3D target by blitting it to the screen, with no keys,
+        // is a present: the compositor takes the picture from the GPU. With
+        // the per-game promise that the target is never read back, no copy
+        // of it is needed on the CPU.
+        const bool rt_present = g_rt_write_only && src->id == d3d_render_target_id() &&
+                                surface_is_on_screen(dst) && !keys.src && !keys.dst;
+        if (!rt_present)
+            d3d_read_surface(src, sr, HOST_READ_BLT_SOURCE);
         if (keys.dst)
             d3d_read_surface(dst, d, HOST_READ_DSTKEY);
         // Recorded BEFORE the preservation, not just before the copy: a
@@ -2989,7 +3019,10 @@ void Surface_BltFast(X86 *c) {
     if (keys.dst)
         ++g_access_ref().dstkey_read;
     ddraw_refresh_retained_writes(src, sr);
-    d3d_read_surface(src, sr, HOST_READ_BLT_SOURCE);
+    // The same present-by-blit as in Blt (render_target_write_only).
+    if (!(g_rt_write_only && src->id == d3d_render_target_id() && surface_is_on_screen(dst) &&
+          !keys.src && !keys.dst))
+        d3d_read_surface(src, sr, HOST_READ_BLT_SOURCE);
     if (keys.dst)
         d3d_read_surface(dst, d, HOST_READ_DSTKEY);
     uint8_t *cov = record_blit(dst, d, src, sr, keys, false, 0);
@@ -3047,6 +3080,30 @@ void Surface_EnumAttachedSurfaces(X86 *c) {
 }
 
 DX_STUB(Surface_EnumOverlayZOrders, DDERR_NOTAOVERLAYSURFACE)
+
+// [direct3d] flip_waits_for_refresh: a primary Flip waits for a refresh, as on
+// a vsync-locked card; DDFLIP_NOVSYNC skips it. `true` waits for the display's
+// next refresh, or a 60 Hz clock on a presenter with no display (the headless
+// smoke run). A rate in Hz waits on a fixed grid at that rate instead, for a
+// game that counts frames (a menu repeating a held key every frame) and must
+// run at the rate it was made for whatever the display runs at. The wait is a
+// scheduler sleep (see dxgi.cpp's Present).
+//
+// A millisecond sleep can wake a little before the refresh it waited for, and
+// the next flip would then find that same refresh ahead of it: two frames in
+// one period. So each wait aims at least most of a period past the last one.
+void wait_for_refresh() {
+    static uint64_t last_target = 0;
+    constexpr uint64_t period = 1000000000ull / (RECOMP_FLIP_HZ ? RECOMP_FLIP_HZ : 60);
+    const uint64_t now = os_monotonic_ns();
+    const double host = RECOMP_FLIP_HZ ? 0.0 : host_present_refresh_delay(1);
+    uint64_t target = host > 0 ? now + uint64_t(host * 1e9) : now + period - now % period;
+    if (last_target && target < last_target + period * 3 / 4)
+        target = last_target + period;
+    last_target = target;
+    if (target > now)
+        guest_sleep_ms(uint32_t((target - now + 999999) / 1000000));
+}
 
 // Rotate the flip chain and present the resulting primary surface. Surface identities
 // and recorded revisions must follow the exchanged storage, not just the COM pointers.
@@ -3111,6 +3168,8 @@ void Surface_Flip(X86 *c) {
     // a frame in half.
     if (s->is_primary)
         seal_frame("primary flip");
+    if (RECOMP_FLIP_WAITS_FOR_REFRESH && s->is_primary && !(arg(c, 2) & DDFLIP_NOVSYNC))
+        wait_for_refresh();
     com_ret(c, DD_OK);
 }
 
@@ -3345,7 +3404,12 @@ void Surface_Lock(X86 *c) {
     note_lock_access(arg(c, 3));
     if (!(arg(c, 3) & DDLOCK_READONLY))
         presenter_write();
-    d3d_read_surface(s, r, (arg(c, 3) & DDLOCK_WRITEONLY) ? HOST_READ_LOCK_WRITE : HOST_READ_LOCK);
+    // A game that only writes into its 3D target when it locks it (menu
+    // text drawn there) needs no copy of the GPU picture first: the
+    // writes are recorded and layered over it. Opt-in per game.
+    if (!(g_rt_write_only && s->id == d3d_render_target_id()))
+        d3d_read_surface(s, r,
+                         (arg(c, 3) & DDLOCK_WRITEONLY) ? HOST_READ_LOCK_WRITE : HOST_READ_LOCK);
     // A Lock is a write about to happen: the guest takes a pointer and the
     // shim never sees the stores. Any revision a frame is holding has to be
     // taken now, because after this there is no "before" left.
@@ -3372,12 +3436,11 @@ void Surface_Lock(X86 *c) {
     }
     uint32_t p = s->pixels + (uint32_t)off;
     bool v2 = desc_is_v2(desc, this_is_v2_iface(c));
+    // A partial lock moves lpSurface to the rectangle but still reports the
+    // whole surface's width and height, as DirectDraw (and Wine) do. A game's
+    // glyph copy bounds sheet coordinates by these, so reporting the
+    // rectangle's extent drew only the glyph at the sheet's origin.
     fill_desc(desc, s, v2, p);
-    // A partial lock reports the sub-rectangle's extent, as DirectDraw does.
-    if (rect_addr) {
-        wr32(desc + DDSD_OFF_dwWidth, (uint32_t)(r[2] - r[0]));
-        wr32(desc + DDSD_OFF_dwHeight, (uint32_t)(r[3] - r[1]));
-    }
     // What this region holds now, so Unlock can record what the guest's own
     // stores changed. EVERY accepted lock, not only the outermost: a nested
     // lock can name a different rectangle, and one taken beneath a read-only
@@ -3449,11 +3512,27 @@ void Surface_SetColorKey(X86 *c) {
         return;
     }
     bool src = (flags & DDCKEY_SRCBLT) != 0;
+    // A texture's source key is part of what the renderer was sent: a game
+    // may key its textures after Load has uploaded them, and a key that never
+    // reached the renderer drew every tree as an opaque square.
+    const bool had = s->has_ckey_src;
+    const uint32_t had_lo = s->ckey_src_lo, had_hi = s->ckey_src_hi;
+    auto resend_if_key_changed = [&]() {
+        if (s->has_ckey_src == had &&
+            (!had || (s->ckey_src_lo == had_lo && s->ckey_src_hi == had_hi)))
+            return;
+        ddraw_after_write(s);
+        if (s->texture_handle)
+            d3d_upload_texture(s);
+        else
+            s->tex_dirty = true;
+    };
     if (!ck) {
         if (src)
             s->has_ckey_src = false;
         else
             s->has_ckey_dst = false;
+        resend_if_key_changed();
         com_ret(c, DD_OK);
         return;
     }
@@ -3468,6 +3547,7 @@ void Surface_SetColorKey(X86 *c) {
         s->ckey_src_lo = lo;
         s->ckey_src_hi = hi;
         s->has_ckey_src = true;
+        resend_if_key_changed();
     } else {
         s->ckey_dst_lo = lo;
         s->ckey_dst_hi = hi;
@@ -4286,6 +4366,49 @@ void create_surface(X86 *c, bool v2_iface) {
         tail = b;
         dd->surfaces.push_back(b->id);
     }
+    // A complex mipmap: each smaller level hangs behind the one above it,
+    // in the same chain a flip chain uses, so GetAttachedSurface with
+    // DDSCAPS_MIPMAP walks it and the levels die with the top one. Without
+    // DDSD_MIPMAPCOUNT the chain runs down to 1x1. Texture Load and the
+    // renderer use the top level; the others are memory the game may fill.
+    if ((caps & DDSCAPS_MIPMAP) && (caps & DDSCAPS_COMPLEX) && !nback) {
+        uint32_t full = 0; // levels down to 1x1
+        for (uint32_t w = s->width, h = s->height; ++full, w > 1 || h > 1;)
+            w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1;
+        uint32_t levels = (flags & DDSD_MIPMAPCOUNT) ? rd32(desc + DDSD_OFF_dwMipMapCount) : 0;
+        if (levels > full) { // DirectDraw refuses more levels than the chain has
+            com_release(s);
+            com_ret(c, DDERR_INVALIDPARAMS);
+            return;
+        }
+        if (!levels)
+            levels = full;
+        s->mip_levels = levels;
+        for (uint32_t i = 1; i < levels; ++i) {
+            ComObj *m = com_new(K_SURFACE);
+            m->implicit_backbuffer = true;
+            m->owner_dd = dd->id;
+            m->width = std::max(1u, s->width >> i);
+            m->height = std::max(1u, s->height >> i);
+            m->bpp = s->bpp;
+            m->rmask = s->rmask;
+            m->gmask = s->gmask;
+            m->bmask = s->bmask;
+            m->amask = s->amask;
+            m->caps = caps & ~DDSCAPS_COMPLEX;
+            m->mip_levels = levels - i;
+            if (!surface_alloc_pixels(m)) {
+                com_release(m);
+                com_release(s);
+                com_ret(c, DDERR_OUTOFMEMORY);
+                return;
+            }
+            tail->back_obj = m->id;
+            m->front_obj = s->id;
+            tail = m;
+            dd->surfaces.push_back(m->id);
+        }
+    }
     dd->surfaces.push_back(s->id);
     ComIface want = v2_iface ? IF_DDSURFACE4 : IF_DDSURFACE;
     uint32_t view = com_view(s, want);
@@ -5020,4 +5143,15 @@ extern "C" void ddraw_gdi_end_primary(uint32_t dc) {
         surface_pixels_changed(s);
         baseline_note_revision(s, before);
     }
+}
+
+void ddraw_set_render_target_write_only(bool on) {
+    g_rt_write_only = on;
+}
+
+int host_scene_is_offscreen(uint32_t surface) {
+    if (!g_rt_write_only)
+        return 0;
+    const ComObj *s = com_get(surface);
+    return s && s->kind == K_SURFACE && !surface_is_on_screen(s) ? 1 : 0;
 }
