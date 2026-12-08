@@ -113,6 +113,23 @@ void il_Add(X86 *c) {
     GdiImage image;
     set_eax(c, il && bitmap_image(arg(c, 1), arg(c, 2), &image) ? uint32_t(add(*il, image)) : NONE);
 }
+// AddMasked(list, bitmap, colour): pixels of that colour (a COLORREF, 0x00bbggrr) are clear.
+void il_AddMasked(X86 *c) {
+    ImageList *il = list(arg(c, 0));
+    GdiImage image;
+    if (!il || !bitmap_image(arg(c, 1), 0, &image)) {
+        set_eax(c, NONE);
+        return;
+    }
+    uint32_t cr = arg(c, 2), rgb = (cr & 0xff) << 16 | (cr & 0xff00) | (cr >> 16 & 0xff);
+    for (auto &px : image.pixels)
+        if ((px & 0xffffff) == rgb)
+            px = 0;
+    set_eax(c, uint32_t(add(*il, image)));
+}
+void il_SetDragCursorImage(X86 *c) {
+    set_eax(c, 1);
+}
 void il_Replace(X86 *c) {
     ImageList *il = list(arg(c, 0));
     GdiImage image;
@@ -600,6 +617,8 @@ const ImportShim shims[] = {
 #define I(name, n) {"COMCTL32.dll", "ImageList_" #name, n, il_##name}
     I(Create, 5),
     I(Add, 3),
+    I(AddMasked, 3),
+    I(SetDragCursorImage, 4),
     I(Replace, 4),
     I(ReplaceIcon, 3),
     I(Remove, 2),

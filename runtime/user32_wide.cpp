@@ -1,5 +1,6 @@
 // UTF-16 window entry points share the ANSI window and message model. Temporary
 // conversion buffers live in the guest arena and are freed after synchronous callbacks.
+#include "codepage.h"
 #include "user32_internal.h"
 #include "resources.h"
 #include "memory.h"
@@ -21,7 +22,7 @@ uint32_t wide_units(const std::string &s) {
 uint32_t put_text(uint32_t out, uint32_t cap, const std::string &text, bool wide) {
     if (!out || !cap || cap > 0x1000000 || !gm_valid(out, cap * (wide ? 2 : 1)))
         return 0;
-    return wide ? gm_put_wstr(out, text, cap) : gm_put_str(out, text.c_str(), cap);
+    return wide ? gm_put_wstr(out, text, cap) : gm_put_str(out, utf8_to_cp1252(text).c_str(), cap);
 }
 void alias_ansi(X86 *c, const char *name) {
     for (size_t i = 0; i < g_user32_shim_count; ++i)
@@ -41,7 +42,7 @@ uint32_t deliver_message(X86 *c, uint32_t hwnd, uint32_t msg, uint32_t wp, uint3
     if (wide == target_wide || (msg != 0xc && msg != 0xd))
         return host_dispatch_to_wndproc(c, hwnd, msg, wp, lp);
     if (msg == 0xc) {
-        std::string text = wide ? gm_wstr(lp) : gm_str(lp);
+        std::string text = wide ? gm_wstr(lp) : cp1252_to_utf8(gm_str(lp));
         uint32_t cap = uint32_t(text.size()) + 1;
         uint32_t tmp = heap_alloc(cap * 2, true);
         if (!tmp)
@@ -57,7 +58,7 @@ uint32_t deliver_message(X86 *c, uint32_t hwnd, uint32_t msg, uint32_t wp, uint3
     if (!tmp)
         return 0;
     host_dispatch_to_wndproc(c, hwnd, msg, wp, tmp);
-    std::string text = target_wide ? gm_wstr(tmp, wp) : gm_str(tmp, wp);
+    std::string text = target_wide ? gm_wstr(tmp, wp) : cp1252_to_utf8(gm_str(tmp, wp));
     uint32_t result = put_text(lp, wp, text, wide);
     heap_free(tmp);
     return result;
@@ -100,6 +101,13 @@ void def_frame(X86 *c) {
     uint32_t fn = imports_resolve("USER32.dll", "DefWindowProcW");
     set_eax(c, guest_call(c, fn, arg(c, 0), arg(c, 2), arg(c, 3), arg(c, 4)));
 }
+void def_frame_a(X86 *c) {
+    uint32_t fn = imports_resolve("USER32.dll", "DefWindowProcA");
+    set_eax(c, guest_call(c, fn, arg(c, 0), arg(c, 2), arg(c, 3), arg(c, 4)));
+}
+void def_a(X86 *c) {
+    def_window_proc(c, false);
+}
 void call_proc(X86 *c) {
     set_eax(c, guest_call(c, arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4)));
 }
@@ -124,9 +132,9 @@ void unregister_w(X86 *c) {
             ++i;
     set_eax(c, 1);
 }
-void class_info(X86 *c) {
+void class_info_named(X86 *c, bool wide) {
     ensure_system_classes();
-    auto it = classes().find(class_key(arg(c, 1), true));
+    auto it = classes().find(class_key(arg(c, 1), wide));
     uint32_t p = arg(c, 2);
     if (it == classes().end() || !p || !gm_valid(p, 40)) {
         set_eax(c, 0);
@@ -138,6 +146,12 @@ void class_info(X86 *c) {
     for (uint32_t i = 0; i < 10; ++i)
         wr32(p + 4 * i, values[i]);
     set_eax(c, 1);
+}
+void class_info(X86 *c) {
+    class_info_named(c, true);
+}
+void class_info_a(X86 *c) {
+    class_info_named(c, false);
 }
 void class_long(X86 *c, bool set) {
     Window *w = find_window(arg(c, 0));
@@ -201,6 +215,9 @@ void set_class_long(X86 *c) {
 }
 void get_text(X86 *c) {
     set_eax(c, deliver_message(c, arg(c, 0), 0xd, arg(c, 2), arg(c, 1), true));
+}
+void get_text_a(X86 *c) {
+    set_eax(c, deliver_message(c, arg(c, 0), 0xd, arg(c, 2), arg(c, 1), false));
 }
 void set_text(X86 *c) {
     set_eax(c, deliver_message(c, arg(c, 0), 0xc, 0, arg(c, 1), true));
@@ -266,6 +283,37 @@ void load_string(X86 *c) {
         }
         p += n * 2;
     }
+    set_eax(c, 0);
+}
+// LoadStringA: the same string, narrowed to Latin-1 (characters past it as '?').
+void load_string_a(X86 *c) {
+    uint32_t id = arg(c, 1) & 0xffff, out = arg(c, 2), cap = arg(c, 3), bytes = 0;
+    uint32_t p = resource_data(resource_find(6, (id >> 4) + 1), &bytes), end = p + bytes;
+    for (uint32_t i = 0; p && i < 16; ++i) {
+        if (end - p < 2)
+            break;
+        uint32_t n = rd16(p);
+        p += 2;
+        if (n > (end - p) / 2)
+            break;
+        if (i == (id & 15)) {
+            if (!out || !cap)
+                break;
+            n = std::min(n, cap - 1);
+            if (!gm_valid(out, n + 1))
+                break;
+            for (uint32_t k = 0; k < n; ++k) {
+                uint32_t ch = rd16(p + k * 2);
+                g_mem[out + k] = uint8_t(ch < 0x100 ? ch : '?');
+            }
+            g_mem[out + n] = 0;
+            set_eax(c, n);
+            return;
+        }
+        p += n * 2;
+    }
+    if (out && cap && gm_valid(out, 1))
+        g_mem[out] = 0;
     set_eax(c, 0);
 }
 void load_bitmap(X86 *c) {
@@ -378,6 +426,20 @@ void draw_text_ex(X86 *c) {
         wr32(p + 16, wide_units(gm_wstr(arg(c, 1), arg(c, 2) == 0xffffffffu ? 0x8000 : arg(c, 2))));
     draw_text(c);
 }
+// DrawTextA: the text widened for the shared layout. DT_MODIFYSTRING is not
+// honoured; the caller's buffer is left as it was.
+void draw_text_a(X86 *c) {
+    uint32_t n = arg(c, 2);
+    std::string text = cp1252_to_utf8(n == 0xffffffffu ? gm_str(arg(c, 1)) : gm_str(arg(c, 1), n));
+    uint32_t w = heap_alloc(uint32_t(text.size() + 1) * 2, true);
+    if (!w) {
+        set_eax(c, 0);
+        return;
+    }
+    gm_put_wstr(w, text, uint32_t(text.size() + 1));
+    set_eax(c, gdi::draw_text(arg(c, 0), w, 0xffffffffu, arg(c, 3), arg(c, 4)));
+    heap_free(w);
+}
 uint16_t case_unit(uint16_t ch, bool upper) {
     if (upper) {
         if ((ch >= 'a' && ch <= 'z') || (ch >= 0xe0 && ch <= 0xfe && ch != 0xf7) ||
@@ -429,6 +491,20 @@ void case_bytes(X86 *c, bool upper) {
     for (; i < n && p && gm_valid(p + i, 1); ++i)
         wr8(p + i, (uint8_t)case_unit(rd8(p + i), upper));
     set_eax(c, i);
+}
+// CharLowerA/CharUpperA: one character in the low word, or a string in place.
+void case_string_a(X86 *c, bool upper) {
+    uint32_t p = arg(c, 0);
+    if (p < 0x10000) {
+        set_eax(c, case_unit(uint16_t(p & 0xff), upper));
+        return;
+    }
+    for (uint32_t i = 0; gm_valid(p + i, 1) && rd8(p + i); ++i)
+        wr8(p + i, (uint8_t)case_unit(rd8(p + i), upper));
+    set_eax(c, p);
+}
+void lower_a(X86 *c) {
+    case_string_a(c, false);
 }
 void upper_buff_a(X86 *c) {
     case_bytes(c, true);
@@ -485,7 +561,7 @@ void map_key(X86 *c) {
         result = uint32_t(std::toupper(int(code)));
     set_eax(c, result);
 }
-void key_name(X86 *c) {
+void key_name_named(X86 *c, bool wide) {
     uint32_t scan = (arg(c, 0) >> 16) & 255, vk = 0;
     uint32_t args[] = {scan, 1};
     vk = guest_call(c, imports_resolve("USER32.dll", "MapVirtualKeyW"), args, 2);
@@ -494,7 +570,13 @@ void key_name(X86 *c) {
                                                : vk == 27 ? "Esc"
                                                : vk == 9  ? "Tab"
                                                           : "");
-    set_eax(c, put_text(arg(c, 1), arg(c, 2), text, true));
+    set_eax(c, put_text(arg(c, 1), arg(c, 2), text, wide));
+}
+void key_name(X86 *c) {
+    key_name_named(c, true);
+}
+void key_name_a(X86 *c) {
+    key_name_named(c, false);
 }
 void layout_name(X86 *c) {
     set_eax(c, put_text(arg(c, 0), 9, "00000409", true) == 8);
@@ -576,9 +658,16 @@ const ImportShim shims[] = {
     W("RegisterClassW", 1, register_w),
     W("UnregisterClassW", 2, unregister_w),
     W("GetClassInfoW", 3, class_info),
+    W("GetClassInfoA", 3, class_info_a),
     W("CreateWindowExW", 12, create_w),
     W("DefWindowProcW", 4, def_w),
     W("DefFrameProcW", 5, def_frame),
+    W("DefFrameProcA", 5, def_frame_a),
+    W("DefMDIChildProcA", 4, def_a),
+    W("CallWindowProcA", 5, call_proc),
+    W("GetWindowTextA", 3, get_text_a),
+    W("DrawTextA", 5, draw_text_a),
+    W("CharLowerA", 1, lower_a),
     W("DefMDIChildProcW", 4, def_w),
     W("CallWindowProcW", 5, call_proc),
     W("PeekMessageW", 5, peek_message),
@@ -597,6 +686,7 @@ const ImportShim shims[] = {
     W("LoadImageA", 6, load_image_a),
     W("LoadIconW", 2, load_icon),
     W("LoadStringW", 4, load_string),
+    W("LoadStringA", 4, load_string_a),
     W("DrawTextW", 5, draw_text),
     W("DrawTextExW", 6, draw_text_ex),
     W("CharUpperW", 1, upper),
@@ -608,6 +698,7 @@ const ImportShim shims[] = {
     W("CharNextW", 1, next_char),
     W("MapVirtualKeyW", 2, map_key),
     W("GetKeyNameTextW", 3, key_name),
+    W("GetKeyNameTextA", 3, key_name_a),
     W("GetKeyboardLayoutNameW", 1, layout_name),
     W("LoadKeyboardLayoutW", 2, load_layout),
     W("SystemParametersInfoW", 4, spi_w),

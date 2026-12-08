@@ -49,6 +49,9 @@ struct Window {
     // know whether it is empty, which is what UpdateWindow and BeginPaint act
     // on. Showing a window invalidates it, painting it validates it.
     bool update_pending = false;
+    // Whether that region also wants its background erased: BeginPaint sends
+    // WM_ERASEBKGND first. Showing a window and InvalidateRect(.., TRUE) set it.
+    bool erase_pending = false;
     // SetLayeredWindowAttributes: LWA_COLORKEY (1) makes every pixel of that
     // colour transparent, LWA_ALPHA (2) applies one opacity to the whole
     // window. Both are honoured where the window surfaces are composited.
@@ -86,6 +89,13 @@ void pump_window_timers();
 // Whether some visible window has an update region a paint would answer.
 bool paint_pending();
 void window_created(uint32_t hwnd);
+// ShowWindow's activation: showing a top-level window activates it, hiding the
+// active one hands activation to its owner. Both sides get WM_ACTIVATE.
+void window_visibility_changed(X86 *c, uint32_t hwnd, bool shown, bool activate);
+// SetFocus: the keyboard to `hwnd` (0 for none), with WM_KILLFOCUS and WM_SETFOCUS.
+void focus_window(X86 *c, uint32_t hwnd);
+// A brush's colour, system colour brushes (COLOR_* + 1, GetSysColorBrush) included.
+bool any_brush_color(uint32_t brush, uint32_t *pixel);
 // Siblings in back-to-front stacking order, respecting WS_EX_TOPMOST.
 std::vector<uint32_t> window_z_order(uint32_t parent);
 void reorder_window(uint32_t hwnd, uint32_t after);
@@ -107,6 +117,8 @@ void display_rect(uint32_t out);
 void alias_ansi(X86 *c, const char *name);
 // Registers the system control classes (STATIC) on first use.
 void ensure_system_classes();
+// BUTTON, EDIT, COMBOBOX and the combo box's list (user32_controls.cpp), with them.
+void register_control_classes();
 // A menu from the module's resources by ID (non-zero) or by name, or 0: what
 // LoadMenuA builds, and what a window class names for its top-level windows.
 uint32_t load_menu_resource(uint32_t id, const std::string &name);
