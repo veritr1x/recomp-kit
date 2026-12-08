@@ -303,6 +303,22 @@ uint32_t variant_copy(uint32_t dst, uint32_t src, bool indirect, unsigned depth)
 void o_SysAllocStringLen(X86 *c) {
     set_eax(c, bstr_alloc(arg(c, 0), arg(c, 1)));
 }
+void o_SysStringLen(X86 *c) {
+    uint32_t b = arg(c, 0);
+    set_eax(c, b && valid(b - 4, 4) ? rd32(b - 4) / 2 : 0);
+}
+void o_VariantChangeType(X86 *c);
+// VariantChangeTypeEx(dst, src, lcid, flags, vt): the locale is the kit's fixed one.
+void o_VariantChangeTypeEx(X86 *c) {
+    X86 t = *c;
+    t.r[R_ESP] = c->r[R_ESP] - 64;
+    wr32(t.r[R_ESP] + 4, arg(c, 0));
+    wr32(t.r[R_ESP] + 8, arg(c, 1));
+    wr32(t.r[R_ESP] + 12, arg(c, 3));
+    wr32(t.r[R_ESP] + 16, arg(c, 4));
+    o_VariantChangeType(&t);
+    set_eax(c, t.r[R_EAX]);
+}
 void o_SysFreeString(X86 *c) {
     bstr_free(arg(c, 0));
     set_eax(c, 0);
@@ -555,12 +571,13 @@ void o_GetErrorInfo(X86 *c) {
 }
 const ImportShim shims[] = {
 #define O(name, n) {"OLEAUT32.dll", #name, n, o_##name}
-    O(VariantInit, 1),           O(VariantClear, 1),        O(VariantCopy, 2),
-    O(VariantCopyInd, 2),        O(VariantChangeType, 4),   O(SysAllocStringLen, 2),
-    O(SysReAllocStringLen, 3),   O(SysFreeString, 1),       O(SafeArrayCreate, 3),
-    O(SafeArrayGetLBound, 3),    O(SafeArrayGetUBound, 3),  O(SafeArrayGetElement, 3),
-    O(SafeArrayPutElement, 3),   O(SafeArrayPtrOfIndex, 3), O(SafeArrayAccessData, 2),
-    O(SafeArrayUnaccessData, 1), O(GetErrorInfo, 2)
+    O(VariantInit, 1),         O(VariantClear, 1),        O(VariantCopy, 2),
+    O(VariantCopyInd, 2),      O(VariantChangeType, 4),   O(VariantChangeTypeEx, 5),
+    O(SysStringLen, 1),        O(SysAllocStringLen, 2),   O(SysReAllocStringLen, 3),
+    O(SysFreeString, 1),       O(SafeArrayCreate, 3),     O(SafeArrayGetLBound, 3),
+    O(SafeArrayGetUBound, 3),  O(SafeArrayGetElement, 3), O(SafeArrayPutElement, 3),
+    O(SafeArrayPtrOfIndex, 3), O(SafeArrayAccessData, 2), O(SafeArrayUnaccessData, 1),
+    O(GetErrorInfo, 2)
 #undef O
 };
 } // namespace

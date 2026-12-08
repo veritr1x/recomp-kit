@@ -445,6 +445,107 @@ void create_region(X86 *c) {
     o.rect = rectangle(c, 0);
     set_eax(c, make_object(o));
 }
+// CreateRectRgnIndirect(rect).
+void create_region_indirect(X86 *c) {
+    uint32_t p = arg(c, 0);
+    if (!p || !gm_valid(p, 16)) {
+        set_eax(c, 0);
+        return;
+    }
+    Object o;
+    o.kind = Object::Region;
+    o.rect = read_rect(p);
+    set_eax(c, make_object(o));
+}
+// CreatePolygonRgn(points, count, mode): the pixels whose centres are inside,
+// row by row, by ALTERNATE (1, even-odd) or WINDING (2, non-zero) filling.
+void create_polygon_region(X86 *c) {
+    uint32_t p = arg(c, 0), n = arg(c, 1);
+    const bool winding = arg(c, 2) == 2;
+    if (!p || n < 3 || n > 0x10000 || !gm_valid(p, n * 8)) {
+        set_eax(c, 0);
+        return;
+    }
+    std::vector<std::pair<int32_t, int32_t>> pts(n);
+    int32_t top = INT32_MAX, bottom = INT32_MIN;
+    for (uint32_t i = 0; i < n; ++i) {
+        pts[i] = {int32_t(rd32(p + 8 * i)), int32_t(rd32(p + 8 * i + 4))};
+        top = std::min(top, pts[i].second);
+        bottom = std::max(bottom, pts[i].second);
+    }
+    Object o;
+    o.kind = Object::Region;
+    o.rect = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
+    if (int64_t(bottom) - top > 0x4000) {
+        set_eax(c, 0);
+        return;
+    }
+    std::vector<std::pair<double, int>> cross;
+    for (int32_t y = top; y < bottom; ++y) {
+        const double cy = y + 0.5;
+        cross.clear();
+        for (uint32_t i = 0; i < n; ++i) {
+            auto a = pts[i], b = pts[(i + 1) % n];
+            if ((a.second <= cy) == (b.second <= cy))
+                continue;
+            double x =
+                a.first + (cy - a.second) * double(b.first - a.first) / double(b.second - a.second);
+            cross.emplace_back(x, b.second > a.second ? 1 : -1);
+        }
+        std::sort(cross.begin(), cross.end());
+        int depth = 0;
+        for (size_t k = 0; k + 1 < cross.size(); ++k) {
+            depth = winding ? depth + cross[k].second : depth ^ 1;
+            if (!depth)
+                continue;
+            int32_t l = int32_t(std::ceil(cross[k].first - 0.5)),
+                    r = int32_t(std::ceil(cross[k + 1].first - 0.5));
+            if (l >= r)
+                continue;
+            o.spans.push_back({l, y, r, y + 1});
+            o.rect = {std::min(o.rect.l, l), std::min(o.rect.t, y), std::max(o.rect.r, r),
+                      std::max(o.rect.b, y + 1)};
+        }
+    }
+    if (o.spans.empty())
+        o.rect = {};
+    set_eax(c, make_object(o));
+}
+bool in_region(const Object &o, int32_t x, int32_t y) {
+    auto inside = [&](const Rect &r) { return x >= r.l && x < r.r && y >= r.t && y < r.b; };
+    return o.spans.empty() ? inside(o.rect) : std::any_of(o.spans.begin(), o.spans.end(), inside);
+}
+void point_in_region(X86 *c) {
+    auto it = objects().find(arg(c, 0));
+    set_eax(c, it != objects().end() && it->second.kind == Object::Region &&
+                   in_region(it->second, si(c, 1), si(c, 2)));
+}
+// SelectClipRgn(dc, region): the region becomes the clip; no region removes it.
+void select_clip_region(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    if (!dc) {
+        set_eax(c, 0);
+        return;
+    }
+    if (!arg(c, 1)) {
+        dc->clipped = false;
+        dc->clip.clear();
+        set_eax(c, 2);
+        return;
+    }
+    auto it = objects().find(arg(c, 1));
+    if (it == objects().end() || it->second.kind != Object::Region) {
+        set_eax(c, 0);
+        return;
+    }
+    dc->clipped = true;
+    dc->clip = region_clip(arg(c, 0), it->second);
+    set_eax(c, dc->clip.empty() ? 1 : dc->clip.size() == 1 ? 2 : 3);
+}
+// PtVisible(dc, x, y): inside the clip and drawable.
+void point_visible(X86 *c) {
+    set_eax(c, drawable(arg(c, 0), si(c, 1), si(c, 2)));
+}
 void set_region(X86 *c) {
     auto it = objects().find(arg(c, 0));
     if (it == objects().end() || it->second.kind != Object::Region) {
@@ -452,6 +553,7 @@ void set_region(X86 *c) {
         return;
     }
     it->second.rect = rectangle(c);
+    it->second.spans.clear();
     set_eax(c, 1);
 }
 void region_box(X86 *c) {
@@ -631,6 +733,11 @@ void register_draw() {
                                        G("ExtFloodFill", 5, flood),
                                        G("CreateRectRgn", 4, create_region),
                                        G("SetRectRgn", 5, set_region),
+                                       G("CreateRectRgnIndirect", 1, create_region_indirect),
+                                       G("CreatePolygonRgn", 3, create_polygon_region),
+                                       G("PtInRegion", 3, point_in_region),
+                                       G("SelectClipRgn", 2, select_clip_region),
+                                       G("PtVisible", 3, point_visible),
                                        G("GetRgnBox", 2, region_box),
                                        G("FrameRgn", 5, frame_region),
                                        G("IntersectClipRect", 5, intersect_clip),

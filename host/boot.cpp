@@ -407,7 +407,29 @@ void fault_handler(const char *name) {
     sig_write_hex8(c->r[R_ESP]);
     sig_write(" EBP=");
     sig_write_hex8(c->r[R_EBP]);
+    sig_write("\n[host] EAX=");
+    sig_write_hex8(c->r[R_EAX]);
+    sig_write(" EBX=");
+    sig_write_hex8(c->r[R_EBX]);
+    sig_write(" ECX=");
+    sig_write_hex8(c->r[R_ECX]);
+    sig_write(" EDX=");
+    sig_write_hex8(c->r[R_EDX]);
+    sig_write(" ESI=");
+    sig_write_hex8(c->r[R_ESI]);
+    sig_write(" EDI=");
+    sig_write_hex8(c->r[R_EDI]);
     sig_write("\n");
+    // The top of the guest stack: return addresses there name the callers,
+    // which EIP (the last call into the runtime) does not.
+    if (c->r[R_ESP] >= STACK_LIMIT && c->r[R_ESP] + 64 * 4 <= STACK_TOP) {
+        sig_write("[host] stack:");
+        for (uint32_t i = 0; i < 64; ++i) {
+            sig_write(i % 8 ? " " : "\n[host]   ");
+            sig_write_hex8(rd32(c->r[R_ESP] + 4 * i));
+        }
+        sig_write("\n");
+    }
     if (c->r[R_ESP] < STACK_LIMIT || c->r[R_ESP] >= STACK_TOP)
         sig_write("[host] the guest stack pointer is outside the main stack: it "
                   "overflowed, lost it, or this is a worker on its own stack\n");

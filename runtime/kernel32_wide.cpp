@@ -553,6 +553,9 @@ void k_FileTimeToLocalFileTime(X86 *c) {
         memmove(g_mem + dst, g_mem + src, 8); // The virtual machine uses UTC.
     set_eax(c, ok ? 1 : 0);
 }
+void k_LocalFileTimeToFileTime(X86 *c) {
+    k_FileTimeToLocalFileTime(c); // UTC both ways
+}
 void k_FileTimeToSystemTime(X86 *c) {
     struct tm t{};
     uint16_t ms = 0;
@@ -737,6 +740,7 @@ void k_GetCPInfoExW(X86 *c) {
 uint32_t g_cmdline_w = 0;
 std::map<std::string, uint16_t> g_atoms;
 std::map<uint16_t, uint32_t> g_atom_refs;
+std::map<uint16_t, std::string> g_atom_spelling; // as first added; g_atoms keys are lowered
 uint32_t g_next_atom = 0xc000;
 void k_GetCommandLineW(X86 *c) {
     if (!g_cmdline_w) {
@@ -996,6 +1000,7 @@ void k_GlobalAddAtomW(X86 *c) {
         if (!g_atom_refs.count(atom)) {
             g_atoms[name] = atom;
             g_atom_refs[atom] = 1;
+            g_atom_spelling[atom] = gm_wstr(p);
             set_eax(c, atom);
             return;
         }
@@ -1012,11 +1017,31 @@ void k_GlobalFindAtomW(X86 *c) {
     auto it = g_atoms.find(atom_name(p));
     set_eax(c, it == g_atoms.end() ? 0 : it->second);
 }
+// GlobalGetAtomNameA(atom, buffer, size): the name it was added with, or
+// "#n" for an integer atom; the length copied, without the terminator.
+void k_GlobalGetAtomNameA(X86 *c) {
+    uint16_t atom = uint16_t(arg(c, 0));
+    uint32_t out = arg(c, 1), size = arg(c, 2);
+    std::string name;
+    if (atom < 0xc000)
+        name = "#" + std::to_string(atom);
+    else if (auto it = g_atom_spelling.find(atom); it != g_atom_spelling.end())
+        name = it->second;
+    if (name.empty() || !out || !size || !gm_valid(out, size)) {
+        set_eax(c, 0);
+        return;
+    }
+    uint32_t n = std::min<uint32_t>(uint32_t(name.size()), size - 1);
+    memcpy(g_mem + out, name.data(), n);
+    wr8(out + n, 0);
+    set_eax(c, n);
+}
 void k_GlobalDeleteAtom(X86 *c) {
     uint16_t atom = (uint16_t)arg(c, 0);
     auto ref = g_atom_refs.find(atom);
     if (ref != g_atom_refs.end() && --ref->second == 0) {
         g_atom_refs.erase(ref);
+        g_atom_spelling.erase(atom);
         for (auto it = g_atoms.begin(); it != g_atoms.end(); ++it)
             if (it->second == atom) {
                 g_atoms.erase(it);
@@ -1125,6 +1150,7 @@ static const ImportShim g_kernel32_wide[] = {
     {"KERNEL32.dll", "GlobalAddAtomW", 1, k_GlobalAddAtomW},
     {"KERNEL32.dll", "GlobalFindAtomW", 1, k_GlobalFindAtomW},
     {"KERNEL32.dll", "GlobalDeleteAtom", 1, k_GlobalDeleteAtom},
+    {"KERNEL32.dll", "GlobalGetAtomNameA", 3, k_GlobalGetAtomNameA},
     {"KERNEL32.dll", "WaitForMultipleObjectsEx", 5, k_WaitForMultipleObjectsEx},
 
     {"KERNEL32.dll", "GetThreadLocale", 0, k_GetThreadLocale},
@@ -1149,6 +1175,7 @@ static const ImportShim g_kernel32_wide[] = {
     {"KERNEL32.dll", "OutputDebugStringW", 1, k_OutputDebugStringW},
     {"KERNEL32.dll", "GetDateFormatW", 6, k_GetDateFormatW},
     {"KERNEL32.dll", "FileTimeToLocalFileTime", 2, k_FileTimeToLocalFileTime},
+    {"KERNEL32.dll", "LocalFileTimeToFileTime", 2, k_LocalFileTimeToFileTime},
     {"KERNEL32.dll", "FileTimeToSystemTime", 2, k_FileTimeToSystemTime},
     {"KERNEL32.dll", "FileTimeToDosDateTime", 3, k_FileTimeToDosDateTime},
 
@@ -1192,6 +1219,7 @@ void kernel32_wide_reset() {
     g_cmdline_w = 0;
     g_atoms.clear();
     g_atom_refs.clear();
+    g_atom_spelling.clear();
     g_next_atom = 0xc000;
 }
 

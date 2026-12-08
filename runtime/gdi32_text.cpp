@@ -2,6 +2,8 @@
 // names one, the bundled stand-in when it names a Windows interface face, else
 // fixed 8x16 bitmap cells. No host font services or guest
 // pointers escape this file; callbacks receive temporary guest-heap records.
+#include "codepage.h"
+#include "user32_internal.h"
 #include "gdi32_internal.h"
 #include <cstdlib>
 #include "../platform/os.h"
@@ -36,6 +38,22 @@ void create_font(X86 *c) {
     memcpy(font.logfont.data(), g_mem + p, 92);
     set_eax(c, make_object(font));
 }
+// LOGFONTA is LOGFONTW with a 32-byte face name: widened into the same object.
+void create_font_a(X86 *c) {
+    uint32_t p = arg(c, 0);
+    if (!p || !gm_valid(p, 60)) {
+        set_eax(c, 0);
+        return;
+    }
+    Object font;
+    font.kind = Object::Font;
+    memcpy(font.logfont.data(), g_mem + p, 28);
+    for (uint32_t i = 0; i < 32; ++i) {
+        uint16_t ch = g_mem[p + 28 + i];
+        memcpy(font.logfont.data() + 28 + i * 2, &ch, 2);
+    }
+    set_eax(c, make_object(font));
+}
 // TEXTMETRICW is 60 bytes on x86: eleven DWORDs, four UTF-16
 // characters, five BYTE fields and three bytes of trailing padding.
 void metrics(uint32_t out, int32_t scale, uint32_t weight) {
@@ -56,10 +74,51 @@ void metrics(uint32_t out, int32_t scale, uint32_t weight) {
     wr8(out + 56, 0);
 }
 // All wide text entry points share these bitmap glyphs and DC colour/clip rules.
+// The cells hold ASCII only. A Latin-1 letter (French text: é, è, ê, à, ç)
+// is its base letter with the accent drawn over it, or under it for the
+// cedilla: "A" plus a kind, 1 grave, 2 acute, 3 circumflex, 4 diaeresis,
+// 5 tilde, 6 ring, 7 cedilla. Anything else is still '?'.
+struct Accented {
+    char base;
+    uint8_t mark;
+};
+Accented latin1(uint32_t ch) {
+    static const char *const bases =
+        "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty";
+    static const uint8_t marks[64] = {1, 2, 3, 5, 4, 6, 0, 7, 1, 2, 3, 4, 1, 2, 3, 4,
+                                      0, 5, 1, 2, 3, 5, 4, 0, 0, 1, 2, 3, 4, 2, 0, 0,
+                                      1, 2, 3, 5, 4, 6, 0, 7, 1, 2, 3, 4, 1, 2, 3, 4,
+                                      0, 5, 1, 2, 3, 5, 4, 0, 0, 1, 2, 3, 4, 2, 0, 4};
+    if (ch < 0xc0 || ch > 0xff)
+        return {'?', 0};
+    return {bases[ch - 0xc0], marks[ch - 0xc0]};
+}
+// The accent's pixels in an 8x16 cell: rows from the top (0..2) for a mark
+// above, 14..15 for the cedilla; bit 7 is the leftmost column.
+bool accent_pixel(uint8_t mark, bool capital, int64_t row, int64_t col) {
+    if (!mark)
+        return false;
+    const uint8_t bit = uint8_t(0x80 >> col);
+    if (mark == 7)
+        return (row == 14 && (bit & 0x10)) || (row == 15 && (bit & 0x30));
+    const int64_t top = capital ? 0 : 2; // a capital leaves only its first rows
+    static const uint8_t shapes[6][2] = {{0x20, 0x10}, {0x08, 0x10}, {0x10, 0x28},
+                                         {0x28, 0x00}, {0x34, 0x58}, {0x10, 0x28}};
+    if (row < top || row > top + 1)
+        return false;
+    return shapes[mark - 1][row - top] & bit;
+}
 void glyph(uint32_t hdc, int64_t x, int64_t y, uint32_t ch, bool underline = false) {
     auto *dc = dc_of(hdc);
+    uint8_t mark = 0;
+    if (ch >= 0xc0 && ch <= 0xff) {
+        Accented a = latin1(ch);
+        ch = uint8_t(a.base);
+        mark = a.mark;
+    }
     if (ch < 32 || ch > 127)
         ch = '?';
+    const bool capital = ch >= 'A' && ch <= 'Z';
     int64_t scale = font_scale(hdc), width = 8 * scale, height = 16 * scale;
     Rect clip = clip_box(hdc);
     uint32_t fg = argb(dc->text_color), bg = argb(dc->bk_color);
@@ -67,8 +126,13 @@ void glyph(uint32_t hdc, int64_t x, int64_t y, uint32_t ch, bool underline = fal
          ++yy)
         for (int64_t xx = std::max<int64_t>(x, clip.l); xx < std::min<int64_t>(x + width, clip.r);
              ++xx) {
-            uint8_t row = recomp_font::font8x16[ch - 32][size_t((yy - y) / scale)];
-            if ((row & (0x80 >> ((xx - x) / scale))) || (underline && yy - y >= 14 * scale))
+            const int64_t row_index = (yy - y) / scale, col = (xx - x) / scale;
+            uint8_t row = recomp_font::font8x16[ch - 32][size_t(row_index)];
+            // A lower-case letter's accent replaces its top rows, which are empty.
+            if (mark && mark != 7 && row_index < (capital ? 2 : 4))
+                row = 0;
+            if ((row & (0x80 >> col)) || accent_pixel(mark, capital, row_index, col) ||
+                (underline && yy - y >= 14 * scale))
                 write_pixel(hdc, xx, yy, fg);
             else if (dc->bk_mode == 2)
                 write_pixel(hdc, xx, yy, bg);
@@ -191,6 +255,48 @@ void extent(X86 *c) {
     wr32(out + 4, uint32_t(pen.height()));
     set_eax(c, 1);
 }
+// GetCharWidthA(dc, first, last, widths): each Windows-1252 character's advance.
+void char_width_a(X86 *c) {
+    uint32_t first = arg(c, 1), last = arg(c, 2), out = arg(c, 3);
+    if (last < first || last > 0xff || !out || !gm_valid(out, (last - first + 1) * 4)) {
+        set_eax(c, 0);
+        return;
+    }
+    const Pen pen = pen_of(arg(c, 0));
+    for (uint32_t ch = first; ch <= last; ++ch)
+        wr32(out + 4 * (ch - first), uint32_t(pen.advance(cp1252_high(uint8_t(ch)))));
+    set_eax(c, 1);
+}
+// GetTextFaceA(dc, size, name): the selected font's family, or the system
+// font's when none is selected; the length copied with its terminator.
+void text_face_a(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    auto it = objects().find(dc ? dc->font : 0);
+    std::string family;
+    if (it != objects().end() && it->second.kind == Object::Font)
+        for (size_t i = 0; i < 32; ++i) {
+            uint16_t unit =
+                uint16_t(it->second.logfont[28 + 2 * i] | (it->second.logfont[29 + 2 * i] << 8));
+            if (!unit)
+                break;
+            family.push_back(unit < 256 ? char(unit) : '?');
+        }
+    if (family.empty())
+        family = "System";
+    uint32_t size = arg(c, 1), out = arg(c, 2);
+    if (!out) {
+        set_eax(c, uint32_t(family.size() + 1));
+        return;
+    }
+    if (!size || !gm_valid(out, size)) {
+        set_eax(c, 0);
+        return;
+    }
+    uint32_t n = std::min<uint32_t>(uint32_t(family.size()), size - 1);
+    memcpy(g_mem + out, family.data(), n);
+    wr8(out + n, 0);
+    set_eax(c, n + 1);
+}
 void text_out(X86 *c) {
     uint32_t hdc = arg(c, 0), flags = arg(c, 3), rp = arg(c, 4), text = arg(c, 5), n = arg(c, 6),
              dx = arg(c, 7);
@@ -271,6 +377,70 @@ void enumerate(X86 *c) {
     uint32_t result = guest_call(c, cb, data, data + 92, 1, param);
     heap_free(data);
     set_eax(c, result);
+}
+// EnumFontsA: the one font, as LOGFONTA and TEXTMETRICA (whose four
+// characters are bytes, so the trailing BYTE fields sit 4 bytes earlier).
+void enumerate_a(X86 *c) {
+    uint32_t cb = arg(c, 2), param = arg(c, 3);
+    if (!dc_of(arg(c, 0)) || !cb) {
+        set_eax(c, 0);
+        return;
+    }
+    uint32_t data = heap_alloc(60 + 60, true);
+    if (!data) {
+        set_eax(c, 0);
+        return;
+    }
+    wr32(data, 16);
+    wr32(data + 4, 8);
+    wr32(data + 16, 400);
+    wr8(data + 27, 0x30);
+    gm_put_str(data + 28, "recomp", 32);
+    uint32_t tm = data + 60;
+    metrics(tm, 1, 400);
+    wr8(tm + 44, 32);
+    wr8(tm + 45, 127);
+    wr8(tm + 46, '?');
+    wr8(tm + 47, ' ');
+    memmove(g_mem + tm + 48, g_mem + tm + 52, 5);
+    memset(g_mem + tm + 53, 0, 7);
+    uint32_t result = guest_call(c, cb, data, tm, 1, param);
+    heap_free(data);
+    set_eax(c, result);
+}
+// AddFontResourceA/RemoveFontResourceA: a game's own .FON files. Text is drawn
+// in the kit's one font, so they are taken and not read.
+void font_file(X86 *c) {
+    set_eax(c, 1);
+}
+// ExtTextOutA and TextOutA: the Windows-1252 text widened for ExtTextOutW.
+void text_out_ansi(X86 *c, uint32_t x, uint32_t y, uint32_t flags, uint32_t rect, uint32_t text,
+                   uint32_t n, uint32_t dx) {
+    std::string utf8 = cp1252_to_utf8(gm_str(text, std::min<uint32_t>(n, 0x8000)));
+    utf8.resize(std::min<size_t>(utf8.size(), 0x10000));
+    const uint32_t units = user32::wide_units(utf8);
+    uint32_t wide = heap_alloc(units * 2 + 2, true);
+    if (!wide && units) {
+        set_eax(c, 0);
+        return;
+    }
+    if (units)
+        gm_put_wstr(wide, utf8, units + 1);
+    X86 t = *c;
+    t.r[R_ESP] = c->r[R_ESP] - 64;
+    const uint32_t args[8] = {arg(c, 0), x, y, flags, rect, wide, units, dx};
+    for (uint32_t i = 0; i < 8; ++i)
+        wr32(t.r[R_ESP] + 4 + 4 * i, args[i]);
+    text_out(&t);
+    if (wide)
+        heap_free(wide);
+    set_eax(c, t.r[R_EAX]);
+}
+void text_out_a(X86 *c) {
+    text_out_ansi(c, arg(c, 1), arg(c, 2), 0, 0, arg(c, 3), arg(c, 4), 0);
+}
+void ext_text_out_a(X86 *c) {
+    text_out_ansi(c, arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 6), arg(c, 7));
 }
 void unsupported(X86 *c) {
     set_eax(c, 0);
@@ -423,9 +593,18 @@ void register_text() {
         "GDI32.dll", n, a, f                                                                       \
     }
     static const ImportShim shims[] = {G("CreateFontIndirectW", 1, create_font),
+                                       G("CreateFontIndirectA", 1, create_font_a),
+                                       G("EnumFontsA", 4, enumerate_a),
+                                       G("AddFontResourceA", 1, font_file),
+                                       G("RemoveFontResourceA", 1, font_file),
+                                       G("CopyEnhMetaFileA", 2, unsupported),
                                        G("ExtTextOutW", 8, text_out),
+                                       G("ExtTextOutA", 8, ext_text_out_a),
+                                       G("TextOutA", 5, text_out_a),
                                        G("GetTextExtentPoint32W", 4, extent),
                                        G("GetTextExtentPointW", 4, extent),
+                                       G("GetCharWidthA", 4, char_width_a),
+                                       G("GetTextFaceA", 3, text_face_a),
                                        G("GetTextMetricsW", 2, get_metrics),
                                        G("AddFontMemResourceEx", 4, memory_font),
                                        G("EnumFontsW", 4, enumerate),

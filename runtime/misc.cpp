@@ -844,6 +844,15 @@ void a_RegSetValueExA(X86 *c) {
 void a_RegSetValueExW(X86 *c) {
     reg_set(c, gm_wstr(arg(c, 1)), true);
 }
+// The Windows 3.1 calls, which name a subkey and its default value, are not
+// kept: a value read is missing and a change is refused, so a caller never
+// takes an unwritten buffer for an answer.
+void a_reg_value_missing(X86 *c) {
+    set_eax(c, 2); // ERROR_FILE_NOT_FOUND
+}
+void a_reg_change_refused(X86 *c) {
+    set_eax(c, 5); // ERROR_ACCESS_DENIED
+}
 
 // Descendants may have been created in one call to RegCreateKeyEx. Enumerate
 // each immediate child once, even when the store only holds its descendant.
@@ -1029,6 +1038,29 @@ void s_SHGetSpecialFolderPathA(X86 *c) {
     set_eax(c, 1);
 }
 
+// SHGetFileInfoA(path, attributes, info, size, flags): MFC asks for a
+// document's display name (SHGFI_DISPLAYNAME, 0x200), which is its file name;
+// a type name (SHGFI_TYPENAME, 0x400) is the extension's, "ABC File". No icons.
+void s_SHGetFileInfoA(X86 *c) {
+    uint32_t info = arg(c, 2), size = arg(c, 3), flags = arg(c, 4);
+    if (!info || size < 352 || !gm_valid(info, 352)) {
+        set_eax(c, 0);
+        return;
+    }
+    memset(g_mem + info, 0, 352);
+    std::string path = gm_str(arg(c, 0), 260);
+    std::string name = path.substr(path.find_last_of("\\/:") + 1);
+    if (flags & 0x200)
+        gm_put_str(info + 12, name.c_str(), 260);
+    if (flags & 0x400) {
+        size_t dot = name.rfind('.');
+        std::string ext = dot == std::string::npos ? "" : name.substr(dot + 1);
+        for (auto &ch : ext)
+            ch = char(toupper((unsigned char)ch));
+        gm_put_str(info + 272, (ext.empty() ? std::string("File") : ext + " File").c_str(), 80);
+    }
+    set_eax(c, 1);
+}
 void s_ShellExecuteA(X86 *c) {
     LOGW("ShellExecuteA(\"%s\", \"%s\"): nothing is launched from the runtime",
          gm_str(arg(c, 1), 64).c_str(), gm_str(arg(c, 2), 260).c_str());
@@ -1366,6 +1398,10 @@ void m_timeGetDevCaps(X86 *c) {
     wr32(out, 1);
     wr32(out + 4, 1000);
     set_eax(c, 0);
+}
+
+void m_mci_no_device(X86 *c) {
+    set_eax(c, 275); // MCIERR_INVALID_DEVICE_NAME
 }
 
 void m_timeBeginPeriod(X86 *c) {
@@ -2282,6 +2318,7 @@ const ImportShim g_misc_shims[] = {
     {"GDI32.dll", "GetSystemPaletteEntries", 4, g_GetSystemPaletteEntries},
     // SHELL32
     {"SHELL32.dll", "ShellExecuteA", 6, s_ShellExecuteA},
+    {"SHELL32.dll", "SHGetFileInfoA", 5, s_SHGetFileInfoA},
     {"SHELL32.dll", "SHGetSpecialFolderPathA", 4, s_SHGetSpecialFolderPathA},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
     // ole32
@@ -2369,6 +2406,33 @@ const ImportShim g_misc_shims[] = {
     {"WINMM.dll", "auxGetDevCapsA", 3, nullptr},
     {"WINMM.dll", "auxGetVolume", 2, nullptr},
     {"WINMM.dll", "auxSetVolume", 2, nullptr},
+    // MFC 4 programs import these for printing, shell drag and drop,
+    // tabbed text and DDE; the counts keep an early call from unbalancing the stack.
+    {"KERNEL32.dll", "GetTempFileNameA", 4, nullptr},
+    {"USER32.dll", "GetTabbedTextExtentA", 5, nullptr},
+    {"USER32.dll", "TabbedTextOutA", 8, nullptr},
+    {"USER32.dll", "GrayStringA", 9, nullptr},
+    {"USER32.dll", "InvertRect", 2, nullptr},
+    {"USER32.dll", "GetNextDlgTabItem", 3, nullptr},
+    {"USER32.dll", "UnpackDDElParam", 4, nullptr},
+    {"USER32.dll", "ReuseDDElParam", 5, nullptr},
+    {"GDI32.dll", "CreatePatternBrush", 1, nullptr},
+    {"GDI32.dll", "CreateDCA", 4, nullptr},
+    {"GDI32.dll", "StartDocA", 2, nullptr},
+    {"comdlg32.dll", "PrintDlgA", 1, nullptr},
+    {"comdlg32.dll", "CommDlgExtendedError", 0, nullptr},
+    {"comdlg32.dll", "GetFileTitleA", 3, nullptr},
+    {"WINSPOOL.DRV", "OpenPrinterA", 3, nullptr},
+    {"WINSPOOL.DRV", "DocumentPropertiesA", 6, nullptr},
+    {"ADVAPI32.dll", "SetFileSecurityA", 3, nullptr},
+    {"ADVAPI32.dll", "GetFileSecurityA", 5, nullptr},
+    {"ADVAPI32.dll", "RegDeleteKeyA", 2, a_reg_change_refused},
+    {"ADVAPI32.dll", "RegQueryValueA", 4, a_reg_value_missing},
+    {"ADVAPI32.dll", "RegDeleteValueA", 2, a_reg_change_refused},
+    {"ADVAPI32.dll", "RegSetValueA", 5, a_reg_change_refused},
+    {"SHELL32.dll", "DragQueryFileA", 4, nullptr},
+    {"SHELL32.dll", "DragFinish", 1, nullptr},
+    {"SHELL32.dll", "ExtractIconA", 3, nullptr},
     // DirectX and third-party DLLs are owned by later tasks; these entries only
     // record the callee's pop count so an early call cannot unbalance the stack.
     // Direct3D 9, D3DX 9 and DirectInput 8: a shader-era game's graphics and
@@ -2393,6 +2457,9 @@ const ImportShim g_misc_shims[] = {
     {"DINPUT8.dll", "DirectInput8Create", 5, nullptr},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
     {"DSOUND.dll", "ord6", 3, nullptr}, // DirectSoundCaptureCreate
+    // No MCI devices yet: a command string is answered with no device, so a
+    // game that plays its MIDI music through MCI goes on silently.
+    {"WINMM.dll", "mciSendStringA", 4, m_mci_no_device},
     // Wave in and out: the audio task owns the behaviour; these keep the
     // stack balanced until it lands.
     {"WINMM.dll", "waveOutGetNumDevs", 0, nullptr},

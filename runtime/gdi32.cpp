@@ -310,8 +310,59 @@ bool gdi_focus_rect(uint32_t dc, int32_t l, int32_t t, int32_t r, int32_t b) {
     return true;
 }
 
+// Expand BI_RLE8 (8 bpp) or BI_RLE4 (4 bpp) pixel data at `src` (`size`
+// bytes) into uncompressed bottom-up rows of `stride` bytes. Pixels a run
+// skips (end of line, delta) stay index 0. False when the data runs out
+// before its end-of-bitmap mark or writes outside the image.
+static bool expand_rle(uint32_t src, uint32_t size, bool rle4, int32_t width, uint32_t rows,
+                       uint32_t stride, std::vector<uint8_t> *out) {
+    out->assign(size_t(stride) * rows, 0);
+    uint32_t i = 0, x = 0, y = 0;
+    auto put = [&](uint32_t value) {
+        if (y >= rows || x >= uint32_t(width))
+            return;
+        uint8_t *row = out->data() + size_t(y) * stride;
+        if (rle4)
+            row[x / 2] |= uint8_t((x & 1) ? (value & 15) : (value & 15) << 4);
+        else
+            row[x] = uint8_t(value);
+        ++x;
+    };
+    while (i + 1 < size) {
+        uint32_t count = g_mem[src + i], value = g_mem[src + i + 1];
+        i += 2;
+        if (count) { // an encoded run
+            for (uint32_t k = 0; k < count; ++k)
+                put(rle4 ? ((k & 1) ? value : value >> 4) : value);
+            continue;
+        }
+        if (value == 0) { // end of line
+            x = 0;
+            ++y;
+        } else if (value == 1) { // end of bitmap
+            return true;
+        } else if (value == 2) { // delta
+            if (i + 1 >= size)
+                return false;
+            x += g_mem[src + i];
+            y += g_mem[src + i + 1];
+            i += 2;
+        } else { // an absolute run of `value` pixels, padded to a word
+            uint32_t data = rle4 ? (value + 1) / 2 : value;
+            if (i + data > size)
+                return false;
+            for (uint32_t k = 0; k < value; ++k)
+                put(rle4 ? ((k & 1) ? g_mem[src + i + k / 2] : g_mem[src + i + k / 2] >> 4)
+                         : g_mem[src + i + k]);
+            i += (data + 1) & ~1u;
+        }
+    }
+    return true; // some encoders omit the final end-of-bitmap
+}
+
 // Validate the packed DIB before reading colors or rows. Resources and BMP
-// files share this format; compressed RLE/JPEG/PNG data is not a DIB here.
+// files share this format; RLE8 and RLE4 are expanded first, JPEG/PNG data
+// is not a DIB here.
 bool gdi_decode_image(uint32_t at, uint32_t bytes, GdiImage *image, uint32_t pixel_offset) {
     if (!at || bytes < 40 || !gm_valid(at, bytes))
         return false;
@@ -323,9 +374,11 @@ bool gdi_decode_image(uint32_t at, uint32_t bytes, GdiImage *image, uint32_t pix
     d.height = int32_t(rd32(at + 8));
     d.bpp = rd16(at + 14);
     d.compression = rd32(at + 16);
+    const bool rle = (d.compression == 1 && d.bpp == 8) || (d.compression == 2 && d.bpp == 4);
     if (d.width <= 0 || !d.height ||
         !(d.bpp == 1 || d.bpp == 4 || d.bpp == 8 || d.bpp == 16 || d.bpp == 24 || d.bpp == 32) ||
-        !(d.compression == 0 || (d.compression == 3 && (d.bpp == 16 || d.bpp == 32))))
+        !(d.compression == 0 || rle || (d.compression == 3 && (d.bpp == 16 || d.bpp == 32))) ||
+        (rle && d.height < 0))
         return false;
     uint64_t rows = d.height < 0 ? -int64_t(d.height) : d.height;
     uint64_t stride = ((uint64_t(d.width) * d.bpp + 31) / 32) * 4;
@@ -353,6 +406,25 @@ bool gdi_decode_image(uint32_t at, uint32_t bytes, GdiImage *image, uint32_t pix
         if (pixel_offset < offset)
             return false;
         offset = pixel_offset;
+    }
+    if (rle) {
+        if (offset >= bytes || stride * rows > GUEST_SIZE / 4)
+            return false;
+        std::vector<uint8_t> pixels;
+        if (!expand_rle(at + uint32_t(offset), bytes - uint32_t(offset), d.bpp == 4, d.width,
+                        uint32_t(rows), uint32_t(stride), &pixels))
+            return false;
+        uint32_t tmp = heap_alloc(uint32_t(pixels.size()), false);
+        if (!tmp)
+            return false;
+        memcpy(g_mem + tmp, pixels.data(), pixels.size());
+        d.compression = 0;
+        d.bits = tmp;
+        d.stride = uint32_t(stride);
+        d.size = uint32_t(pixels.size());
+        bool ok = snapshot_dib(d, image);
+        heap_free(tmp);
+        return ok;
     }
     if (offset + stride * rows > bytes)
         return false;
@@ -535,8 +607,8 @@ void g_SelectObject(X86 *c) {
     *slot = obj;
     if (it->second.kind == Object::Region) {
         dc.clipped = true;
-        dc.clip = {it->second.rect};
-        set_eax(c, 2);
+        dc.clip = region_clip(hdc, it->second);
+        set_eax(c, dc.clip.empty() ? 1 : dc.clip.size() == 1 ? 2 : 3);
     } else
         set_eax(c, prev);
 }
@@ -669,11 +741,7 @@ void g_GetDeviceCaps(X86 *c) {
     set_eax(c, value);
 }
 
-// Text: accepted and measured with fixed metrics, not drawn.
-void g_TextOutA(X86 *c) {
-    log_once("gdi.textout", "gdi: TextOutA is accepted and not drawn in this runtime");
-    set_eax(c, 1);
-}
+// Text metrics: fixed, the runtime's one font.
 void g_GetTextMetricsA(X86 *c) {
     uint32_t tm = arg(c, 1);
     if (!tm || !gm_valid(tm, 56)) {
@@ -742,7 +810,6 @@ void g_SetBkMode(X86 *c) {
 
 const ImportShim g_gdi32_shims[] = {
     {"GDI32.dll", "CreateFontA", 14, nullptr},
-    {"GDI32.dll", "ExtTextOutA", 8, nullptr},
     {"GDI32.dll", "CreateCompatibleBitmap", 3, g_CreateCompatibleBitmap},
     // Named for its argument count; the result is ERROR, which is honest.
     {"GDI32.dll", "CombineRgn", 4, nullptr},
@@ -761,7 +828,6 @@ const ImportShim g_gdi32_shims[] = {
     {"GDI32.dll", "SetSystemPaletteUse", 2, g_SetSystemPaletteUse},
     {"GDI32.dll", "GetDIBits", 7, g_GetDIBits},
     {"GDI32.dll", "GetDeviceCaps", 2, g_GetDeviceCaps},
-    {"GDI32.dll", "TextOutA", 5, g_TextOutA},
     {"GDI32.dll", "GetTextMetricsA", 2, g_GetTextMetricsA},
     {"GDI32.dll", "GetTextExtentPointA", 4, g_GetTextExtentPointA},
     {"GDI32.dll", "SetTextColor", 2, g_SetTextColor},
@@ -1234,6 +1300,7 @@ void gdi_composite_windows(uint32_t *argb, int w, int h) {
                 dst = out;
             }
     }
+    user32::draw_menu_bars(argb, w, h, origin_x, origin_y);
 }
 // Flush window writes, or refresh an unchanged surface on the host's display
 // clock. A retained DC can be drawn into across pump iterations, so ReleaseDC
@@ -1276,7 +1343,7 @@ bool presented_pixels(PresentedSurface &s) {
 void gdi_present_windows(bool refresh) {
     auto surfaces = visible_surfaces();
     auto &presented = presented_surface();
-    if ((!presented.owner && surfaces.empty()) ||
+    if ((!presented.owner && surfaces.empty() && !user32::modal_overlay_shown()) ||
         (!refresh &&
          std::none_of(surfaces.begin(), surfaces.end(), [](auto *w) { return w->surface.dirty; })))
         return;
@@ -1460,6 +1527,15 @@ void brush_indirect(X86 *c) {
 void pen_indirect(X86 *c) {
     indirect_object(c, true);
 }
+// CreatePen(style, width, color): CreatePenIndirect with its fields as arguments.
+void create_pen(X86 *c) {
+    Object o;
+    o.kind = Object::Pen;
+    o.style = arg(c, 0);
+    o.width = int32_t(arg(c, 1));
+    o.color = arg(c, 2);
+    set_eax(c, make_object(o));
+}
 void stock_object(X86 *c) {
     uint32_t i = arg(c, 0);
     set_eax(c, i <= 19 ? 0x4f100 + i : 0);
@@ -1555,6 +1631,115 @@ void stretch_mode(X86 *c) {
     set_eax(c, dc->stretch_mode);
     dc->stretch_mode = v;
 }
+// The mapping modes: only MM_TEXT (1) is drawn, one logical unit per pixel,
+// so the extents stay 1 x 1 and the mode set is only remembered.
+void set_map_mode(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    if (!dc) {
+        set_eax(c, 0);
+        return;
+    }
+    set_eax(c, uint32_t(dc->map_mode));
+    dc->map_mode = int(arg(c, 1));
+}
+// Set/Scale Viewport/Window ExtEx and their getters: the old extent, 1 x 1.
+void extent_out(X86 *c, uint32_t out) {
+    if (!dc_of(arg(c, 0)) || (out && !gm_valid(out, 8))) {
+        set_eax(c, 0);
+        return;
+    }
+    if (out) {
+        wr32(out, 1);
+        wr32(out + 4, 1);
+    }
+    set_eax(c, 1);
+}
+void set_extent(X86 *c) {
+    extent_out(c, arg(c, 3));
+}
+void scale_extent(X86 *c) {
+    extent_out(c, arg(c, 5));
+}
+void get_extent(X86 *c) {
+    extent_out(c, arg(c, 1));
+}
+void get_viewport_org(X86 *c) {
+    origins(c, 1, false);
+}
+// OffsetViewportOrgEx(dc, dx, dy, old).
+void offset_viewport_org(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    uint32_t out = arg(c, 3);
+    if (!dc || (out && !gm_valid(out, 8))) {
+        set_eax(c, 0);
+        return;
+    }
+    if (out) {
+        wr32(out, uint32_t(dc->viewport_x));
+        wr32(out + 4, uint32_t(dc->viewport_y));
+    }
+    dc->viewport_x += int32_t(arg(c, 1));
+    dc->viewport_y += int32_t(arg(c, 2));
+    set_eax(c, 1);
+}
+// LPtoDP / DPtoLP(dc, points, count): MM_TEXT, so only the origins move them.
+void convert_points(X86 *c, int sign) {
+    auto *dc = dc_of(arg(c, 0));
+    uint32_t p = arg(c, 1), n = arg(c, 2);
+    if (!dc || n > 0x100000 || (n && (!p || !gm_valid(p, n * 8)))) {
+        set_eax(c, 0);
+        return;
+    }
+    const int32_t dx = dc->viewport_x - dc->org_x, dy = dc->viewport_y - dc->org_y;
+    for (uint32_t i = 0; i < n; ++i) {
+        wr32(p + 8 * i, uint32_t(int32_t(rd32(p + 8 * i)) + sign * dx));
+        wr32(p + 8 * i + 4, uint32_t(int32_t(rd32(p + 8 * i + 4)) + sign * dy));
+    }
+    set_eax(c, 1);
+}
+void logical_to_device(X86 *c) {
+    convert_points(c, 1);
+}
+void device_to_logical(X86 *c) {
+    convert_points(c, -1);
+}
+// The remembered DC modes and colours their setters change.
+void set_poly_fill(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? uint32_t(dc->poly_fill) : 0);
+    if (dc)
+        dc->poly_fill = int(arg(c, 1));
+}
+void get_poly_fill(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? uint32_t(dc->poly_fill) : 0);
+}
+void set_text_align(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? dc->text_align : 0xffffffffu);
+    if (dc)
+        dc->text_align = arg(c, 1);
+}
+void get_text_align(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? dc->text_align : 0xffffffffu);
+}
+void get_text_color(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? dc->text_color : 0xffffffffu);
+}
+void get_bk_mode(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? uint32_t(dc->bk_mode) : 0);
+}
+void get_rop2(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? uint32_t(dc->rop2) : 0);
+}
+// GetNearestColor: every colour is drawable at 32 bits.
+void nearest_color(X86 *c) {
+    set_eax(c, dc_of(arg(c, 0)) ? arg(c, 1) & 0xffffff : 0xffffffffu);
+}
 void get_stretch_mode(X86 *c) {
     auto *dc = dc_of(arg(c, 0));
     set_eax(c, dc ? dc->stretch_mode : 0);
@@ -1622,6 +1807,7 @@ void gdi_model_register() {
     static const ImportShim shims[] = {G("CreateSolidBrush", 1, solid_brush),
                                        G("CreateBrushIndirect", 1, brush_indirect),
                                        G("CreatePenIndirect", 1, pen_indirect),
+                                       G("CreatePen", 3, create_pen),
                                        G("GetStockObject", 1, stock_object),
                                        G("GetPixel", 3, get_pixel),
                                        G("SetPixel", 4, set_pixel),
@@ -1636,6 +1822,25 @@ void gdi_model_register() {
                                        G("GetCurrentPositionEx", 2, get_position),
                                        G("SetStretchBltMode", 2, stretch_mode),
                                        G("GetStretchBltMode", 1, get_stretch_mode),
+                                       G("SetMapMode", 2, set_map_mode),
+                                       G("SetViewportExtEx", 4, set_extent),
+                                       G("SetWindowExtEx", 4, set_extent),
+                                       G("ScaleViewportExtEx", 6, scale_extent),
+                                       G("ScaleWindowExtEx", 6, scale_extent),
+                                       G("GetViewportExtEx", 2, get_extent),
+                                       G("GetWindowExtEx", 2, get_extent),
+                                       G("GetViewportOrgEx", 2, get_viewport_org),
+                                       G("OffsetViewportOrgEx", 4, offset_viewport_org),
+                                       G("LPtoDP", 3, logical_to_device),
+                                       G("DPtoLP", 3, device_to_logical),
+                                       G("SetPolyFillMode", 2, set_poly_fill),
+                                       G("GetPolyFillMode", 1, get_poly_fill),
+                                       G("SetTextAlign", 2, set_text_align),
+                                       G("GetTextAlign", 1, get_text_align),
+                                       G("GetTextColor", 1, get_text_color),
+                                       G("GetBkMode", 1, get_bk_mode),
+                                       G("GetROP2", 1, get_rop2),
+                                       G("GetNearestColor", 2, nearest_color),
                                        G("SetROP2", 2, rop2),
                                        G("GdiFlush", 0, flush),
                                        G("UnrealizeObject", 1, unrealize),
@@ -1647,6 +1852,21 @@ void gdi_model_register() {
 }
 
 namespace gdi {
+std::vector<Rect> region_clip(uint32_t hdc, const Object &region) {
+    auto *dc = dc_of(hdc);
+    std::vector<Rect> out;
+    if (!dc)
+        return out;
+    int64_t x = 0, y = 0;
+    offset(*dc, &x, &y);
+    x -= int64_t(dc->viewport_x) - dc->org_x;
+    y -= int64_t(dc->viewport_y) - dc->org_y;
+    auto bound = [](int64_t v) { return int32_t(std::clamp<int64_t>(v, INT_MIN, INT_MAX)); };
+    for (const Rect &r : region.spans.empty() ? std::vector<Rect>{region.rect} : region.spans)
+        if (r.r > r.l && r.b > r.t)
+            out.push_back({bound(r.l + x), bound(r.t + y), bound(r.r + x), bound(r.b + y)});
+    return out;
+}
 Rect to_device(uint32_t hdc, Rect r) {
     auto *dc = dc_of(hdc);
     if (!dc)
@@ -1773,6 +1993,17 @@ void bitmap_bits(X86 *c) {
     if (out)
         memcpy(g_mem + out, g_mem + d->bits, n);
     set_eax(c, out ? n : d->size);
+}
+// SetBitmapBits(bitmap, count, bits): GetBitmapBits the other way.
+void set_bitmap_bits(X86 *c) {
+    auto *d = dib_of(arg(c, 0));
+    uint32_t in = arg(c, 2), n = d ? std::min(d->size, arg(c, 1)) : 0;
+    if (!d || !in || !gm_valid(in, n)) {
+        set_eax(c, 0);
+        return;
+    }
+    memmove(g_mem + d->bits, g_mem + in, n);
+    set_eax(c, n);
 }
 void color_table(X86 *c) {
     auto *d = dib_in_dc(arg(c, 0));
@@ -1997,17 +2228,76 @@ void stretch_dibits(X86 *c) {
 void set_dibits_device(X86 *c) {
     dib_to_device(c, false);
 }
+// Video for Windows' DrawDib (MSVFW32): a DIB stretched onto a device
+// context, which is StretchDIBits with its arguments in another order.
+// DrawDibOpen hands out a token; Begin, End, Close and Realize have nothing
+// to set up. A destination size of -1 is the source's, a source size of -1
+// the whole bitmap.
+void drawdib_open(X86 *c) {
+    static uint32_t next = 0x5d1b0000;
+    set_eax(c, ++next);
+}
+void drawdib_true(X86 *c) {
+    set_eax(c, 1);
+}
+void drawdib_realize(X86 *c) {
+    set_eax(c, 0); // no palette entries changed
+}
+void drawdib_draw(X86 *c) {
+    uint32_t bi = arg(c, 6);
+    if (!bi || !gm_valid(bi, 40)) {
+        set_eax(c, 0);
+        return;
+    }
+    int32_t w = (int32_t)rd32(bi + 4), h = (int32_t)rd32(bi + 8);
+    if (h < 0)
+        h = -h;
+    int32_t sw = (int32_t)arg(c, 10), sh = (int32_t)arg(c, 11);
+    if (sw == -1)
+        sw = w;
+    if (sh == -1)
+        sh = h;
+    int32_t dw = (int32_t)arg(c, 4), dh = (int32_t)arg(c, 5);
+    if (dw == -1)
+        dw = sw;
+    if (dh == -1)
+        dh = sh;
+    uint32_t bits = arg(c, 7);
+    if (!bits) // the bits follow the header and its colour table
+        bits = bi + rd32(bi) +
+               4 * (rd16(bi + 14) <= 8 ? (rd32(bi + 32) ? rd32(bi + 32) : 1u << rd16(bi + 14)) : 0);
+    X86 t = *c;
+    t.r[R_ESP] = c->r[R_ESP] - 64;
+    const uint32_t args[13] = {arg(c, 1),    arg(c, 2), arg(c, 3), (uint32_t)dw,
+                               (uint32_t)dh, arg(c, 8), arg(c, 9), (uint32_t)sw,
+                               (uint32_t)sh, bits,      bi,        0 /* DIB_RGB_COLORS */,
+                               0x00cc0020 /* SRCCOPY */};
+    for (int a = 0; a < 13; a++)
+        wr32(t.r[R_ESP] + 4 + 4 * a, args[a]);
+    dib_to_device(&t, true);
+    set_eax(c, t.r[R_EAX] ? 1 : 0);
+}
 } // namespace
 void gdi_bitmaps_register() {
 #define G(n, a, f)                                                                                 \
     {                                                                                              \
         "GDI32.dll", n, a, f                                                                       \
     }
-    static const ImportShim shims[] = {
-        G("CreateDIBSection", 6, create_section),      G("CreateBitmap", 5, create_bitmap),
-        G("CreateDIBitmap", 6, create_dibitmap),       G("SetDIBits", 7, set_dibits),
-        G("SetDIBitsToDevice", 12, set_dibits_device), G("StretchDIBits", 13, stretch_dibits),
-        G("GetDIBColorTable", 4, color_table),         G("GetBitmapBits", 3, bitmap_bits)};
+    static const ImportShim shims[] = {G("CreateDIBSection", 6, create_section),
+                                       G("CreateBitmap", 5, create_bitmap),
+                                       G("CreateDIBitmap", 6, create_dibitmap),
+                                       G("SetDIBits", 7, set_dibits),
+                                       G("SetDIBitsToDevice", 12, set_dibits_device),
+                                       G("StretchDIBits", 13, stretch_dibits),
+                                       G("GetDIBColorTable", 4, color_table),
+                                       G("GetBitmapBits", 3, bitmap_bits),
+                                       G("SetBitmapBits", 3, set_bitmap_bits),
+                                       {"MSVFW32.dll", "DrawDibOpen", 0, drawdib_open},
+                                       {"MSVFW32.dll", "DrawDibClose", 1, drawdib_true},
+                                       {"MSVFW32.dll", "DrawDibBegin", 8, drawdib_true},
+                                       {"MSVFW32.dll", "DrawDibEnd", 1, drawdib_true},
+                                       {"MSVFW32.dll", "DrawDibRealize", 3, drawdib_realize},
+                                       {"MSVFW32.dll", "DrawDibDraw", 13, drawdib_draw}};
 #undef G
     imports_register(shims, sizeof(shims) / sizeof(shims[0]));
 }

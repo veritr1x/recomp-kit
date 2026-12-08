@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- The Windows interface windowed games of the 1990s draw on: Windows 98 menu
+  bars (from `MENU` resources through `LoadMenuA`, or a class's menu), message
+  boxes, dialogs from a resource or a template in memory, and file dialogs;
+  RLE bitmaps and `LoadImageA`; Video for Windows' `DrawDib` and
+  `SetBitmapBits`; the system `BUTTON`, `EDIT` and `COMBOBOX` classes that VCL
+  programs subclass; `WM_ACTIVATE` and `WM_SETFOCUS` from `ShowWindow`,
+  `SetActiveWindow` and `SetFocus` (hiding the active window hands
+  activation on, as on Windows); `WM_ERASEBKGND` from `BeginPaint`; ANSI
+  programs' text as Windows-1252, with accented Latin-1 letters in the
+  built-in font. For MFC 4 programs: `WH_CBT` hooks hear `HCBT_CREATEWND`
+  before a window's `WM_NCCREATE`, where MFC attaches its C++ windows;
+  `ToolbarWindow32` and `msctls_statusbar32`; exact polygon regions; and the
+  `CWnd`/`CDC` calls with them. A runtime message box or dialog is presented
+  before any window has drawn. A guest crash report prints the registers and
+  the top of the guest stack.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh

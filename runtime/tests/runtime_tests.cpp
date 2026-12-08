@@ -2358,6 +2358,9 @@ static void test_windows(X86 *c) {
     check(call_import(c, "USER32.dll", "ScreenToClient", {hwnd, pt}) == 1 && rd32(pt) == 123 &&
               rd32(pt + 4) == 45,
           "ScreenToClient through a window at the origin");
+    // Hiding the active window above handed activation on, as on Windows;
+    // activated again, it is the active window.
+    call_import(c, "USER32.dll", "SetActiveWindow", {hwnd});
     check(call_import(c, "USER32.dll", "GetActiveWindow", {}) == hwnd,
           "GetActiveWindow is the main window");
     check(call_import(c, "USER32.dll", "SetFocus", {hwnd}) == hwnd,
@@ -2456,6 +2459,31 @@ static void test_windows(X86 *c) {
           "MB_YESNO | MB_DEFBUTTON2 returns IDNO");
     check(call_import(c, "USER32.dll", "MessageBoxA", {0, put_str("t"), put_str("c"), 2}) == 3,
           "MB_ABORTRETRYIGNORE returns IDABORT");
+    // A dialog template that is not there fails with -1, as on Windows.
+    check(call_import(c, "USER32.dll", "DialogBoxParamA", {0, 0x7fff, 0, 0, 0}) == 0xffffffffu,
+          "DialogBoxParamA of a missing template returns -1");
+    // The Windows 3.1 registry read reports a missing value, not success.
+    {
+        uint32_t data = put_str("................"), cb = put_str("...");
+        wr32(cb, 16);
+        check(call_import(c, "ADVAPI32.dll", "RegQueryValueA",
+                          {0x80000002u, put_str("Software"), data, cb}) == 2,
+              "RegQueryValueA answers ERROR_FILE_NOT_FOUND");
+    }
+    // An atom's name comes back spelt as it was added.
+    {
+        const char *spelt = "MixedCase";
+        uint32_t wide = scratch;
+        for (uint32_t i = 0; i <= strlen(spelt); ++i)
+            wr16(wide + 2 * i, uint8_t(spelt[i]));
+        scratch += 32;
+        uint32_t atom = call_import(c, "KERNEL32.dll", "GlobalAddAtomW", {wide});
+        uint32_t out = put_str("................................");
+        check(atom && call_import(c, "KERNEL32.dll", "GlobalGetAtomNameA", {atom, out, 32}) == 9 &&
+                  strcmp((const char *)g_mem + out, spelt) == 0,
+              "GlobalGetAtomNameA returns the name as it was added");
+        call_import(c, "KERNEL32.dll", "GlobalDeleteAtom", {atom});
+    }
     check(call_import(c, "USER32.dll", "MessageBoxA", {0, put_str("t"), put_str("c"), 1 | 0x100}) ==
               2,
           "MB_OKCANCEL | MB_DEFBUTTON2 returns IDCANCEL");
@@ -6098,6 +6126,146 @@ static void test_display_settings() {
     ddraw_reset_modes();
 }
 
+// The system controls, the WH_CBT creation hook MFC uses, the common
+// controls' toolbar and status bar, Windows-1252 window text, and polygon
+// regions, as an ANSI program drives them.
+static uint32_t g_ctl_command_wp = 0, g_ctl_command_lp = 0, g_cbt_code = 0, g_cbt_hwnd = 0;
+static void test_user32_controls() {
+    section("standard and common controls, the CBT hook, ANSI text, polygon regions");
+    X86 c;
+    loader_init_context(&c);
+    uint32_t s = 0x00320000;
+    auto str = [&](uint32_t at, const char *text) {
+        gm_put_str(at, text, 64);
+        return at;
+    };
+    static uint32_t parent_proc = imports_alloc_trampoline(
+        "TEST", "ControlParentProc",
+        [](X86 *cx) {
+            const uint32_t msg = arg(cx, 1);
+            if (msg == 0x0111) { // WM_COMMAND
+                g_ctl_command_wp = arg(cx, 2);
+                g_ctl_command_lp = arg(cx, 3);
+            }
+            set_eax(cx, msg == 0x0081 ? 1 : 0); // WM_NCCREATE accepts
+        },
+        4);
+    memset(g_mem + s, 0, 40);
+    wr32(s + 4, parent_proc);
+    wr32(s + 36, str(s + 0x100, "TCtlParent"));
+    check(call_import(&c, "USER32.dll", "RegisterClassA", {s}) != 0,
+          "RegisterClassA for a control parent");
+    uint32_t parent = call_import(&c, "USER32.dll", "CreateWindowExA",
+                                  {0, s + 0x100, 0, 0, 0, 0, 300, 200, 0, 0, IMAGE_BASE, 0});
+    check(parent != 0, "parent window"); // hidden: activation stays where later checks expect it
+
+    // A push button tells its parent it was clicked.
+    uint32_t button = call_import(&c, "USER32.dll", "CreateWindowExA",
+                                  {0, str(s + 0x200, "BUTTON"), str(s + 0x240, "OK"), 0x50000000,
+                                   10, 10, 60, 20, parent, 7, IMAGE_BASE, 0});
+    g_ctl_command_wp = g_ctl_command_lp = 0;
+    call_import(&c, "USER32.dll", "SendMessageA", {button, 0x00f5 /*BM_CLICK*/, 0, 0});
+    check(button && g_ctl_command_wp == 7 && g_ctl_command_lp == button,
+          "BM_CLICK sends the parent WM_COMMAND(BN_CLICKED, id 7)");
+
+    // Window text is Windows-1252 to an ANSI program: e-acute is 0xE9 either way.
+    uint32_t edit = call_import(
+        &c, "USER32.dll", "CreateWindowExA",
+        {0, str(s + 0x200, "EDIT"), 0, 0x50000000, 10, 40, 100, 20, parent, 8, IMAGE_BASE, 0});
+    str(s + 0x300, "caf\xe9");
+    call_import(&c, "USER32.dll", "SetWindowTextA", {edit, s + 0x300});
+    check(call_import(&c, "USER32.dll", "GetWindowTextW", {edit, s + 0x400, 16}) == 4 &&
+              rd16(s + 0x406) == 0xe9,
+          "SetWindowTextA's 0xE9 is U+00E9 to the wide calls");
+    check(call_import(&c, "USER32.dll", "GetWindowTextA", {edit, s + 0x400, 16}) == 4 &&
+              rd8(s + 0x403) == 0xe9,
+          "and 0xE9 again to the ANSI ones");
+
+    // A drop-down list keeps its strings and selection.
+    uint32_t combo = call_import(
+        &c, "USER32.dll", "CreateWindowExA",
+        {0, str(s + 0x200, "COMBOBOX"), 0, 0x50000003, 10, 70, 100, 80, parent, 9, IMAGE_BASE, 0});
+    call_import(&c, "USER32.dll", "SendMessageA",
+                {combo, 0x0143 /*CB_ADDSTRING*/, 0, str(s + 0x300, "one")});
+    call_import(&c, "USER32.dll", "SendMessageA", {combo, 0x0143, 0, str(s + 0x300, "two")});
+    call_import(&c, "USER32.dll", "SendMessageA", {combo, 0x014e /*CB_SETCURSEL*/, 1, 0});
+    check(
+        call_import(&c, "USER32.dll", "SendMessageA", {combo, 0x0146 /*CB_GETCOUNT*/, 0, 0}) == 2 &&
+            call_import(&c, "USER32.dll", "SendMessageA", {combo, 0x0147 /*CB_GETCURSEL*/, 0, 0}) ==
+                1,
+        "CB_ADDSTRING, CB_SETCURSEL, CB_GETCOUNT and CB_GETCURSEL");
+
+    // WH_CBT hears HCBT_CREATEWND for a window being made, before WM_NCCREATE.
+    static uint32_t cbt = imports_alloc_trampoline(
+        "TEST", "CbtHookProc",
+        [](X86 *cx) {
+            if (arg(cx, 0) == 3 && !g_cbt_code) {
+                g_cbt_code = 3;
+                g_cbt_hwnd = arg(cx, 1);
+            }
+            set_eax(cx, 0);
+        },
+        3);
+    uint32_t hook = call_import(&c, "USER32.dll", "SetWindowsHookExA", {5, cbt, 0, 0});
+    g_cbt_code = g_cbt_hwnd = 0;
+    uint32_t hooked = call_import(
+        &c, "USER32.dll", "CreateWindowExA",
+        {0, str(s + 0x200, "BUTTON"), 0, 0x50000000, 0, 0, 10, 10, parent, 10, IMAGE_BASE, 0});
+    check(hook && g_cbt_code == 3 && g_cbt_hwnd == hooked,
+          "a WH_CBT hook hears HCBT_CREATEWND for the new window");
+    call_import(&c, "USER32.dll", "UnhookWindowsHookEx", {hook});
+
+    // The status bar's parts and texts, and the toolbar's buttons.
+    uint32_t bar = call_import(&c, "USER32.dll", "CreateWindowExA",
+                               {0, str(s + 0x200, "msctls_statusbar32"), 0, 0x50000000, 0, 180, 300,
+                                20, parent, 11, IMAGE_BASE, 0});
+    wr32(s + 0x500, 50);
+    wr32(s + 0x504, 0xffffffffu);
+    check(bar &&
+              call_import(&c, "USER32.dll", "SendMessageA",
+                          {bar, 0x0404 /*SB_SETPARTS*/, 2, s + 0x500}) == 1 &&
+              call_import(&c, "USER32.dll", "SendMessageA", {bar, 0x0406 /*SB_GETPARTS*/, 0, 0}) ==
+                  2,
+          "a status bar takes two parts");
+    call_import(&c, "USER32.dll", "SendMessageA",
+                {bar, 0x0401 /*SB_SETTEXTA*/, 1, str(s + 0x300, "Level 3")});
+    check(
+        (call_import(&c, "USER32.dll", "SendMessageA", {bar, 0x0403 /*SB_GETTEXTLENGTHA*/, 1, 0}) &
+         0xffff) == 7,
+        "and keeps a part's text");
+    uint32_t tools = call_import(&c, "USER32.dll", "CreateWindowExA",
+                                 {0, str(s + 0x200, "ToolbarWindow32"), 0, 0x50000000, 0, 0, 300,
+                                  26, parent, 12, IMAGE_BASE, 0});
+    uint32_t buttons = s + 0x600; // TBBUTTON: image, command, state, style, 2 bytes, data, string
+    memset(g_mem + buttons, 0, 40);
+    wr32(buttons + 4, 100);
+    wr8(buttons + 8, 4);  // TBSTATE_ENABLED
+    wr8(buttons + 29, 1); // the second is a separator (TBSTYLE_SEP)
+    call_import(&c, "USER32.dll", "SendMessageA", {tools, 0x0414 /*TB_ADDBUTTONSA*/, 2, buttons});
+    check(tools &&
+              call_import(&c, "USER32.dll", "SendMessageA",
+                          {tools, 0x0418 /*TB_BUTTONCOUNT*/, 0, 0}) == 2 &&
+              call_import(&c, "USER32.dll", "SendMessageA",
+                          {tools, 0x0419 /*TB_COMMANDTOINDEX*/, 100, 0}) == 0,
+          "a toolbar takes its buttons");
+    call_import(&c, "USER32.dll", "SendMessageA", {tools, 0x0411 /*TB_SETSTATE*/, 100, 0});
+    check(call_import(&c, "USER32.dll", "SendMessageA", {tools, 0x0412 /*TB_GETSTATE*/, 100, 0}) ==
+              0,
+          "and keeps a button's state");
+    call_import(&c, "USER32.dll", "DestroyWindow", {parent});
+
+    // A polygon region is the triangle, not its bounding box.
+    uint32_t pts = s + 0x700;
+    const uint32_t tri[6] = {0, 0, 20, 0, 0, 20};
+    for (int i = 0; i < 6; ++i)
+        wr32(pts + 4 * i, tri[i]);
+    uint32_t rgn = call_import(&c, "GDI32.dll", "CreatePolygonRgn", {pts, 3, 1});
+    check(rgn && call_import(&c, "GDI32.dll", "PtInRegion", {rgn, 2, 2}) == 1 &&
+              call_import(&c, "GDI32.dll", "PtInRegion", {rgn, 18, 18}) == 0,
+          "PtInRegion follows the polygon's edge");
+    call_import(&c, "GDI32.dll", "DeleteObject", {rgn});
+}
+
 // The pinned frame clock makes message timers deterministic without host sleeps.
 static void test_user32_vcl() {
     section("wide windows and VCL model");
@@ -6188,6 +6356,11 @@ static void test_user32_window_model() {
               call_import(&c, "USER32.dll", "IsChild", {hwnd, child}) == 1,
           "child parent relationship");
     check(call_import(&c, "USER32.dll", "GetDlgCtrlID", {child}) == 42, "child control ID");
+    check(call_import(&c, "USER32.dll", "GetDlgItem", {hwnd, 42}) == child &&
+              call_import(&c, "USER32.dll", "GetDlgItem", {hwnd, 43}) == 0 &&
+              call_import(&c, "USER32.dll", "GetDlgItem", {child, 42}) == 0 &&
+              call_import(&c, "USER32.dll", "GetDlgItem", {0, 42}) == 0,
+          "GetDlgItem finds a child by control ID, and only under its parent");
     uint32_t popup = call_import(&c, "USER32.dll", "CreateWindowExW",
                                  {0, s, 0, 0x90000000u, 0, 0, 40, 30, hwnd, 0, IMAGE_BASE, 0});
     call_import(&c, "USER32.dll", "ShowOwnedPopups", {hwnd, 0});
@@ -7062,6 +7235,7 @@ int main(int argc, char **argv) {
     test_display_settings();
     test_user32_vcl();
     test_user32_window_model();
+    test_user32_controls();
     test_host_mouse_routing();
     test_user32_services();
     X86 *c = loader_context();
