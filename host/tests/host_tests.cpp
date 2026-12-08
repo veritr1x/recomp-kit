@@ -3963,12 +3963,76 @@ static void test_same_frame_legacy_pixels(D3DRenderer *renderer) {
     renderer->discard();
 }
 
+// Two 16-bit CPU writes of the same green into an 8-bit target under
+// different palettes, replayed at the frame's seal: the second maps to its own
+// palette's green, not through the nearest-colour table built for the first.
+static void test_legacy_palette_change_between_cpu_writes(D3DRenderer *renderer) {
+    renderer->discard();
+    host_d3d_reset_coherence();
+    renderer->setSceneWidth(128, 128);
+    Surface surface(809, 64, 64);
+    uint32_t first[256], second[256];
+    for (uint32_t i = 0; i < 256; ++i)
+        first[i] = second[i] = 0xff000000u | (i * 0x010101u); // greys
+    first[1] = 0xff00ff00u;                                   // green is index 1
+    second[1] = 0xff0000ffu;                                  // blue is index 1 now
+    second[2] = 0xff00ff00u;                                  // and green index 2
+    surface.desc.bpp = 8;
+    surface.desc.pitch = 64;
+    surface.pixels.assign(64 * 64, 0);
+    surface.desc.pixels = surface.pixels.data();
+    surface.desc.palette = first;
+    host_d3d_bind_generation(&surface.desc, 1, 8009);
+    Command world;
+    world.cmd.viewport[2] = 64;
+    world.cmd.viewport[3] = 64;
+    world.tlvertex(0, 0, 0.5f, 0xffffffff);
+    world.tlvertex(64, 0, 0.5f, 0xffffffff);
+    world.tlvertex(0, 64, 0.5f, 0xffffffff);
+    HostD3DDrawSnapshot w{};
+    t5_snapshot(world, w, 0);
+    host_d3d_draw(&w);
+    host_d3d_flush_surface(&surface.desc, "Blt dst");
+    const uint16_t green = 0x07e0; // RGB 5:6:5
+    HostBlitRecord write{};
+    write.seq = 1;
+    write.dst = 809;
+    write.dst_generation = 1;
+    write.src.surface = HOST_SRC_CPU;
+    write.cpu_bpp = 16;
+    write.cpu_pitch = 2;
+    write.w = write.h = 1;
+    write.dst_x = write.dst_y = 40;
+    write.cpu_pixels = (const uint8_t *)&green;
+    host_d3d_apply_cpu(&surface.desc, &write);
+    surface.desc.palette = second;
+    write.seq = 2;
+    write.dst_x = write.dst_y = 50;
+    host_d3d_apply_cpu(&surface.desc, &write);
+    g_t5_legacy_frame = 8009;
+    host_d3d_seal_frame(8009);
+    CHECK(host_render_legacy_frame_for_test({8009}));
+    CHECK_EQ(surface.pixels[40 * 64 + 40], 1);
+    CHECK_EQ(surface.pixels[50 * 64 + 50], 2);
+    g_t5_legacy_frame = 0;
+    host_d3d_reset_coherence();
+    renderer->setSceneWidth(0, 0);
+    renderer->discard();
+}
+
+// At a scene twice the target's size (the checkpoint is sampled down) and at
+// the target's own size (it is copied back row by row).
+static void legacy_checkpoint_and_baked_mapping(D3DRenderer *renderer, int scene);
 static void test_legacy_checkpoint_and_baked_mapping(D3DRenderer *renderer) {
+    legacy_checkpoint_and_baked_mapping(renderer, 128);
+    legacy_checkpoint_and_baked_mapping(renderer, 64);
+}
+static void legacy_checkpoint_and_baked_mapping(D3DRenderer *renderer, int scene) {
     renderer->discard();
     host_d3d_reset_coherence();
     Surface surface(806, 64, 64);
     g_t4_claim_frames = true;
-    renderer->setSceneWidth(128, 128);
+    renderer->setSceneWidth(scene, scene);
     host_d3d_bind_generation(&surface.desc, 1, 8100);
     HostD3DDrawSnapshot clear{};
     clear.kind = HOST_DRAW_CLEAR;
@@ -10550,6 +10614,7 @@ int main(int argc, char **argv) {
             {"depth test", test_render_depth},
             {"same-frame legacy pixels", test_same_frame_legacy_pixels},
             {"legacy checkpoint/mapping", test_legacy_checkpoint_and_baked_mapping},
+            {"legacy palette change", test_legacy_palette_change_between_cpu_writes},
             {"prefix depth/content", test_prefix_submit_then_continue_keeps_depth_and_content},
             {"four leased targets", test_frame_targets_are_leased},
             {"partial native upload", test_cpu_write_applied_partially},

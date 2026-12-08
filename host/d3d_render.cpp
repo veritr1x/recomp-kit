@@ -3221,13 +3221,33 @@ bool D3DRenderer::Impl::replayLegacyFrame(uint64_t frame) {
                 auto *from = (const uint8_t *)device_->map_read(j.checkpoint[k]);
                 if (!from)
                     return false;
-                for (int y = 0; y < height_; ++y)
-                    for (int x = 0; x < width_; ++x) {
-                        int sx = (int)((int64_t)(2 * x + 1) * j.width / (2 * width_));
-                        int sy = (int)((int64_t)(2 * y + 1) * j.height / (2 * height_));
-                        memcpy(data.data() + y * pitch + x * bpp, from + sy * j.pitch[k] + sx * bpp,
-                               bpp);
+                if (j.width == width_ && j.height == height_) {
+                    // Same size: whole rows.
+                    for (int y = 0; y < height_; ++y)
+                        memcpy(data.data() + y * pitch, from + y * j.pitch[k],
+                               (size_t)width_ * bpp);
+                } else {
+                    // Centre sampling, with the column offsets worked out once.
+                    std::vector<uint32_t> col((size_t)width_);
+                    for (int x = 0; x < width_; ++x)
+                        col[(size_t)x] = (uint32_t)((int64_t)(2 * x + 1) * j.width / (2 * width_)) *
+                                         (uint32_t)bpp;
+                    for (int y = 0; y < height_; ++y) {
+                        const int sy = (int)((int64_t)(2 * y + 1) * j.height / (2 * height_));
+                        const uint8_t *row = from + (size_t)sy * j.pitch[k];
+                        uint8_t *out = data.data() + (size_t)y * pitch;
+                        if (bpp == 4) {
+                            for (int x = 0; x < width_; ++x) {
+                                uint32_t v;
+                                memcpy(&v, row + col[(size_t)x], 4);
+                                memcpy(out + (size_t)x * 4, &v, 4);
+                            }
+                        } else {
+                            for (int x = 0; x < width_; ++x)
+                                out[x] = row[col[(size_t)x]];
+                        }
                     }
+                }
                 gpu::Buffer buffer = argumentBytes(data.data(), data.size());
                 device_->copy_buffer_to_texture(command_, buffer, 0, int(pitch), textures[k],
                                                 {0, 0, width_, height_});
@@ -3253,8 +3273,12 @@ bool D3DRenderer::Impl::replayLegacyFrame(uint64_t frame) {
             }
             legacyWriteBackPending();
             target_has_palette_ = step.hasPalette;
+            // Only a palette that changed stales the nearest-colour table:
+            // rebuilding it costs 8M comparisons, and a front end replays a
+            // CPU step per glyph it draws.
+            if (memcmp(target_palette_, step.palette, sizeof target_palette_))
+                index_cache_valid_ = false;
             memcpy(target_palette_, step.palette, sizeof target_palette_);
-            index_cache_valid_ = false;
             auto r = step.record;
             r.cpu_pixels = step.pixels.data();
             r.coverage = step.coverage.data();
@@ -3265,6 +3289,35 @@ bool D3DRenderer::Impl::replayLegacyFrame(uint64_t frame) {
             mask_shape(target_rmask_, &rs, &rm);
             mask_shape(target_gmask_, &gs, &gm);
             mask_shape(target_bmask_, &bs, &bm);
+            if (inBytes == outBytes) {
+                // Same storage format: copy each run of covered pixels whole.
+                // A front end that redraws full-screen layers every frame
+                // spent most of a replay in the per-pixel path below.
+                const int x0 = std::max(0, -r.dst_x), x1 = std::min(r.w, guest_width_ - r.dst_x);
+                for (int y = 0; y < r.h; ++y) {
+                    int dy = r.dst_y + y;
+                    if (dy < 0 || dy >= guest_height_)
+                        continue;
+                    const uint8_t *cov = r.coverage + (size_t)y * r.w;
+                    for (int x = x0; x < x1;) {
+                        if (!cov[x]) {
+                            ++x;
+                            continue;
+                        }
+                        int end = x + 1;
+                        while (end < x1 && cov[end])
+                            ++end;
+                        memcpy(pixels.data() + (size_t)dy * target_pitch_ +
+                                   (size_t)(r.dst_x + x) * outBytes,
+                               r.cpu_pixels + (size_t)y * r.cpu_pitch + (size_t)x * inBytes,
+                               (size_t)(end - x) * outBytes);
+                        x = end;
+                    }
+                }
+                needs_upload_ = true;
+                coverage_reset_pending_ = true;
+                continue;
+            }
             if (target_bpp_ == 8 && target_has_palette_ && !index_cache_valid_)
                 rebuildIndexCache();
             for (int y = 0; y < r.h; ++y)
