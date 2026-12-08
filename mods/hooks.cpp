@@ -438,8 +438,9 @@ static void free_hook_note(uint32_t index) {
                   return a.second > b.second;
               });
     char line[512];
-    int n = snprintf(line, sizeof line, "free run: hooked functions taking the baton, last %.1f s:",
-                     (now - from) * 1e-9);
+    int n =
+        snprintf(line, sizeof line,
+                 "free run: hooked functions taking the baton, last %.1f s:", (now - from) * 1e-9);
     for (size_t i = 0; i < v.size() && i < 10 && n > 0 && n < (int)sizeof line - 32; ++i)
         n += snprintf(line + n, sizeof line - n, " %08x %u;", v[i].first, v[i].second);
     LOGW("%s", line);
