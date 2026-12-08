@@ -1343,7 +1343,7 @@ bool presented_pixels(PresentedSurface &s) {
 void gdi_present_windows(bool refresh) {
     auto surfaces = visible_surfaces();
     auto &presented = presented_surface();
-    if ((!presented.owner && surfaces.empty()) ||
+    if ((!presented.owner && surfaces.empty() && !user32::modal_overlay_shown()) ||
         (!refresh &&
          std::none_of(surfaces.begin(), surfaces.end(), [](auto *w) { return w->surface.dirty; })))
         return;

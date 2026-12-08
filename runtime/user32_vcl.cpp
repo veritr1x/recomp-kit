@@ -1891,6 +1891,9 @@ void draw_dialog(uint32_t *argb, int w, int h, int32_t origin_x, int32_t origin_
         }
     }
 }
+bool modal_overlay_shown() {
+    return box.shown || dlg.shown;
+}
 bool dialog_set_text(uint32_t hwnd, uint32_t id, const std::string &text) {
     if (!dlg.shown || hwnd != dlg.hwnd)
         return false;
@@ -1901,12 +1904,38 @@ bool dialog_set_text(uint32_t hwnd, uint32_t id, const std::string &text) {
         main->surface.dirty = true;
     return true;
 }
+void dialog_from_template(X86 *c, uint32_t t, uint32_t size, uint32_t proc, uint32_t param);
 void dialog_box(X86 *c) {
-    uint32_t name = arg(c, 1), proc = arg(c, 3), param = arg(c, 4), size = 0, entry = 0, t = 0;
+    uint32_t name = arg(c, 1), size = 0, entry = 0, t = 0;
     if (name <= 0xffff && (entry = resource_find(5, name)))
         t = resource_data(entry, &size);
-    if (!t || dlg.shown || !g_message_waiter || rd16(t + 2) == 0xffff /* DLGTEMPLATEEX */) {
-        LOGW("DialogBoxParamA(%u): not shown (no template, a nested or extended dialog, or no host); IDOK", name);
+    if (!t) {
+        LOGW("DialogBoxParamA(%u): no such dialog template", name);
+        set_eax(c, 0xffffffffu);
+        return;
+    }
+    dialog_from_template(c, t, size, arg(c, 3), arg(c, 4));
+}
+// DialogBoxIndirectParamA(instance, template, parent, proc, param): the
+// template is in memory with no size given, so it is read no further than
+// 64 KB or the end of guest memory.
+void dialog_box_indirect(X86 *c) {
+    uint32_t t = arg(c, 1);
+    if (!t || !gm_valid(t, 18)) {
+        set_eax(c, 0xffffffffu);
+        return;
+    }
+    dialog_from_template(c, t, std::min<uint32_t>(0x10000, GUEST_SIZE - t), arg(c, 3), arg(c, 4));
+}
+void dialog_from_template(X86 *c, uint32_t t, uint32_t size, uint32_t proc, uint32_t param) {
+    if (size < 18) {
+        LOGW("DialogBox: a template of %u bytes is too short", size);
+        set_eax(c, 0xffffffffu);
+        return;
+    }
+    const uint32_t end = t + size;
+    if (dlg.shown || !g_message_waiter || rd16(t + 2) == 0xffff /* DLGTEMPLATEEX */) {
+        LOGW("DialogBox: not shown (a nested or extended dialog, or no host); IDOK");
         set_eax(c, 1);
         return;
     }
@@ -2382,6 +2411,7 @@ const ImportShim shims[] = {
     U("SetCapture", 1, set_capture),
     U("ReleaseCapture", 0, release_capture),
     U("WindowFromPoint", 2, window_at_point),
+    U("DialogBoxIndirectParamA", 5, dialog_box_indirect),
     U("MonitorFromWindow", 2, monitor_window),
     U("MonitorFromPoint", 3, monitor_point),
     U("MonitorFromRect", 2, monitor_rect),

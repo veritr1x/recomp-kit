@@ -110,6 +110,9 @@ void client_origin(uint32_t hwnd, int32_t *x, int32_t *y);
 // drawn over the composited screen; see user32_vcl.cpp.
 int menu_bar_height(const Window *w);
 void draw_menu_bars(uint32_t *argb, int w, int h, int32_t origin_x, int32_t origin_y);
+// A message box or dialog the runtime draws is up: a frame has to go out to
+// show it even when no window has drawn anything yet.
+bool modal_overlay_shown();
 bool menu_key_escape();
 // MessageBox shown over the game until answered; 0 when there is no host.
 // A modal dialog's static text, set by its procedure; false for other windows.
