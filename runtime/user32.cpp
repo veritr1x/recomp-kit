@@ -367,8 +367,13 @@ void create_window_body(X86 *c, bool wide) {
     // -1 from WM_CREATE does the same.
     // A procedure that does not handle WM_NCCREATE passes it to DefWindowProc,
     // which answers TRUE, so only an explicit FALSE cancels creation.
-    uint32_t nc = host_dispatch_to_wndproc(c, hwnd, 0x0081 /* WM_NCCREATE */, 0, cs);
-    bool cancelled = (win.wndproc != 0 && nc == 0);
+    bool cancelled = cs && user32::cbt_create_refused(c, hwnd, cs);
+    // A hook may have replaced the procedure (MFC subclasses here).
+    const Window *made = find_window(hwnd);
+    if (!cancelled) {
+        uint32_t nc = host_dispatch_to_wndproc(c, hwnd, 0x0081 /* WM_NCCREATE */, 0, cs);
+        cancelled = (made && made->wndproc != 0 && nc == 0);
+    }
     if (!cancelled) {
         uint32_t cr = host_dispatch_to_wndproc(c, hwnd, 0x0001 /* WM_CREATE */, 0, cs);
         cancelled = (cr == 0xffffffffu);

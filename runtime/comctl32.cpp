@@ -614,6 +614,7 @@ void init_common_controls(X86 *c) {
 const ImportShim shims[] = {
     {"COMCTL32.dll", "InitCommonControls", 0, init_common_controls},
     {"COMCTL32.dll", "InitCommonControlsEx", 1, init_common_controls},
+    {"COMCTL32.dll", "ord17", 0, init_common_controls}, // InitCommonControls, by ordinal
 #define I(name, n) {"COMCTL32.dll", "ImageList_" #name, n, il_##name}
     I(Create, 5),
     I(Add, 3),

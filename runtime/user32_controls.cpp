@@ -1316,6 +1316,576 @@ void combo_proc(X86 *c) {
     def_window_proc(c, wide);
 }
 
+// ---- msctls_statusbar32 ---------------------------------------------------
+// The common control MFC's CStatusBar is: a row of sunken parts along the
+// bottom of the frame, each with a text. SB_SETPARTS gives their right edges
+// (-1 for "to the end"); MFC sizes and places the bar itself.
+struct StatusBar {
+    std::vector<int32_t> edges{-1};
+    std::vector<std::string> texts{""};
+    std::vector<uint32_t> flags{0};
+    bool simple = false;
+    std::string simple_text;
+};
+std::map<uint32_t, StatusBar> status_bars;
+constexpr int32_t kStatusBorder = 2, kStatusGap = 2;
+
+// The rectangle of part `i` in client coordinates.
+bool status_part(const Window *w, const StatusBar &sb, uint32_t i, int32_t r[4]) {
+    if (!w || i >= sb.edges.size())
+        return false;
+    int32_t left = i ? sb.edges[i - 1] + kStatusGap : 0, right = sb.edges[i];
+    if (right < 0 || right > w->w)
+        right = w->w;
+    r[0] = left;
+    r[1] = kStatusBorder;
+    r[2] = std::max(left, right);
+    r[3] = std::max(kStatusBorder, int32_t(w->h));
+    return true;
+}
+void paint_status_bar(uint32_t hwnd, uint32_t into) {
+    Window *w = find_window(hwnd);
+    auto it = status_bars.find(hwnd);
+    if (!w || it == status_bars.end())
+        return;
+    Canvas cv(hwnd, into);
+    if (!cv.hdc)
+        return;
+    const StatusBar &sb = it->second;
+    fill_rect(cv.hdc, 0, 0, w->w, w->h, kFace);
+    cv.text_color(kText);
+    auto part = [&](int32_t r[4], const std::string &text, uint32_t flags) {
+        if (!(flags & 0x100)) { // SBT_NOBORDERS
+            bool popout = flags & 0x200;
+            fill_rect(cv.hdc, r[0], r[1], r[2], r[1] + 1, popout ? kLight : kShadow);
+            fill_rect(cv.hdc, r[0], r[1], r[0] + 1, r[3], popout ? kLight : kShadow);
+            fill_rect(cv.hdc, r[0], r[3] - 1, r[2], r[3], popout ? kShadow : kLight);
+            fill_rect(cv.hdc, r[2] - 1, r[1], r[2], r[3], popout ? kShadow : kLight);
+        }
+        // A tab splits the text: left | centred | right.
+        std::string cols[3];
+        size_t n = 0;
+        for (char ch : text)
+            if (ch == '\t' && n < 2)
+                ++n;
+            else
+                cols[n] += ch;
+        const uint32_t align[3] = {0, kCenter, kRight};
+        for (size_t k = 0; k <= n; ++k)
+            if (!cols[k].empty())
+                user32::text(cv.hdc, cols[k], r[0] + 3, r[1] + 1, r[2] - 3, r[3] - 1,
+                             align[k] | kVCenter | kSingle | kNoPrefix);
+    };
+    if (sb.simple) {
+        int32_t r[4] = {0, kStatusBorder, int32_t(w->w), int32_t(w->h)};
+        part(r, sb.simple_text, 0);
+        return;
+    }
+    for (uint32_t i = 0; i < sb.edges.size(); ++i) {
+        int32_t r[4];
+        if (status_part(w, sb, i, r))
+            part(r, sb.texts[i], sb.flags[i]);
+    }
+}
+void status_bar_proc(X86 *c) {
+    const uint32_t hwnd = arg(c, 0), msg = arg(c, 1), wp = arg(c, 2), lp = arg(c, 3);
+    Window *w = find_window(hwnd);
+    if (common(c, w, msg))
+        return;
+    StatusBar &sb = status_bars[hwnd];
+    switch (msg) {
+    case 0x0002: // WM_DESTROY
+        status_bars.erase(hwnd);
+        break;
+    case 0x000c: // WM_SETTEXT: part 0's text
+        sb.texts[0] = cp1252_to_utf8(gm_str(lp, 1024));
+        def_window_proc(c, false);
+        invalidate(hwnd);
+        set_eax(c, 1);
+        return;
+    case 0x000f: // WM_PAINT
+    case 0x0318: // WM_PRINTCLIENT
+        paint_status_bar(hwnd, msg == 0x000f ? 0 : wp);
+        set_eax(c, 0);
+        return;
+    case 0x0401: { // SB_SETTEXTA (part | flags, text)
+        uint32_t i = wp & 0xff;
+        std::string text = lp > 0xffff ? cp1252_to_utf8(gm_str(lp, 1024)) : "";
+        if (i == 0xff) {
+            sb.simple_text = text;
+        } else if (i < sb.edges.size()) {
+            sb.texts[i] = text;
+            sb.flags[i] = wp & 0xff00;
+        } else {
+            set_eax(c, 0);
+            return;
+        }
+        invalidate(hwnd);
+        set_eax(c, 1);
+        return;
+    }
+    case 0x0402:   // SB_GETTEXTA (part, buffer): length | flags << 16
+    case 0x0403: { // SB_GETTEXTLENGTHA (part)
+        uint32_t i = wp & 0xff;
+        if (i >= sb.edges.size()) {
+            set_eax(c, 0);
+            return;
+        }
+        std::string text = utf8_to_cp1252(sb.texts[i]);
+        if (msg == 0x0402 && lp && gm_valid(lp, uint32_t(text.size()) + 1))
+            memcpy(g_mem + lp, text.c_str(), text.size() + 1);
+        set_eax(c, uint32_t(text.size()) | sb.flags[i] << 16);
+        return;
+    }
+    case 0x0404: { // SB_SETPARTS (count, right edges)
+        if (!wp || wp > 256 || !lp || !gm_valid(lp, wp * 4)) {
+            set_eax(c, 0);
+            return;
+        }
+        sb.edges.resize(wp);
+        sb.texts.resize(wp);
+        sb.flags.resize(wp);
+        for (uint32_t i = 0; i < wp; ++i)
+            sb.edges[i] = int32_t(rd32(lp + 4 * i));
+        invalidate(hwnd);
+        set_eax(c, 1);
+        return;
+    }
+    case 0x0406: { // SB_GETPARTS (count, edges): the number of parts
+        uint32_t n = std::min<uint32_t>(wp, uint32_t(sb.edges.size()));
+        if (lp && gm_valid(lp, n * 4))
+            for (uint32_t i = 0; i < n; ++i)
+                wr32(lp + 4 * i, uint32_t(sb.edges[i]));
+        set_eax(c, uint32_t(sb.edges.size()));
+        return;
+    }
+    case 0x0407: // SB_GETBORDERS: horizontal, vertical, between parts
+        if (lp && gm_valid(lp, 12)) {
+            wr32(lp, 0);
+            wr32(lp + 4, kStatusBorder);
+            wr32(lp + 8, kStatusGap);
+        }
+        set_eax(c, 1);
+        return;
+    case 0x0408: // SB_SETMINHEIGHT
+        set_eax(c, 0);
+        return;
+    case 0x0409: // SB_SIMPLE
+        sb.simple = wp != 0;
+        invalidate(hwnd);
+        set_eax(c, 0);
+        return;
+    case 0x040a: { // SB_GETRECT (part, rect)
+        int32_t r[4];
+        bool ok = status_part(w, sb, wp, r) && lp && gm_valid(lp, 16);
+        if (ok)
+            for (int k = 0; k < 4; ++k)
+                wr32(lp + 4 * k, uint32_t(r[k]));
+        set_eax(c, ok);
+        return;
+    }
+    case 0x040e: // SB_ISSIMPLE
+        set_eax(c, sb.simple);
+        return;
+    }
+    def_window_proc(c, w && w->unicode);
+}
+
+// ---- ToolbarWindow32 ------------------------------------------------------
+// The common control MFC's CToolBar is: a row of picture buttons cut from one
+// bitmap strip, separators between groups, and a click sends the parent
+// WM_COMMAND with the button's command. MFC keeps the states up to date with
+// TB_SETSTATE and places the bar itself.
+struct ToolButton {
+    int32_t image = 0;
+    uint32_t command = 0, data = 0, text = 0;
+    uint8_t state = 4, style = 0; // TBSTATE_ENABLED
+};
+struct Toolbar {
+    std::vector<ToolButton> buttons;
+    std::vector<std::pair<uint32_t, int32_t>> bitmaps; // HBITMAP, images in it
+    int32_t image_w = 16, image_h = 15, button_w = 23, button_h = 22, indent = 0;
+    uint32_t owner = 0;
+    int armed = -1;   // the button the press began on, while the mouse is held
+    int pressed = -1; // drawn down: the armed button while the pointer is on it
+};
+std::map<uint32_t, Toolbar> toolbars;
+constexpr uint8_t kTbEnabled = 4, kTbChecked = 1, kTbPressed = 2, kTbHidden = 8,
+                  kTbIndeterminate = 0x10;
+constexpr uint8_t kTbSeparator = 1, kTbCheck = 2;
+
+int32_t separator_width(const ToolButton &b) {
+    return b.image > 0 ? b.image : 8;
+}
+// Each button's rectangle, left to right, hidden ones empty.
+bool tool_rect(const Toolbar &tb, size_t index, int32_t r[4]) {
+    int32_t x = tb.indent;
+    for (size_t i = 0; i < tb.buttons.size(); ++i) {
+        const ToolButton &b = tb.buttons[i];
+        int32_t width = b.state & kTbHidden      ? 0
+                        : b.style & kTbSeparator ? separator_width(b)
+                                                 : tb.button_w;
+        if (i == index) {
+            r[0] = x;
+            r[1] = 0;
+            r[2] = x + width;
+            r[3] = tb.button_h;
+            return true;
+        }
+        x += width;
+    }
+    return false;
+}
+int tool_at(const Toolbar &tb, int32_t x, int32_t y) {
+    for (size_t i = 0; i < tb.buttons.size(); ++i) {
+        int32_t r[4];
+        if (tool_rect(tb, i, r) && x >= r[0] && x < r[2] && y >= r[1] && y < r[3] &&
+            !(tb.buttons[i].style & kTbSeparator))
+            return int(i);
+    }
+    return -1;
+}
+int tool_by_command(const Toolbar &tb, uint32_t command) {
+    for (size_t i = 0; i < tb.buttons.size(); ++i)
+        if (tb.buttons[i].command == command)
+            return int(i);
+    return -1;
+}
+// Copies image `index` of the strips to (x, y): greyed (its dark pixels in
+// the shadow colour, the rest left as the face) when the button is disabled.
+void draw_tool_image(const Toolbar &tb, uint32_t hdc, int32_t index, int32_t x, int32_t y,
+                     bool disabled) {
+    uint32_t bitmap = 0;
+    for (const auto &strip : tb.bitmaps) {
+        if (index < strip.second) {
+            bitmap = strip.first;
+            break;
+        }
+        index -= strip.second;
+    }
+    if (!bitmap || index < 0)
+        return;
+    uint32_t src = gdi_new_dc();
+    auto *dc = gdi::dc_of(src);
+    if (!dc)
+        return;
+    dc->bitmap = bitmap;
+    const uint32_t face = pixel_of(kFace) & 0xffffff;
+    for (int32_t j = 0; j < tb.image_h; ++j)
+        for (int32_t i = 0; i < tb.image_w; ++i) {
+            uint32_t p;
+            if (!gdi::read_pixel(src, int64_t(index) * tb.image_w + i, j, &p))
+                continue;
+            p &= 0xffffff;
+            if (disabled) {
+                if (p == face)
+                    continue;
+                uint32_t lum = ((p >> 16 & 0xff) + (p >> 8 & 0xff) + (p & 0xff)) / 3;
+                if (lum > 0xc0)
+                    continue;
+                p = pixel_of(kShadow) & 0xffffff;
+            }
+            gdi::write_pixel(hdc, x + i, y + j, 0xff000000u | p);
+        }
+    gdi::dcs().erase(src);
+}
+void paint_toolbar(uint32_t hwnd, uint32_t into) {
+    Window *w = find_window(hwnd);
+    auto it = toolbars.find(hwnd);
+    if (!w || it == toolbars.end())
+        return;
+    Canvas cv(hwnd, into);
+    if (!cv.hdc)
+        return;
+    const Toolbar &tb = it->second;
+    fill_rect(cv.hdc, 0, 0, w->w, w->h, kFace);
+    for (size_t i = 0; i < tb.buttons.size(); ++i) {
+        const ToolButton &b = tb.buttons[i];
+        int32_t r[4];
+        if (b.state & kTbHidden || !tool_rect(tb, i, r))
+            continue;
+        if (b.style & kTbSeparator)
+            continue;
+        const bool down = (b.state & (kTbPressed | kTbChecked)) || int(i) == tb.pressed;
+        const int32_t bw = r[2] - r[0], bh = r[3] - r[1];
+        // Raised: light top-left, dark bottom-right; pressed or checked: the reverse.
+        fill_rect(cv.hdc, r[0], r[1], r[2], r[1] + 1, down ? kDark : kLight);
+        fill_rect(cv.hdc, r[0], r[1], r[0] + 1, r[3], down ? kDark : kLight);
+        fill_rect(cv.hdc, r[0], r[3] - 1, r[2], r[3], down ? kLight : kDark);
+        fill_rect(cv.hdc, r[2] - 1, r[1], r[2], r[3], down ? kLight : kDark);
+        fill_rect(cv.hdc, r[0] + 1, r[3] - 2, r[2] - 1, r[3] - 1, down ? kFace : kShadow);
+        fill_rect(cv.hdc, r[2] - 2, r[1] + 1, r[2] - 1, r[3] - 1, down ? kFace : kShadow);
+        if ((b.state & kTbChecked) && int(i) != tb.pressed)
+            for (int32_t y = r[1] + 2; y < r[3] - 2; ++y) // the checked dither
+                for (int32_t x = r[0] + 2 + (y & 1); x < r[2] - 2; x += 2)
+                    gdi::write_pixel(cv.hdc, x, y, pixel_of(kLight));
+        const int32_t shift = down ? 1 : 0;
+        draw_tool_image(tb, cv.hdc, b.image, r[0] + (bw - tb.image_w) / 2 + shift,
+                        r[1] + (bh - tb.image_h) / 2 + shift, !(b.state & kTbEnabled));
+    }
+}
+// TBBUTTON: iBitmap, idCommand, fsState, fsStyle, two bytes, dwData, iString.
+ToolButton read_tool_button(uint32_t p) {
+    ToolButton b;
+    b.image = int32_t(rd32(p));
+    b.command = rd32(p + 4);
+    b.state = rd8(p + 8);
+    b.style = rd8(p + 9);
+    b.data = rd32(p + 12);
+    b.text = rd32(p + 16);
+    return b;
+}
+// TB_ADDBITMAP's TBADDBITMAP: no instance means nID is a bitmap handle; an
+// instance names a bitmap resource; the system's own strips are not drawn.
+uint32_t tool_bitmap(X86 *c, uint32_t instance, uint32_t id) {
+    if (!instance)
+        return id;
+    if (instance == 0xffffffffu)
+        return 0;
+    return guest_call(c, imports_resolve("USER32.dll", "LoadBitmapA"), instance, id);
+}
+void toolbar_proc(X86 *c) {
+    const uint32_t hwnd = arg(c, 0), msg = arg(c, 1), wp = arg(c, 2), lp = arg(c, 3);
+    Window *w = find_window(hwnd);
+    if (common(c, w, msg))
+        return;
+    Toolbar &tb = toolbars[hwnd];
+    auto changed = [&](bool result) {
+        invalidate(hwnd);
+        set_eax(c, result);
+    };
+    // The state bit a TB_ENABLEBUTTON-style message sets (TRUE) or clears.
+    auto set_bit = [&](uint8_t bit, bool on) {
+        int i = tool_by_command(tb, wp);
+        if (i < 0)
+            return changed(false);
+        auto &state = tb.buttons[size_t(i)].state;
+        state = on ? state | bit : state & ~bit;
+        changed(true);
+    };
+    auto get_bit = [&](uint8_t bit) {
+        int i = tool_by_command(tb, wp);
+        set_eax(c, i < 0 ? 0xffffffffu : (tb.buttons[size_t(i)].state & bit) != 0);
+    };
+    switch (msg) {
+    case 0x0001: // WM_CREATE
+        if (w)
+            tb.owner = w->parent;
+        break;
+    case 0x0002: // WM_DESTROY
+        toolbars.erase(hwnd);
+        break;
+    case 0x000f: // WM_PAINT
+    case 0x0318: // WM_PRINTCLIENT
+        paint_toolbar(hwnd, msg == 0x000f ? 0 : wp);
+        set_eax(c, 0);
+        return;
+    case 0x0201:   // WM_LBUTTONDOWN
+    case 0x0203: { // WM_LBUTTONDBLCLK
+        int i = tool_at(tb, int16_t(lp & 0xffff), int16_t(lp >> 16));
+        if (i >= 0 && (tb.buttons[size_t(i)].state & kTbEnabled)) {
+            tb.armed = tb.pressed = i;
+            set_capture_to(c, hwnd);
+            invalidate(hwnd);
+        }
+        set_eax(c, 0);
+        return;
+    }
+    case 0x0200: // WM_MOUSEMOVE: pressed while the pointer stays on it
+        if (tb.armed >= 0) {
+            int over = tool_at(tb, int16_t(lp & 0xffff), int16_t(lp >> 16));
+            int now = over == tb.armed ? over : -1;
+            if (now != tb.pressed) {
+                tb.pressed = now;
+                invalidate(hwnd);
+            }
+        }
+        set_eax(c, 0);
+        return;
+    case 0x0202: { // WM_LBUTTONUP: a click on the button pressed
+        if (tb.armed < 0) {
+            set_eax(c, 0);
+            return;
+        }
+        int i = tool_at(tb, int16_t(lp & 0xffff), int16_t(lp >> 16));
+        bool fire = i >= 0 && i == tb.armed;
+        tb.armed = tb.pressed = -1;
+        set_capture_to(c, 0);
+        invalidate(hwnd);
+        if (fire) {
+            ToolButton &b = tb.buttons[size_t(i)];
+            if (b.style & kTbCheck)
+                b.state ^= kTbChecked;
+            uint32_t to = tb.owner ? tb.owner : w ? w->parent : 0;
+            if (to)
+                host_dispatch_to_wndproc(c, to, 0x0111 /* WM_COMMAND */, b.command & 0xffff, hwnd);
+        }
+        set_eax(c, 0);
+        return;
+    }
+    case 0x0401: // TB_ENABLEBUTTON
+        return set_bit(kTbEnabled, lp & 0xffff);
+    case 0x0402: // TB_CHECKBUTTON
+        return set_bit(kTbChecked, lp & 0xffff);
+    case 0x0403: // TB_PRESSBUTTON
+        return set_bit(kTbPressed, lp & 0xffff);
+    case 0x0404: // TB_HIDEBUTTON
+        return set_bit(kTbHidden, lp & 0xffff);
+    case 0x0405: // TB_INDETERMINATE
+        return set_bit(kTbIndeterminate, lp & 0xffff);
+    case 0x0409: // TB_ISBUTTONENABLED
+        return get_bit(kTbEnabled);
+    case 0x040a: // TB_ISBUTTONCHECKED
+        return get_bit(kTbChecked);
+    case 0x040b: // TB_ISBUTTONPRESSED
+        return get_bit(kTbPressed);
+    case 0x040c: // TB_ISBUTTONHIDDEN
+        return get_bit(kTbHidden);
+    case 0x040d: // TB_ISBUTTONINDETERMINATE
+        return get_bit(kTbIndeterminate);
+    case 0x0411: { // TB_SETSTATE (command, state)
+        int i = tool_by_command(tb, wp);
+        if (i >= 0)
+            tb.buttons[size_t(i)].state = uint8_t(lp);
+        return changed(i >= 0);
+    }
+    case 0x0412: { // TB_GETSTATE
+        int i = tool_by_command(tb, wp);
+        set_eax(c, i < 0 ? 0xffffffffu : tb.buttons[size_t(i)].state);
+        return;
+    }
+    case 0x0413: { // TB_ADDBITMAP (images, TBADDBITMAP): the first new image's index
+        if (!lp || !gm_valid(lp, 8)) {
+            set_eax(c, 0xffffffffu);
+            return;
+        }
+        int32_t first = 0;
+        for (const auto &strip : tb.bitmaps)
+            first += strip.second;
+        tb.bitmaps.emplace_back(tool_bitmap(c, rd32(lp), rd32(lp + 4)), int32_t(wp));
+        changed(true);
+        set_eax(c, uint32_t(first));
+        return;
+    }
+    case 0x042e: { // TB_REPLACEBITMAP (TBREPLACEBITMAP): the old strip's place, the new bitmap
+        if (!lp || !gm_valid(lp, 20)) {
+            set_eax(c, 0);
+            return;
+        }
+        uint32_t old = tool_bitmap(c, rd32(lp), rd32(lp + 4));
+        uint32_t now = tool_bitmap(c, rd32(lp + 8), rd32(lp + 12));
+        int32_t count = int32_t(rd32(lp + 16));
+        bool found = false;
+        for (auto &strip : tb.bitmaps)
+            if (strip.first == old) {
+                strip = {now, count};
+                found = true;
+            }
+        if (!found)
+            tb.bitmaps.emplace_back(now, count);
+        return changed(true);
+    }
+    case 0x0414:   // TB_ADDBUTTONSA (count, TBBUTTON array)
+    case 0x0415: { // TB_INSERTBUTTONA (index, TBBUTTON)
+        uint32_t n = msg == 0x0414 ? wp : 1;
+        if (!lp || n > 1024 || !gm_valid(lp, n * 20))
+            return changed(false);
+        size_t at = msg == 0x0414 ? tb.buttons.size() : std::min<size_t>(wp, tb.buttons.size());
+        for (uint32_t i = 0; i < n; ++i)
+            tb.buttons.insert(tb.buttons.begin() + at + i, read_tool_button(lp + 20 * i));
+        return changed(true);
+    }
+    case 0x0416: // TB_DELETEBUTTON (index)
+        if (wp >= tb.buttons.size())
+            return changed(false);
+        tb.buttons.erase(tb.buttons.begin() + wp);
+        return changed(true);
+    case 0x0417: { // TB_GETBUTTON (index, TBBUTTON)
+        if (wp >= tb.buttons.size() || !lp || !gm_valid(lp, 20)) {
+            set_eax(c, 0);
+            return;
+        }
+        const ToolButton &b = tb.buttons[wp];
+        wr32(lp, uint32_t(b.image));
+        wr32(lp + 4, b.command);
+        wr8(lp + 8, b.state);
+        wr8(lp + 9, b.style);
+        wr16(lp + 10, 0);
+        wr32(lp + 12, b.data);
+        wr32(lp + 16, b.text);
+        set_eax(c, 1);
+        return;
+    }
+    case 0x0418: // TB_BUTTONCOUNT
+        set_eax(c, uint32_t(tb.buttons.size()));
+        return;
+    case 0x0419: // TB_COMMANDTOINDEX
+        set_eax(c, uint32_t(tool_by_command(tb, wp)));
+        return;
+    case 0x041d:   // TB_GETITEMRECT (index, rect)
+    case 0x0433: { // TB_GETRECT (command, rect)
+        int32_t r[4];
+        int i = msg == 0x041d ? int(wp) : tool_by_command(tb, wp);
+        bool ok = i >= 0 && tool_rect(tb, size_t(i), r) && lp && gm_valid(lp, 16);
+        if (ok)
+            for (int k = 0; k < 4; ++k)
+                wr32(lp + 4 * k, uint32_t(r[k]));
+        set_eax(c, ok);
+        return;
+    }
+    case 0x041e: // TB_BUTTONSTRUCTSIZE
+    case 0x0421: // TB_AUTOSIZE: the frame places the bar
+    case 0x0424: // TB_SETTOOLTIPS: there are none
+    case 0x0427: // TB_SETROWS
+    case 0x043c: // TB_SETMAXTEXTROWS
+        set_eax(c, 0);
+        return;
+    case 0x041f: // TB_SETBUTTONSIZE (0, width | height << 16)
+        tb.button_w = int32_t(lp & 0xffff);
+        tb.button_h = int32_t(lp >> 16);
+        return changed(true);
+    case 0x0420: // TB_SETBITMAPSIZE
+        tb.image_w = int32_t(lp & 0xffff);
+        tb.image_h = int32_t(lp >> 16);
+        return changed(true);
+    case 0x0423: // TB_GETTOOLTIPS
+    case 0x041c: // TB_ADDSTRINGA: no text labels
+    case 0x0429: // TB_GETBITMAPFLAGS: small images
+        set_eax(c, 0);
+        return;
+    case 0x0425: // TB_SETPARENT: the window that hears the clicks
+        set_eax(c, tb.owner);
+        tb.owner = wp;
+        return;
+    case 0x0428: // TB_GETROWS
+        set_eax(c, 1);
+        return;
+    case 0x042a: // TB_SETCMDID (index, command)
+        if (wp < tb.buttons.size())
+            tb.buttons[wp].command = lp;
+        set_eax(c, wp < tb.buttons.size());
+        return;
+    case 0x042b: { // TB_CHANGEBITMAP (command, image)
+        int i = tool_by_command(tb, wp);
+        if (i >= 0)
+            tb.buttons[size_t(i)].image = int32_t(lp & 0xffff);
+        return changed(i >= 0);
+    }
+    case 0x042c: { // TB_GETBITMAP (command)
+        int i = tool_by_command(tb, wp);
+        set_eax(c, i < 0 ? 0 : uint32_t(tb.buttons[size_t(i)].image));
+        return;
+    }
+    case 0x042f: // TB_SETINDENT
+        tb.indent = int32_t(wp);
+        return changed(true);
+    case 0x043a: // TB_GETBUTTONSIZE
+        set_eax(c, uint32_t(tb.button_w) | uint32_t(tb.button_h) << 16);
+        return;
+    }
+    def_window_proc(c, w && w->unicode);
+}
+
 void add_class(const char *key, const char *name, void (*proc)(X86 *), uint32_t style,
                uint32_t brush, uint32_t *atom_out = nullptr) {
     WndClass wc;
@@ -1340,7 +1910,10 @@ void register_control_classes() {
               0x4088 /* GLOBAL|PARENTDC|DBLCLKS */, 0);
     add_class("Edit", "EDIT window procedure", edit_proc, 0x4088, 0, &edit_class_atom);
     add_class("ComboBox", "COMBOBOX window procedure", combo_proc, 0x4088, 0);
-    add_class("ComboLBox", "COMBOLBOX window procedure", list_proc, 0x4808 /* GLOBAL|SAVEBITS|DBLCLKS */,
-              0, &list_class_atom);
+    add_class("ComboLBox", "COMBOLBOX window procedure", list_proc,
+              0x4808 /* GLOBAL|SAVEBITS|DBLCLKS */, 0, &list_class_atom);
+    add_class("msctls_statusbar32", "STATUSBAR window procedure", status_bar_proc,
+              0x4008 /* GLOBAL|DBLCLKS */, 0);
+    add_class("ToolbarWindow32", "TOOLBAR window procedure", toolbar_proc, 0x4008, 0);
 }
 } // namespace user32

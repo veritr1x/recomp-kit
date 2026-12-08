@@ -21,7 +21,8 @@ struct DcState {
     uint32_t pen = 0x4f107, brush = 0x4f100, font = 0x4f10d;
     uint32_t bitmap = 0, palette = 0, region = 0;
     uint32_t text_color = 0, bk_color = 0xffffff;
-    int bk_mode = 2, rop2 = 13, stretch_mode = 1;
+    int bk_mode = 2, rop2 = 13, stretch_mode = 1, poly_fill = 1, map_mode = 1;
+    uint32_t text_align = 0; // kept for GetTextAlign; text is drawn TA_TOP | TA_LEFT
     int32_t pos_x = 0, pos_y = 0;
     bool clipped = false;
     std::vector<Rect> clip;
@@ -40,6 +41,9 @@ struct Object {
     int32_t width = 1;
     std::array<uint8_t, 92> logfont{};
     Rect rect{};
+    // A region that is not one rectangle (a polygon): its rows, as rectangles
+    // inside `rect`, its bounding box. Empty for a rectangle region.
+    std::vector<Rect> spans;
 };
 std::map<uint32_t, DeviceContext> &dcs();
 DeviceContext *dc_of(uint32_t dc);
@@ -77,6 +81,9 @@ void gdi_bind_surface_dc(uint32_t dc, int w, int h, int bpp, uint32_t pitch, uin
 void gdi_unbind_surface_dc(uint32_t dc);
 namespace gdi {
 Rect to_device(uint32_t dc, Rect rect);
+// A region's rectangles where a DC draws them: region coordinates are the
+// window's device units, unmoved by the DC's origins.
+std::vector<Rect> region_clip(uint32_t dc, const Object &region);
 }
 
 uint32_t gdi_new_dc();

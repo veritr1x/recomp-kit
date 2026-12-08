@@ -619,6 +619,24 @@ void equal_rect(X86 *c) {
     int32_t a[4], b[4];
     set_eax(c, read_rect(arg(c, 0), a) && read_rect(arg(c, 1), b) && !memcmp(a, b, sizeof a));
 }
+void copy_rect(X86 *c) {
+    int32_t r[4];
+    if (!read_rect(arg(c, 1), r) || !arg(c, 0) || !gm_valid(arg(c, 0), 16)) {
+        set_eax(c, 0);
+        return;
+    }
+    write_rect(arg(c, 0), r);
+    set_eax(c, 1);
+}
+void set_rect_empty(X86 *c) {
+    const int32_t r[4] = {};
+    if (!arg(c, 0) || !gm_valid(arg(c, 0), 16)) {
+        set_eax(c, 0);
+        return;
+    }
+    write_rect(arg(c, 0), r);
+    set_eax(c, 1);
+}
 void intersect_rect(X86 *c) {
     uint32_t out = arg(c, 0), a = arg(c, 1), b = arg(c, 2);
     if (!out || !a || !b || !gm_valid(out, 16) || !gm_valid(a, 16) || !gm_valid(b, 16)) {
@@ -857,16 +875,29 @@ void ctrl_id(X86 *c) {
     Window *w = find_window(arg(c, 0));
     set_eax(c, w ? w->id : 0);
 }
-// GetDlgItem: the child of `hwnd` whose control ID is `id`, or NULL.
-void dlg_item(X86 *c) {
-    const uint32_t hwnd = arg(c, 0), id = arg(c, 1);
-    uint32_t found = 0;
+// GetDlgItem(dialog, id): the child window with that control id.
+uint32_t dialog_item(uint32_t parent, uint32_t id) {
     for (const auto &kv : windows())
-        if (hwnd && kv.second.parent == hwnd && kv.second.id == id) {
-            found = kv.first;
-            break;
-        }
-    set_eax(c, found);
+        if (parent && kv.second.parent == parent && kv.second.id == id)
+            return kv.first;
+    return 0;
+}
+void get_dialog_item(X86 *c) {
+    set_eax(c, dialog_item(arg(c, 0), arg(c, 1) & 0xffff));
+}
+// SendDlgItemMessageA(dialog, id, message, wparam, lparam).
+void send_dialog_item(X86 *c) {
+    uint32_t item = dialog_item(arg(c, 0), arg(c, 1) & 0xffff);
+    set_eax(c, item ? deliver_message(c, item, arg(c, 2), arg(c, 3), arg(c, 4), false) : 0);
+}
+void window_text_length(X86 *c) {
+    Window *w = find_window(arg(c, 0));
+    set_eax(c, w ? uint32_t(utf8_to_cp1252(w->title_utf8).size()) : 0);
+}
+void class_name_a(X86 *c) {
+    Window *w = find_window(arg(c, 0));
+    auto it = w ? classes().find(w->cls) : classes().end();
+    set_eax(c, put_text(arg(c, 1), arg(c, 2), it == classes().end() ? "" : it->second.name, false));
 }
 // COLORREF byte order (00BBGGRR), classic system palette, indices 0..29.
 const uint32_t colors[30] = {0xc8c8c8, 0,        0xd1b499, 0xdbcdbf, 0xf0f0f0, 0xffffff,
@@ -874,6 +905,10 @@ const uint32_t colors[30] = {0xc8c8c8, 0,        0xd1b499, 0xdbcdbf, 0xf0f0f0, 0
                              0xababab, 0xff9933, 0xffffff, 0xf0f0f0, 0xa0a0a0, 0x6d6d6d,
                              0,        0,        0xffffff, 0x696969, 0xe3e3e3, 0,
                              0xe1ffff, 0,        0xcc6600, 0xead1b9, 0xf2e4d7, 0xff9933};
+// GetMenuCheckMarkDimensions: 13 x 13, as SM_CXMENUCHECK reports.
+void check_mark_size(X86 *c) {
+    set_eax(c, 13u << 16 | 13u);
+}
 void sys_color(X86 *c) {
     uint32_t i = arg(c, 0);
     set_eax(c, i < 30 ? colors[i] : 0);
@@ -1197,6 +1232,25 @@ void insert_menu_named(X86 *c, bool wide) {
 }
 void insert_menu(X86 *c) {
     insert_menu_named(c, true);
+}
+// AppendMenuA(menu, flags, id, item): InsertMenuA at the end, by position.
+void append_menu_a(X86 *c) {
+    MenuItem item;
+    uint32_t flags = arg(c, 1), value = arg(c, 3);
+    item.type = flags & 0x6b64;
+    item.state = flags & 0xb;
+    if (flags & 0x10)
+        item.submenu = arg(c, 2);
+    else
+        item.id = arg(c, 2);
+    if (flags & 0x100)
+        item.data = value;
+    else if (flags & 4)
+        item.bitmap = value;
+    else if (!(flags & 0x800))
+        item.text = cp1252_to_utf8(gm_str(value));
+    set_eax(c, (!item.submenu || menus.count(item.submenu)) &&
+                   insert_item(arg(c, 0), 0xffffffffu, true, item));
 }
 void insert_menu_a(X86 *c) {
     insert_menu_named(c, false);
@@ -2361,7 +2415,18 @@ const ImportShim shims[] = {
     U("GetLastActivePopup", 1, last_popup),
     U("MessageBeep", 1, yes),
     U("GetDlgCtrlID", 1, ctrl_id),
-    U("GetDlgItem", 2, dlg_item),
+    U("GetDlgItem", 2, get_dialog_item),
+    U("SendDlgItemMessageA", 5, send_dialog_item),
+    U("GetWindowTextLengthA", 1, window_text_length),
+    U("GetClassNameA", 3, class_name_a),
+    U("CopyRect", 2, copy_rect),
+    U("SetRectEmpty", 1, set_rect_empty),
+    U("AppendMenuA", 4, append_menu_a),
+    U("BringWindowToTop", 1, yes),
+    U("LockWindowUpdate", 1, yes),
+    U("SetMessageQueue", 1, yes),
+    U("SetMenuItemBitmaps", 5, yes),
+    U("GetMenuCheckMarkDimensions", 0, check_mark_size),
     U("TranslateMDISysAccel", 2, zero),
     U("ShowCaret", 1, yes),
     U("HideCaret", 1, yes),
@@ -2432,6 +2497,28 @@ const ImportShim shims[] = {
 #undef U
 };
 } // namespace
+// The newest hook first, as Windows chains them; each is
+// CBTProc(HCBT_CREATEWND (3), window, &CBT_CREATEWND{createstruct, after}).
+bool user32::cbt_create_refused(X86 *c, uint32_t hwnd, uint32_t createstruct) {
+    std::vector<uint32_t> procs;
+    for (auto it = hooks.rbegin(); it != hooks.rend(); ++it)
+        if (it->second.kind == 5) // WH_CBT
+            procs.push_back(it->second.proc);
+    if (procs.empty())
+        return false;
+    uint32_t info = heap_alloc(8, true);
+    if (!info)
+        return false;
+    wr32(info, createstruct);
+    bool refused = false;
+    for (uint32_t proc : procs)
+        if (guest_call(c, proc, (const uint32_t[]){3, hwnd, info}, 3) != 0) {
+            refused = true;
+            break;
+        }
+    heap_free(info);
+    return refused;
+}
 bool user32::any_brush_color(uint32_t brush, uint32_t *pixel) {
     return brush_color(brush, pixel);
 }

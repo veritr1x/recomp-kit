@@ -255,6 +255,48 @@ void extent(X86 *c) {
     wr32(out + 4, uint32_t(pen.height()));
     set_eax(c, 1);
 }
+// GetCharWidthA(dc, first, last, widths): each Windows-1252 character's advance.
+void char_width_a(X86 *c) {
+    uint32_t first = arg(c, 1), last = arg(c, 2), out = arg(c, 3);
+    if (last < first || last > 0xff || !out || !gm_valid(out, (last - first + 1) * 4)) {
+        set_eax(c, 0);
+        return;
+    }
+    const Pen pen = pen_of(arg(c, 0));
+    for (uint32_t ch = first; ch <= last; ++ch)
+        wr32(out + 4 * (ch - first), uint32_t(pen.advance(cp1252_high(uint8_t(ch)))));
+    set_eax(c, 1);
+}
+// GetTextFaceA(dc, size, name): the selected font's family, or the system
+// font's when none is selected; the length copied with its terminator.
+void text_face_a(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    auto it = objects().find(dc ? dc->font : 0);
+    std::string family;
+    if (it != objects().end() && it->second.kind == Object::Font)
+        for (size_t i = 0; i < 32; ++i) {
+            uint16_t unit =
+                uint16_t(it->second.logfont[28 + 2 * i] | (it->second.logfont[29 + 2 * i] << 8));
+            if (!unit)
+                break;
+            family.push_back(unit < 256 ? char(unit) : '?');
+        }
+    if (family.empty())
+        family = "System";
+    uint32_t size = arg(c, 1), out = arg(c, 2);
+    if (!out) {
+        set_eax(c, uint32_t(family.size() + 1));
+        return;
+    }
+    if (!size || !gm_valid(out, size)) {
+        set_eax(c, 0);
+        return;
+    }
+    uint32_t n = std::min<uint32_t>(uint32_t(family.size()), size - 1);
+    memcpy(g_mem + out, family.data(), n);
+    wr8(out + n, 0);
+    set_eax(c, n + 1);
+}
 void text_out(X86 *c) {
     uint32_t hdc = arg(c, 0), flags = arg(c, 3), rp = arg(c, 4), text = arg(c, 5), n = arg(c, 6),
              dx = arg(c, 7);
@@ -561,6 +603,8 @@ void register_text() {
                                        G("TextOutA", 5, text_out_a),
                                        G("GetTextExtentPoint32W", 4, extent),
                                        G("GetTextExtentPointW", 4, extent),
+                                       G("GetCharWidthA", 4, char_width_a),
+                                       G("GetTextFaceA", 3, text_face_a),
                                        G("GetTextMetricsW", 2, get_metrics),
                                        G("AddFontMemResourceEx", 4, memory_font),
                                        G("EnumFontsW", 4, enumerate),

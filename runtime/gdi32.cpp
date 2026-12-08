@@ -607,8 +607,8 @@ void g_SelectObject(X86 *c) {
     *slot = obj;
     if (it->second.kind == Object::Region) {
         dc.clipped = true;
-        dc.clip = {it->second.rect};
-        set_eax(c, 2);
+        dc.clip = region_clip(hdc, it->second);
+        set_eax(c, dc.clip.empty() ? 1 : dc.clip.size() == 1 ? 2 : 3);
     } else
         set_eax(c, prev);
 }
@@ -1527,6 +1527,15 @@ void brush_indirect(X86 *c) {
 void pen_indirect(X86 *c) {
     indirect_object(c, true);
 }
+// CreatePen(style, width, color): CreatePenIndirect with its fields as arguments.
+void create_pen(X86 *c) {
+    Object o;
+    o.kind = Object::Pen;
+    o.style = arg(c, 0);
+    o.width = int32_t(arg(c, 1));
+    o.color = arg(c, 2);
+    set_eax(c, make_object(o));
+}
 void stock_object(X86 *c) {
     uint32_t i = arg(c, 0);
     set_eax(c, i <= 19 ? 0x4f100 + i : 0);
@@ -1622,6 +1631,115 @@ void stretch_mode(X86 *c) {
     set_eax(c, dc->stretch_mode);
     dc->stretch_mode = v;
 }
+// The mapping modes: only MM_TEXT (1) is drawn, one logical unit per pixel,
+// so the extents stay 1 x 1 and the mode set is only remembered.
+void set_map_mode(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    if (!dc) {
+        set_eax(c, 0);
+        return;
+    }
+    set_eax(c, uint32_t(dc->map_mode));
+    dc->map_mode = int(arg(c, 1));
+}
+// Set/Scale Viewport/Window ExtEx and their getters: the old extent, 1 x 1.
+void extent_out(X86 *c, uint32_t out) {
+    if (!dc_of(arg(c, 0)) || (out && !gm_valid(out, 8))) {
+        set_eax(c, 0);
+        return;
+    }
+    if (out) {
+        wr32(out, 1);
+        wr32(out + 4, 1);
+    }
+    set_eax(c, 1);
+}
+void set_extent(X86 *c) {
+    extent_out(c, arg(c, 3));
+}
+void scale_extent(X86 *c) {
+    extent_out(c, arg(c, 5));
+}
+void get_extent(X86 *c) {
+    extent_out(c, arg(c, 1));
+}
+void get_viewport_org(X86 *c) {
+    origins(c, 1, false);
+}
+// OffsetViewportOrgEx(dc, dx, dy, old).
+void offset_viewport_org(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    uint32_t out = arg(c, 3);
+    if (!dc || (out && !gm_valid(out, 8))) {
+        set_eax(c, 0);
+        return;
+    }
+    if (out) {
+        wr32(out, uint32_t(dc->viewport_x));
+        wr32(out + 4, uint32_t(dc->viewport_y));
+    }
+    dc->viewport_x += int32_t(arg(c, 1));
+    dc->viewport_y += int32_t(arg(c, 2));
+    set_eax(c, 1);
+}
+// LPtoDP / DPtoLP(dc, points, count): MM_TEXT, so only the origins move them.
+void convert_points(X86 *c, int sign) {
+    auto *dc = dc_of(arg(c, 0));
+    uint32_t p = arg(c, 1), n = arg(c, 2);
+    if (!dc || n > 0x100000 || (n && (!p || !gm_valid(p, n * 8)))) {
+        set_eax(c, 0);
+        return;
+    }
+    const int32_t dx = dc->viewport_x - dc->org_x, dy = dc->viewport_y - dc->org_y;
+    for (uint32_t i = 0; i < n; ++i) {
+        wr32(p + 8 * i, uint32_t(int32_t(rd32(p + 8 * i)) + sign * dx));
+        wr32(p + 8 * i + 4, uint32_t(int32_t(rd32(p + 8 * i + 4)) + sign * dy));
+    }
+    set_eax(c, 1);
+}
+void logical_to_device(X86 *c) {
+    convert_points(c, 1);
+}
+void device_to_logical(X86 *c) {
+    convert_points(c, -1);
+}
+// The remembered DC modes and colours their setters change.
+void set_poly_fill(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? uint32_t(dc->poly_fill) : 0);
+    if (dc)
+        dc->poly_fill = int(arg(c, 1));
+}
+void get_poly_fill(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? uint32_t(dc->poly_fill) : 0);
+}
+void set_text_align(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? dc->text_align : 0xffffffffu);
+    if (dc)
+        dc->text_align = arg(c, 1);
+}
+void get_text_align(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? dc->text_align : 0xffffffffu);
+}
+void get_text_color(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? dc->text_color : 0xffffffffu);
+}
+void get_bk_mode(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? uint32_t(dc->bk_mode) : 0);
+}
+void get_rop2(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? uint32_t(dc->rop2) : 0);
+}
+// GetNearestColor: every colour is drawable at 32 bits.
+void nearest_color(X86 *c) {
+    set_eax(c, dc_of(arg(c, 0)) ? arg(c, 1) & 0xffffff : 0xffffffffu);
+}
 void get_stretch_mode(X86 *c) {
     auto *dc = dc_of(arg(c, 0));
     set_eax(c, dc ? dc->stretch_mode : 0);
@@ -1689,6 +1807,7 @@ void gdi_model_register() {
     static const ImportShim shims[] = {G("CreateSolidBrush", 1, solid_brush),
                                        G("CreateBrushIndirect", 1, brush_indirect),
                                        G("CreatePenIndirect", 1, pen_indirect),
+                                       G("CreatePen", 3, create_pen),
                                        G("GetStockObject", 1, stock_object),
                                        G("GetPixel", 3, get_pixel),
                                        G("SetPixel", 4, set_pixel),
@@ -1703,6 +1822,25 @@ void gdi_model_register() {
                                        G("GetCurrentPositionEx", 2, get_position),
                                        G("SetStretchBltMode", 2, stretch_mode),
                                        G("GetStretchBltMode", 1, get_stretch_mode),
+                                       G("SetMapMode", 2, set_map_mode),
+                                       G("SetViewportExtEx", 4, set_extent),
+                                       G("SetWindowExtEx", 4, set_extent),
+                                       G("ScaleViewportExtEx", 6, scale_extent),
+                                       G("ScaleWindowExtEx", 6, scale_extent),
+                                       G("GetViewportExtEx", 2, get_extent),
+                                       G("GetWindowExtEx", 2, get_extent),
+                                       G("GetViewportOrgEx", 2, get_viewport_org),
+                                       G("OffsetViewportOrgEx", 4, offset_viewport_org),
+                                       G("LPtoDP", 3, logical_to_device),
+                                       G("DPtoLP", 3, device_to_logical),
+                                       G("SetPolyFillMode", 2, set_poly_fill),
+                                       G("GetPolyFillMode", 1, get_poly_fill),
+                                       G("SetTextAlign", 2, set_text_align),
+                                       G("GetTextAlign", 1, get_text_align),
+                                       G("GetTextColor", 1, get_text_color),
+                                       G("GetBkMode", 1, get_bk_mode),
+                                       G("GetROP2", 1, get_rop2),
+                                       G("GetNearestColor", 2, nearest_color),
                                        G("SetROP2", 2, rop2),
                                        G("GdiFlush", 0, flush),
                                        G("UnrealizeObject", 1, unrealize),
@@ -1714,6 +1852,21 @@ void gdi_model_register() {
 }
 
 namespace gdi {
+std::vector<Rect> region_clip(uint32_t hdc, const Object &region) {
+    auto *dc = dc_of(hdc);
+    std::vector<Rect> out;
+    if (!dc)
+        return out;
+    int64_t x = 0, y = 0;
+    offset(*dc, &x, &y);
+    x -= int64_t(dc->viewport_x) - dc->org_x;
+    y -= int64_t(dc->viewport_y) - dc->org_y;
+    auto bound = [](int64_t v) { return int32_t(std::clamp<int64_t>(v, INT_MIN, INT_MAX)); };
+    for (const Rect &r : region.spans.empty() ? std::vector<Rect>{region.rect} : region.spans)
+        if (r.r > r.l && r.b > r.t)
+            out.push_back({bound(r.l + x), bound(r.t + y), bound(r.r + x), bound(r.b + y)});
+    return out;
+}
 Rect to_device(uint32_t hdc, Rect r) {
     auto *dc = dc_of(hdc);
     if (!dc)

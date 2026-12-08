@@ -96,6 +96,9 @@ void window_visibility_changed(X86 *c, uint32_t hwnd, bool shown, bool activate)
 void focus_window(X86 *c, uint32_t hwnd);
 // A brush's colour, system colour brushes (COLOR_* + 1, GetSysColorBrush) included.
 bool any_brush_color(uint32_t brush, uint32_t *pixel);
+// WH_CBT hooks hear HCBT_CREATEWND for a window being made, before its
+// WM_NCCREATE; true when one refuses it. MFC attaches its C++ windows here.
+bool cbt_create_refused(X86 *c, uint32_t hwnd, uint32_t createstruct);
 // Siblings in back-to-front stacking order, respecting WS_EX_TOPMOST.
 std::vector<uint32_t> window_z_order(uint32_t parent);
 void reorder_window(uint32_t hwnd, uint32_t after);

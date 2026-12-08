@@ -6188,6 +6188,11 @@ static void test_user32_window_model() {
               call_import(&c, "USER32.dll", "IsChild", {hwnd, child}) == 1,
           "child parent relationship");
     check(call_import(&c, "USER32.dll", "GetDlgCtrlID", {child}) == 42, "child control ID");
+    check(call_import(&c, "USER32.dll", "GetDlgItem", {hwnd, 42}) == child &&
+              call_import(&c, "USER32.dll", "GetDlgItem", {hwnd, 43}) == 0 &&
+              call_import(&c, "USER32.dll", "GetDlgItem", {child, 42}) == 0 &&
+              call_import(&c, "USER32.dll", "GetDlgItem", {0, 42}) == 0,
+          "GetDlgItem finds a child by control ID, and only under its parent");
     uint32_t popup = call_import(&c, "USER32.dll", "CreateWindowExW",
                                  {0, s, 0, 0x90000000u, 0, 0, 40, 30, hwnd, 0, IMAGE_BASE, 0});
     call_import(&c, "USER32.dll", "ShowOwnedPopups", {hwnd, 0});

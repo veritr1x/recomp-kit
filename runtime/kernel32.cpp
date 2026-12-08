@@ -720,6 +720,15 @@ void k_LocalAlloc(X86 *c) {
     uint32_t flags = arg(c, 0), size = arg(c, 1);
     set_eax(c, heap_alloc(size, (flags & 0x40) != 0));
 }
+// LocalReAlloc(handle, bytes, flags): LMEM_MODIFY (0x80) changes only the
+// flags, which mean nothing here, so the block stays where it is.
+void k_LocalReAlloc(X86 *c) {
+    if (arg(c, 2) & 0x80) {
+        set_eax(c, arg(c, 0));
+        return;
+    }
+    set_eax(c, heap_realloc(arg(c, 0), arg(c, 1), (arg(c, 2) & 0x40) != 0));
+}
 void k_LocalFree(X86 *c) {
     set_eax(c, heap_free(arg(c, 0)) ? 0 : arg(c, 0));
 }
@@ -4527,6 +4536,22 @@ void k_lstrlenA(X86 *c) {
     set_eax(c, (uint32_t)gm_str(arg(c, 0)).size());
 }
 
+// GetShortPathNameA(long, short, size): the guest's paths are already the
+// names it uses, so the copy is the answer; the length, or the size needed.
+void k_GetShortPathNameA(X86 *c) {
+    std::string path = gm_str(arg(c, 0));
+    uint32_t out = arg(c, 1), size = arg(c, 2), n = uint32_t(path.size());
+    if (!out || size <= n || !gm_valid(out, n + 1)) {
+        set_eax(c, n + 1);
+        return;
+    }
+    memcpy(g_mem + out, path.c_str(), n + 1);
+    set_eax(c, n);
+}
+// GlobalFlags: no discardable or locked state here.
+void k_GlobalFlags(X86 *c) {
+    set_eax(c, 0);
+}
 void k_lstrcpyA(X86 *c) {
     uint32_t d = arg(c, 0);
     std::string s = gm_str(arg(c, 1));
@@ -5854,6 +5879,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GlobalLock", 1, k_GlobalLock},
     {"KERNEL32.dll", "GlobalUnlock", 1, k_GlobalUnlock},
     {"KERNEL32.dll", "LocalAlloc", 2, k_LocalAlloc},
+    {"KERNEL32.dll", "LocalReAlloc", 3, k_LocalReAlloc},
     {"KERNEL32.dll", "LocalFree", 1, k_LocalFree},
     {"KERNEL32.dll", "VirtualAlloc", 4, k_VirtualAlloc},
     {"KERNEL32.dll", "VirtualFree", 3, k_VirtualFree},
@@ -6009,6 +6035,8 @@ const ImportShim g_kernel32_shims[] = {
     // strings, code pages, locale
     {"KERNEL32.dll", "lstrlenA", 1, k_lstrlenA},
     {"KERNEL32.dll", "lstrcpyA", 2, k_lstrcpyA},
+    {"KERNEL32.dll", "GetShortPathNameA", 3, k_GetShortPathNameA},
+    {"KERNEL32.dll", "GlobalFlags", 1, k_GlobalFlags},
     {"KERNEL32.dll", "lstrcatA", 2, k_lstrcatA},
     {"KERNEL32.dll", "IsDBCSLeadByte", 1, k_IsDBCSLeadByte},
     {"KERNEL32.dll", "GetACP", 0, k_GetACP},
