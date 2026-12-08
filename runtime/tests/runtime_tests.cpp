@@ -1370,6 +1370,21 @@ static void test_files(X86 *c) {
     check(call_import(c, "KERNEL32.dll", "GetLastError", {}) == 2,
           "GetLastError is ERROR_FILE_NOT_FOUND");
 
+    // GetDriveTypeA: the drives game.toml lists as cd_drives are CD-ROMs
+    // (a game may refuse to start, or run a reduced mode, otherwise); any
+    // other drive is fixed.
+    for (const char *d = RECOMP_CD_DRIVES; *d; ++d) {
+        char root[4] = {*d, ':', '\\', 0};
+        check(call_import(c, "KERNEL32.dll", "GetDriveTypeA", {put_str(root)}) == 5,
+              "a cd_drives letter is DRIVE_CDROM");
+        root[0] = (char)tolower((unsigned char)*d);
+        check(call_import(c, "KERNEL32.dll", "GetDriveTypeA", {put_str(root)}) == 5,
+              "a cd_drives letter in lower case is DRIVE_CDROM");
+    }
+    if (!strchr(RECOMP_CD_DRIVES, 'C'))
+        check(call_import(c, "KERNEL32.dll", "GetDriveTypeA", {put_str("C:\\")}) == 3,
+              "C: is DRIVE_FIXED");
+
     uint32_t dirname = put_str(RECOMP_GUEST_ROOT);
     uint32_t attributes = call_import(c, "KERNEL32.dll", "GetFileAttributesA", {dirname});
     check(attributes != 0xffffffffu && (attributes & 0x10),
@@ -4301,6 +4316,25 @@ static int test_resolver(const char *relative, int op, char *out, size_t out_len
     return 1;
 }
 
+// Lists what is really under the read tier, for checks that list the files
+// they made (the CD drive's discs); test_lister's two fixed names stand in
+// for a directory elsewhere.
+static void real_lister(const char *dir, void (*emit)(void *, const char *, const char *),
+                        void *ctx) {
+    struct Walk {
+        std::string host;
+        void (*emit)(void *, const char *, const char *);
+        void *ctx;
+    } walk{g_seam_root + "/read/" + dir, emit, ctx};
+    os_listdir(
+        walk.host.c_str(),
+        [](const char *name, void *user) {
+            Walk *w = (Walk *)user;
+            w->emit(w->ctx, name, (w->host + "/" + name).c_str());
+            return 0;
+        },
+        &walk);
+}
 static void test_lister(const char *dir, void (*emit)(void *, const char *, const char *),
                         void *ctx) {
     std::string host = g_seam_root + "/read/" + dir;
@@ -4427,6 +4461,69 @@ static void test_mod_seams(X86 *c) {
     std::string w = win32_host_path_op("data\\shared.txt", WIN32_FILE_WRITE);
     check(w == g_seam_root + "/write/data/shared.txt",
           "a write resolves through the write tier, not the read tier");
+
+    // [setup] discs (the stub lists three under discs/ in drive D:). A file on
+    // no disc reads from the install; a file one disc holds puts it in the
+    // drive; of two discs holding a file, the one sharing names with the disc
+    // already in wins; the disc in the drive then answers first.
+    if (RECOMP_CD_DRIVES[0] == 'D') {
+        auto put = [&](const std::string &rel, const char *text) {
+            std::string full = g_seam_root + "/read/" + rel;
+            mkdir_p(full.substr(0, full.rfind('/')));
+            FILE *df = fopen(full.c_str(), "wb");
+            fputs(text, df);
+            fclose(df);
+        };
+        put("ROOT.TXT", "install");
+        put("discs/one/ONLY1.TXT", "one");
+        put("discs/one/SHARED.TXT", "one");
+        put("discs/one/MARK.CD1", "one");
+        put("discs/two/SHARED.TXT", "two");
+        put("discs/two/MARK.CD2", "two");
+        put("discs/three/MARK.CD2", "three");
+        put("discs/three/OTHER.TXT", "three");
+        const std::string read = g_seam_root + "/read/";
+        check(win32_host_path_op("D:\\ROOT.TXT", WIN32_FILE_READ) == read + "ROOT.TXT",
+              "a file on no disc reads from the install");
+        check(win32_host_path_op("D:\\ONLY1.TXT", WIN32_FILE_READ) == read + "discs/one/ONLY1.TXT",
+              "a file only one disc holds puts that disc in the drive");
+        check(win32_host_path_op("D:\\MARK.CD2", WIN32_FILE_READ) == read + "discs/two/MARK.CD2",
+              "of two discs, the one sharing names with the disc in the drive is put in");
+        check(win32_host_path_op("D:\\SHARED.TXT", WIN32_FILE_READ) ==
+                  read + "discs/two/SHARED.TXT",
+              "the disc in the drive answers first");
+        check(win32_host_path_op("C:\\ONLY1.TXT", WIN32_FILE_READ).empty(),
+              "a disc is reached only through the CD drive");
+        check(win32_host_path_op("D:\\NOWHERE.TXT", WIN32_FILE_READ).empty(),
+              "a file on no disc and not in the install is missing");
+        // A listing of the drive sees every disc at once, each name once.
+        win32_set_file_ops(test_resolver, real_lister);
+        uint32_t fd = scratch_block(320);
+        uint32_t hf =
+            call_import(c, "KERNEL32.dll", "FindFirstFileA", {put_str("D:\\MARK.CD?"), fd});
+        std::set<std::string> marks;
+        if (hf != 0xffffffffu) {
+            do
+                marks.insert(gm_str(fd + 44));
+            while (call_import(c, "KERNEL32.dll", "FindNextFileA", {hf, fd}));
+            call_import(c, "KERNEL32.dll", "FindClose", {hf});
+        }
+        check(marks.size() == 2 && marks.count("MARK.CD1") && marks.count("MARK.CD2"),
+              "a listing of the CD drive sees the files of every disc, each name once");
+        // Each wildcard listing starts one disc further on: a game that takes
+        // the first disc it finds reaches every disc in turn.
+        std::set<std::string> firsts;
+        for (int i = 0; i < 2; ++i) {
+            uint32_t h =
+                call_import(c, "KERNEL32.dll", "FindFirstFileA", {put_str("D:\\MARK.CD?"), fd});
+            if (h != 0xffffffffu) {
+                firsts.insert(gm_str(fd + 44));
+                call_import(c, "KERNEL32.dll", "FindClose", {h});
+            }
+        }
+        check(firsts.size() == 2, "two wildcard listings in a row start on different discs");
+        win32_set_file_ops(test_resolver, test_lister);
+    }
 
     // CreateFileA with GENERIC_WRITE and OPEN_EXISTING opens through the READ
     // tier and defers the write classification to the first WriteFile. A game

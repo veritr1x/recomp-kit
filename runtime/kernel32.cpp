@@ -34,6 +34,7 @@
 
 #include <atomic>
 #include <map>
+#include <set>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -423,10 +424,79 @@ static std::string resolve_in_game_dir(const std::vector<std::string> &norm, boo
     return os_path_is_within(g_game_dir.c_str(), host.c_str()) ? host : std::string();
 }
 
+// [setup] discs: a game on several discs, each disc's contents in a folder of
+// its own inside the install. A path on a cd_drives letter reads the disc in
+// the drive first, then the install itself. A file that only other discs hold
+// puts one of them in the drive, as a player does when the game asks for a
+// disc: of several, the one sharing the most file names with the disc already
+// in (its other half: a course spanning two discs whose videos share a
+// name), else the first listed. Nothing is in the drive at start.
+static const char *const k_discs[] = RECOMP_CD_DISCS;
+static const int k_disc_count = int(sizeof k_discs / sizeof k_discs[0]) - 1;
+static int g_disc = -1;
+static std::string host_path_for(const std::vector<std::string> &norm, int op);
+
+static bool on_cd_drive(const std::string &guest_path) {
+    return k_disc_count > 0 && guest_path.size() >= 2 && guest_path[1] == ':' &&
+           strchr(RECOMP_CD_DRIVES, toupper((unsigned char)guest_path[0])) != nullptr;
+}
+static std::vector<std::string> on_disc(int disc, const std::vector<std::string> &norm) {
+    std::vector<std::string> out = split_path(k_discs[disc]);
+    out.insert(out.end(), norm.begin(), norm.end());
+    return out;
+}
+// The lower-case names at the top of a disc, for telling a disc's other half.
+static const std::map<std::string, std::string> *disc_names(int disc) {
+    static std::map<int, std::map<std::string, std::string>> cache;
+    auto it = cache.find(disc);
+    if (it == cache.end()) {
+        std::string host = host_path_for(split_path(k_discs[disc]), WIN32_FILE_READ);
+        it =
+            cache.emplace(disc, host.empty() ? std::map<std::string, std::string>() : listing(host))
+                .first;
+    }
+    return &it->second;
+}
+static int shared_names(int a, int b) {
+    int n = 0;
+    const auto *other = disc_names(b);
+    for (const auto &kv : *disc_names(a))
+        n += other->count(kv.first) ? 1 : 0;
+    return n;
+}
+
 std::string win32_host_path_op(const std::string &guest_path, int op) {
     if (guest_path.empty())
         return std::string();
     std::vector<std::string> norm = normalise_components(guest_path);
+    if (on_cd_drive(guest_path) && (op == WIN32_FILE_READ || op == WIN32_FILE_LIST)) {
+        // Existence is asked as a read: a listing resolves whether or not the
+        // folder is there.
+        if (g_disc >= 0 && !host_path_for(on_disc(g_disc, norm), WIN32_FILE_READ).empty())
+            return host_path_for(on_disc(g_disc, norm), op);
+        if (norm.empty() || !host_path_for(norm, WIN32_FILE_READ).empty())
+            return host_path_for(norm, op);
+        int best = -1, best_score = -1;
+        for (int d = 0; d < k_disc_count; ++d) {
+            if (d == g_disc || host_path_for(on_disc(d, norm), WIN32_FILE_READ).empty())
+                continue;
+            int score = g_disc >= 0 ? shared_names(d, g_disc) : 0;
+            if (score > best_score) {
+                best = d;
+                best_score = score;
+            }
+        }
+        if (best < 0)
+            return host_path_for(norm, op);
+        LOGW("disc: %s is now in drive %c: (for %s)", k_discs[best], RECOMP_CD_DRIVES[0],
+             guest_path.c_str());
+        g_disc = best;
+        return host_path_for(on_disc(best, norm), op);
+    }
+    return host_path_for(norm, op);
+}
+
+static std::string host_path_for(const std::vector<std::string> &norm, int op) {
     if (g_file_resolve) {
         std::string rel = serialise_relative(norm);
         char out[1024];
@@ -5286,43 +5356,80 @@ void find_first_named(X86 *c, const std::string &pattern, bool wide) {
     }
     uint32_t h = handle_new(H_FIND);
     HObj &o = handles()[h];
+    std::set<std::string> seen; // lower-case names already matched
 
-    if (g_file_list) {
-        // The lister is given the SAME normalised relative directory a file
-        // open would produce, so a listing and an open agree about what path
-        // they are talking about.
-        // The same serializer the resolver uses, so the root is "" on both
-        // sides rather than "." on one of them.
-        std::string rel = normalised_relative(dirpart);
-        struct Ctx {
-            HObj *o;
-            const char *leaf;
-        } ctx{&o, leaf.c_str()};
-        g_file_list(
-            rel.c_str(),
-            [](void *p, const char *nm, const char *host) {
-                Ctx *cx = (Ctx *)p;
-                if (!wildcard_match(cx->leaf, nm))
-                    return;
-                cx->o->matches.push_back(nm);
-                cx->o->match_paths.push_back(host);
-            },
-            &ctx);
-    } else {
-        std::string host_dir = dirpart.empty() ? win32_host_path_op(".", WIN32_FILE_LIST)
-                                               : win32_host_path_op(dirpart, WIN32_FILE_LIST);
-        if (host_dir.empty()) {
-            handles().erase(h);
-            set_last_error(ERROR_PATH_NOT_FOUND_);
-            set_eax(c, INVALID_HANDLE_VALUE_);
-            return;
+    // Adds the matches in one directory, given as the normalised relative
+    // path a file open would produce, so a listing and an open agree about
+    // what path they are talking about (the root is "" on both sides).
+    auto list_dir = [&](const std::string &rel) -> bool {
+        if (g_file_list) {
+            struct Ctx {
+                HObj *o;
+                const char *leaf;
+                std::set<std::string> *seen;
+            } ctx{&o, leaf.c_str(), &seen};
+            g_file_list(
+                rel.c_str(),
+                [](void *p, const char *nm, const char *host) {
+                    Ctx *cx = (Ctx *)p;
+                    if (!wildcard_match(cx->leaf, nm) || !cx->seen->insert(lower(nm)).second)
+                        return;
+                    cx->o->matches.push_back(nm);
+                    cx->o->match_paths.push_back(host);
+                },
+                &ctx);
+            return true;
         }
-        o.find_dir = host_dir;
+        std::string host_dir = host_path_for(split_path(rel), WIN32_FILE_LIST);
+        if (host_dir.empty())
+            return false;
+        if (o.find_dir.empty())
+            o.find_dir = host_dir;
         for (const auto &kv : listing(host_dir))
-            if (wildcard_match(leaf.c_str(), kv.second.c_str())) {
+            if (wildcard_match(leaf.c_str(), kv.second.c_str()) && seen.insert(kv.first).second) {
                 o.matches.push_back(kv.second);
                 o.match_paths.push_back(host_dir + "/" + kv.second);
             }
+        return true;
+    };
+    const std::string rel = normalised_relative(dirpart);
+    bool found_dir = list_dir(rel);
+    // [setup] discs: a listing of the CD drive sees every disc at once, as if
+    // all were in the drive: the installation's own files, then the disc in
+    // the drive, then the others (a name seen once is not listed again, so an
+    // installation file hides a disc's file of the same name). A game that looks for
+    // a disc by listing (<CD>DESC*.ADI, say) then finds
+    // one, and opening what it found puts that disc in (win32_host_path_op).
+    if (on_cd_drive(pattern)) {
+        std::vector<int> order;
+        if (g_disc >= 0)
+            order.push_back(g_disc);
+        for (int d = 0; d < k_disc_count; ++d)
+            if (d != g_disc)
+                order.push_back(d);
+        // A wildcard listing starts one disc further on each time it is made,
+        // so a game that takes the first disc it finds (an installer that
+        // takes the first subject it lists) reaches every disc
+        // in turn rather than the same one for ever.
+        if (leaf.find_first_of("*?") != std::string::npos && order.size() > 1) {
+            static std::map<std::string, size_t> turns;
+            size_t turn = turns[lower(pattern)]++ % order.size();
+            std::rotate(order.begin(), order.begin() + long(turn), order.end());
+        }
+        for (int d : order) {
+            std::vector<std::string> comps = on_disc(d, split_path(rel));
+            std::string disc_rel;
+            for (size_t i = 0; i < comps.size(); ++i)
+                disc_rel += (i ? "/" : "") + comps[i];
+            if (!host_path_for(comps, WIN32_FILE_READ).empty() && list_dir(disc_rel))
+                found_dir = true;
+        }
+    }
+    if (!found_dir) {
+        handles().erase(h);
+        set_last_error(ERROR_PATH_NOT_FOUND_);
+        set_eax(c, INVALID_HANDLE_VALUE_);
+        return;
     }
     if (o.matches.empty()) {
         handles().erase(h);
@@ -5419,9 +5526,13 @@ void disk_free_space(X86 *c) {
     set_eax(c, 1);
 }
 
+// Every drive maps onto the game directory; the ones game.toml lists in
+// [setup] cd_drives answer as CD-ROM so a disc check by drive type passes.
 void drive_type_named(X86 *c, const std::string &root) {
-    (void)root;
-    set_eax(c, 3); // DRIVE_FIXED
+    const char letter =
+        root.size() >= 2 && root[1] == ':' ? (char)toupper((unsigned char)root[0]) : 0;
+    const bool cd = letter && strchr(RECOMP_CD_DRIVES, letter) != nullptr;
+    set_eax(c, cd ? 5 : 3); // DRIVE_CDROM : DRIVE_FIXED
 }
 
 void logical_drive_strings(X86 *c, bool wide) {
