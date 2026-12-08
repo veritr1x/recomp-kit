@@ -452,6 +452,15 @@ int32_t host_audio_stream(int32_t ch) {
     return (int32_t)g_stream_base;
 }
 
+// Samples written into a ring that is sounding: where, and how many bytes.
+// It answers 0 as the default host does, so callers still fall back to
+// queueing where the other tests expect them to.
+static std::vector<std::pair<uint32_t, uint32_t>> g_ring_writes;
+int32_t host_audio_write(int32_t, const void *, uint32_t offset, uint32_t bytes) {
+    g_ring_writes.push_back({offset, bytes});
+    return 0;
+}
+
 uint32_t host_audio_played_bytes(int32_t ch) {
     (void)ch;
     return g_ch_streaming ? g_stream_base + g_stream_played : 0;
@@ -6753,6 +6762,92 @@ static uint32_t build_test_wave() {
     return wav;
 }
 
+// waveOut's looping headers, PlaySoundA from memory, and DirectSoundEnumerateA.
+static uint32_t g_ds_devices = 0, g_ds_guid = 1;
+static std::string g_ds_name;
+static void test_waveout_loops_and_play_sound() {
+    cpu_reset();
+    auto wave = [](const char *n, std::initializer_list<uint32_t> a) {
+        return call_shim(tramp("WINMM.dll", n), a);
+    };
+    uint32_t wav = build_test_wave(), fmt = wav + 20, hdr = sc(0x400);
+    g_queue_enabled = true;
+    g_test_audio_pos = 0;
+    g_stream_base = g_stream_played = 0;
+    g_plays.clear();
+    CHECK_EQ(wave("waveOutOpen", {sc(0), UINT32_MAX, fmt, 0, 0, 0}), 0u);
+    uint32_t h = rd32(sc(0));
+    auto header = [&](uint32_t loops) {
+        gm_zero(hdr, 32);
+        wr32(hdr, wav + 44);
+        wr32(hdr + 4, 8);
+        CHECK_EQ(wave("waveOutPrepareHeader", {h, hdr, 32}), 0u);
+        wr32(hdr + 16, rd32(hdr + 16) | 0xc); // WHDR_BEGINLOOP | WHDR_ENDLOOP
+        wr32(hdr + 20, loops);
+    };
+    // A counted loop is one buffer holding that many copies.
+    header(3);
+    CHECK_EQ(wave("waveOutWrite", {h, hdr, 32}), 0u);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty()) {
+        CHECK_EQ(g_plays.back().bytes, 24u);
+        CHECK_EQ(g_plays.back().loop, 0);
+    }
+    CHECK_EQ(wave("waveOutReset", {h}), 0u);
+    CHECK_EQ(wave("waveOutUnprepareHeader", {h, hdr, 32}), 0u);
+    // dwLoops 0xffffffff plays until reset: the host loops it, and the header
+    // stays in the queue.
+    g_plays.clear();
+    header(0xffffffffu);
+    CHECK_EQ(wave("waveOutWrite", {h, hdr, 32}), 0u);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty())
+        CHECK_EQ(g_plays.back().loop, 1);
+    CHECK(rd32(hdr + 16) & 0x10); // WHDR_INQUEUE
+    // A ring shorter than one 512-byte block: a sample the guest rewrites
+    // still reaches the host.
+    g_ring_writes.clear();
+    wr8(wav + 44 + 7, 0x11);
+    waveout_frame_pump(&g_cpu);
+    CHECK_EQ(g_ring_writes.size(), 1u);
+    if (!g_ring_writes.empty())
+        CHECK(g_ring_writes[0].first == 0 && g_ring_writes[0].second == 8);
+    CHECK_EQ(wave("waveOutReset", {h}), 0u);
+    CHECK_EQ(rd32(hdr + 16) & 0x10, 0u);
+    CHECK_EQ(wave("waveOutUnprepareHeader", {h, hdr, 32}), 0u);
+    CHECK_EQ(wave("waveOutClose", {h}), 0u);
+
+    // PlaySoundA from memory (SND_MEMORY | SND_ASYNC) plays the WAV's PCM; a
+    // NULL name stops it.
+    g_plays.clear();
+    g_stops.clear();
+    CHECK_EQ(wave("PlaySoundA", {wav, 0, 0x5}), 1u);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty()) {
+        CHECK_EQ(g_plays.back().rate, 22050);
+        CHECK_EQ(g_plays.back().bits, 8);
+        CHECK_EQ(g_plays.back().bytes, 8u);
+    }
+    CHECK_EQ(wave("PlaySoundA", {0, 0, 0}), 1u);
+    CHECK(!g_stops.empty());
+
+    // DirectSoundEnumerateA: one device, the primary one, NULL GUID.
+    static uint32_t cb = imports_alloc_trampoline(
+        "TEST", "DSEnumCallback",
+        [](X86 *c) {
+            ++g_ds_devices;
+            g_ds_guid = arg(c, 0);
+            g_ds_name = gm_str(arg(c, 1));
+            set_eax(c, 1);
+        },
+        4);
+    g_ds_devices = 0;
+    CHECK_EQ(call_shim(tramp("DSOUND.dll", "DirectSoundEnumerateA"), {cb, 0}), 0u);
+    CHECK_EQ(g_ds_devices, 1u);
+    CHECK_EQ(g_ds_guid, 0u);
+    CHECK(g_ds_name == "Primary Sound Driver");
+}
+
 // FMOD's exported suffixes are the stdcall stack contract, independent of
 // the host channel ids shared with the other sound libraries.
 static void test_fmod() {
@@ -7969,11 +8064,30 @@ static void test_qmixer() {
     uint32_t pump = tramp("QMIXER.dll", "QSWaveMixPump");
     CHECK_EQ(call_shim(pump, {}), 0u);
 
+    // IsChannelDone is FALSE while the channel plays, TRUE once it stopped.
+    uint32_t done = tramp("QMIXER.dll", "QSWaveMixIsChannelDone");
+    CHECK_EQ(call_shim(done, {hmix, 3}), 0u);
     uint32_t stop = tramp("QMIXER.dll", "QSWaveMixStopChannel");
     CHECK_EQ(call_shim(stop, {hmix, 3, 0}), 0u);
+    CHECK_EQ(call_shim(done, {hmix, 3}), 1u);
 
     uint32_t freew = tramp("QMIXER.dll", "QSWaveMixFreeWave");
     CHECK_EQ(call_shim(freew, {hmix, hwave}), 0u);
+
+    // The older OpenWave, resident form (WMIX_RESIDENT): the same record as
+    // OpenWaveEx's, over a wave the game holds, plays the same PCM.
+    uint32_t open_old = tramp("QMIXER.dll", "QSWaveMixOpenWave");
+    uint32_t resident = call_shim(open_old, {hmix, owd, 0, 8});
+    CHECK(resident != 0);
+    g_plays.clear();
+    CHECK_EQ(call_shim(play, {hmix, 3, 0x20, resident, 0, 0}), 0u);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty())
+        CHECK_EQ(g_plays[0].bytes, data_bytes);
+    CHECK_EQ(call_shim(stop, {hmix, 3, 0}), 0u);
+    CHECK_EQ(call_shim(freew, {hmix, resident}), 0u);
+    // Resources and MMIO memory files are not read: no wave.
+    CHECK_EQ(call_shim(open_old, {hmix, owd, 0, 2}), 0u);
 
     uint32_t close = tramp("QMIXER.dll", "QSWaveMixCloseSession");
     CHECK_EQ(call_shim(close, {hmix}), 0u);
