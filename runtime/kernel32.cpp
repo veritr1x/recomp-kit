@@ -710,8 +710,16 @@ void k_GlobalReAlloc(X86 *c) {
 void k_GlobalFree(X86 *c) {
     set_eax(c, heap_free(arg(c, 0)) ? 0 : arg(c, 0));
 }
+void k_GlobalSize(X86 *c) {
+    set_eax(c, heap_size(arg(c, 0)));
+}
 void k_GlobalLock(X86 *c) {
     set_eax(c, arg(c, 0));
+}
+// A GlobalAlloc handle is the block's address (k_GlobalLock), so the handle of
+// a locked pointer is the pointer itself.
+void k_GlobalHandle(X86 *c) {
+    set_eax(c, heap_owns(arg(c, 0)) ? arg(c, 0) : 0);
 }
 void k_GlobalUnlock(X86 *c) {
     set_eax(c, 0);
@@ -978,6 +986,177 @@ void k_CloseHandle(X86 *c) {
         return;
     }
     set_eax(c, 1);
+}
+
+// OpenFile(name, OFSTRUCT*, style): the 16-bit era open, still used by 90s
+// games for real file I/O (HFILE doubles as a Win32 handle). Translated into a
+// CreateFileA call on a scratch frame below the guest stack so files keep one
+// code path. OF_EXIST opens and closes; OF_PARSE only fills the OFSTRUCT.
+void k_DeleteFileA(X86 *c);
+void k_OpenFile(X86 *c) {
+    std::string name = gm_str(arg(c, 0));
+    uint32_t of = arg(c, 1), style = arg(c, 2);
+    auto fill = [&](uint32_t err) {
+        if (of && gm_valid(of, 136)) {
+            memset(g_mem + of, 0, 136);
+            g_mem[of] = 136;   // cBytes
+            g_mem[of + 1] = 1; // fFixedDisk
+            wr16(of + 2, (uint16_t)err);
+            gm_put_str(of + 8, name.c_str(), 128); // szPathName
+        }
+    };
+    if (style & 0x0100) { // OF_PARSE
+        fill(0);
+        set_eax(c, 0);
+        return;
+    }
+    if (style & 0x0200) { // OF_DELETE
+        X86 t = *c;
+        t.r[R_ESP] = c->r[R_ESP] - 64;
+        wr32(t.r[R_ESP] + 4, arg(c, 0));
+        k_DeleteFileA(&t);
+        bool ok = t.r[R_EAX] != 0;
+        fill(ok ? 0 : get_last_error());
+        set_eax(c, ok ? 1 : 0xffffffffu);
+        return;
+    }
+    uint32_t mode = style & 3, access = mode == 1   ? 0x40000000u
+                                        : mode == 2 ? 0xc0000000u
+                                                    : 0x80000000u;
+    // OF_CREATE opens the new file for writing whatever the access bits say:
+    // A game may save its settings with OF_CREATE alone (mode 0, OF_READ).
+    if (style & 0x1000)
+        access |= 0x40000000u;
+    X86 t = *c;
+    t.r[R_ESP] = c->r[R_ESP] - 64;
+    const uint32_t args[7] = {arg(c, 0),
+                              access,
+                              3 /* share read|write */,
+                              0,
+                              (style & 0x1000) ? 2u /* CREATE_ALWAYS */ : 3u /* OPEN_EXISTING */,
+                              0x80,
+                              0};
+    for (int a = 0; a < 7; a++)
+        wr32(t.r[R_ESP] + 4 + 4 * a, args[a]);
+    create_file_named(&t, name);
+    uint32_t h = t.r[R_EAX];
+    if (h == INVALID_HANDLE_VALUE_) {
+        fill(get_last_error());
+        set_eax(c, 0xffffffffu); // HFILE_ERROR
+        return;
+    }
+    fill(0);
+    if (style & 0x4000) { // OF_EXIST
+        wr32(t.r[R_ESP] + 4, h);
+        k_CloseHandle(&t);
+        set_eax(c, 1);
+        return;
+    }
+    set_eax(c, h);
+}
+
+// The 16-bit file calls Win32 kept (_lopen, _lcreat, _lread, _lwrite,
+// _llseek, _lclose): each runs the Win32 call it stands for on a scratch frame
+// below the guest stack, as OpenFile does. Code ported from Windows 3.1 keeps
+// an HFILE in a 16-bit variable (and may sign-extend it from a word), so these
+// hand out small numbers, 0x100 up, that stand for the Win32 handles; a number
+// that is not one of them is taken as a Win32 handle.
+static std::map<uint32_t, uint32_t> &hfiles() {
+    static std::map<uint32_t, uint32_t> m; // HFILE -> Win32 handle
+    return m;
+}
+static uint32_t hfile_from(uint32_t handle) {
+    if (handle == INVALID_HANDLE_VALUE_)
+        return 0xffffffffu; // HFILE_ERROR
+    auto &m = hfiles();
+    for (uint32_t h = 0x100; h < 0x7fff; ++h)
+        if (!m.count(h)) {
+            m[h] = handle;
+            return h;
+        }
+    return handle;
+}
+static uint32_t hfile_handle(uint32_t hfile) {
+    auto it = hfiles().find(hfile);
+    return it == hfiles().end() ? hfile : it->second;
+}
+static uint32_t file_call(X86 *c, void (*fn)(X86 *), std::initializer_list<uint32_t> args) {
+    X86 t = *c;
+    t.r[R_ESP] = c->r[R_ESP] - 64;
+    uint32_t at = t.r[R_ESP] + 4;
+    for (uint32_t a : args) {
+        wr32(at, a);
+        at += 4;
+    }
+    fn(&t);
+    return t.r[R_EAX];
+}
+void k__lopen(X86 *c) {
+    uint32_t mode = arg(c, 1) & 3;
+    uint32_t access = mode == 1 ? 0x40000000u : mode == 2 ? 0xc0000000u : 0x80000000u;
+    set_eax(c, hfile_from(file_call(c, k_CreateFileA,
+                                    {arg(c, 0), access, 3, 0, 3 /* OPEN_EXISTING */, 0x80, 0})));
+}
+void k__lcreat(X86 *c) {
+    set_eax(c, hfile_from(file_call(c, k_CreateFileA,
+                                    {arg(c, 0), 0xc0000000u, 3, 0, 2 /* CREATE_ALWAYS */,
+                                     arg(c, 1) ? arg(c, 1) : 0x80, 0})));
+}
+static void l_read_write(X86 *c, void (*fn)(X86 *)) {
+    uint32_t done = heap_alloc(4, true);
+    uint32_t ok = file_call(c, fn, {hfile_handle(arg(c, 0)), arg(c, 1), arg(c, 2), done, 0});
+    uint32_t n = done ? rd32(done) : 0;
+    if (done)
+        heap_free(done);
+    set_eax(c, ok ? n : 0xffffffffu);
+}
+void k__lread(X86 *c) {
+    l_read_write(c, k_ReadFile);
+}
+void k__lwrite(X86 *c) {
+    l_read_write(c, k_WriteFile);
+}
+void k__llseek(X86 *c) {
+    set_eax(c, file_call(c, k_SetFilePointer, {hfile_handle(arg(c, 0)), arg(c, 1), 0, arg(c, 2)}));
+}
+void k__lclose(X86 *c) {
+    uint32_t hfile = arg(c, 0), ok = file_call(c, k_CloseHandle, {hfile_handle(hfile)});
+    hfiles().erase(hfile);
+    set_eax(c, ok ? 0 : 0xffffffffu);
+}
+
+// GetFileTime(file, created, accessed, written): the host file's times; any
+// of the three pointers may be null.
+void k_GetFileTime(X86 *c) {
+    HObj *o = handle_get(arg(c, 0), H_FILE);
+    OsStat st{};
+    if (!o || os_fd_stat(o->fd, &st) != 0) {
+        set_last_error(ERROR_INVALID_HANDLE_);
+        set_eax(c, 0);
+        return;
+    }
+    const int64_t times[3] = {st.ctime, st.atime, st.mtime};
+    for (int i = 0; i < 3; i++)
+        if (arg(c, 1 + i) && gm_valid(arg(c, 1 + i), 8))
+            put_filetime(arg(c, 1 + i), times[i]);
+    set_eax(c, 1);
+}
+
+// lstrcpynA(dst, src, n): at most n-1 bytes and a terminator; returns dst.
+void k_lstrcpynA(X86 *c) {
+    uint32_t dst = arg(c, 0), src = arg(c, 1), n = arg(c, 2);
+    if (!dst || !src || !n) {
+        set_eax(c, n ? 0 : dst);
+        return;
+    }
+    std::string s = gm_str(src, n);
+    gm_put_str(dst, s.c_str(), n);
+    set_eax(c, dst);
+}
+
+// LockFile/UnlockFile: one process owns the files, so every byte range locks.
+void k_LockFile(X86 *c) {
+    set_eax(c, handle_get(arg(c, 0), H_FILE) ? 1 : 0);
 }
 
 void k_FlushFileBuffers(X86 *c) {
@@ -1645,6 +1824,18 @@ void k_GetSystemDirectoryA(X86 *c) {
     uint32_t buf = arg(c, 0), size = arg(c, 1);
     uint32_t len = sizeof dir - 1;
     if (size <= len) {
+        set_eax(c, len + 1);
+        return;
+    }
+    memcpy(g_mem + buf, dir, len + 1);
+    set_eax(c, len);
+}
+
+void k_GetWindowsDirectoryA(X86 *c) {
+    static const char dir[] = "C:\\Windows";
+    uint32_t buf = arg(c, 0), size = arg(c, 1);
+    uint32_t len = sizeof dir - 1;
+    if (size <= len || !gm_valid(buf, len + 1)) {
         set_eax(c, len + 1);
         return;
     }
@@ -4536,6 +4727,29 @@ void k_lstrcpyA(X86 *c) {
     set_eax(c, d);
 }
 
+// lstrcmpA / lstrcmpiA: Windows compares with the user locale's word sort;
+// for the ASCII names games compare, that is byte order, case-folded for the
+// i form. The result is only ever tested for sign.
+static int lstr_compare(const std::string &a, const std::string &b, bool fold) {
+    for (size_t i = 0;; ++i) {
+        int x = i < a.size() ? (unsigned char)a[i] : 0, y = i < b.size() ? (unsigned char)b[i] : 0;
+        if (fold) {
+            x = tolower(x);
+            y = tolower(y);
+        }
+        if (x != y)
+            return x < y ? -1 : 1;
+        if (!x)
+            return 0;
+    }
+}
+void k_lstrcmpA(X86 *c) {
+    set_eax(c, (uint32_t)lstr_compare(gm_str(arg(c, 0)), gm_str(arg(c, 1)), false));
+}
+void k_lstrcmpiA(X86 *c) {
+    set_eax(c, (uint32_t)lstr_compare(gm_str(arg(c, 0)), gm_str(arg(c, 1)), true));
+}
+
 void k_lstrcatA(X86 *c) {
     uint32_t d = arg(c, 0);
     std::string a = gm_str(d), b = gm_str(arg(c, 1));
@@ -5851,7 +6065,9 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GlobalAlloc", 2, k_GlobalAlloc},
     {"KERNEL32.dll", "GlobalReAlloc", 3, k_GlobalReAlloc},
     {"KERNEL32.dll", "GlobalFree", 1, k_GlobalFree},
+    {"KERNEL32.dll", "GlobalSize", 1, k_GlobalSize},
     {"KERNEL32.dll", "GlobalLock", 1, k_GlobalLock},
+    {"KERNEL32.dll", "GlobalHandle", 1, k_GlobalHandle},
     {"KERNEL32.dll", "GlobalUnlock", 1, k_GlobalUnlock},
     {"KERNEL32.dll", "LocalAlloc", 2, k_LocalAlloc},
     {"KERNEL32.dll", "LocalFree", 1, k_LocalFree},
@@ -5867,6 +6083,17 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "SetFilePointer", 4, k_SetFilePointer},
     {"KERNEL32.dll", "GetFileSize", 2, k_GetFileSize},
     {"KERNEL32.dll", "CloseHandle", 1, k_CloseHandle},
+    {"KERNEL32.dll", "OpenFile", 3, k_OpenFile},
+    {"KERNEL32.dll", "LockFile", 5, k_LockFile},
+    {"KERNEL32.dll", "lstrcpynA", 3, k_lstrcpynA},
+    {"KERNEL32.dll", "GetFileTime", 4, k_GetFileTime},
+    {"KERNEL32.dll", "UnlockFile", 5, k_LockFile},
+    {"KERNEL32.dll", "_lopen", 2, k__lopen},
+    {"KERNEL32.dll", "_lcreat", 2, k__lcreat},
+    {"KERNEL32.dll", "_lread", 3, k__lread},
+    {"KERNEL32.dll", "_lwrite", 3, k__lwrite},
+    {"KERNEL32.dll", "_llseek", 3, k__llseek},
+    {"KERNEL32.dll", "_lclose", 1, k__lclose},
     {"KERNEL32.dll", "FlushFileBuffers", 1, k_FlushFileBuffers},
     {"KERNEL32.dll", "SetEndOfFile", 1, k_SetEndOfFile},
     {"KERNEL32.dll", "GetFileType", 1, k_GetFileType},
@@ -5886,6 +6113,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetVolumeInformationA", 8, k_GetVolumeInformationA},
     {"KERNEL32.dll", "GetDiskFreeSpaceA", 5, k_GetDiskFreeSpaceA},
     {"KERNEL32.dll", "GetSystemDirectoryA", 2, k_GetSystemDirectoryA},
+    {"KERNEL32.dll", "GetWindowsDirectoryA", 2, k_GetWindowsDirectoryA},
     {"KERNEL32.dll", "GetLogicalDriveStringsA", 2, k_GetLogicalDriveStringsA},
     {"KERNEL32.dll", "GetDriveTypeA", 1, k_GetDriveTypeA},
     // modules and process state
@@ -6009,6 +6237,8 @@ const ImportShim g_kernel32_shims[] = {
     // strings, code pages, locale
     {"KERNEL32.dll", "lstrlenA", 1, k_lstrlenA},
     {"KERNEL32.dll", "lstrcpyA", 2, k_lstrcpyA},
+    {"KERNEL32.dll", "lstrcmpA", 2, k_lstrcmpA},
+    {"KERNEL32.dll", "lstrcmpiA", 2, k_lstrcmpiA},
     {"KERNEL32.dll", "lstrcatA", 2, k_lstrcatA},
     {"KERNEL32.dll", "IsDBCSLeadByte", 1, k_IsDBCSLeadByte},
     {"KERNEL32.dll", "GetACP", 0, k_GetACP},
@@ -6043,6 +6273,8 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetLocaleInfoA", 4, k_GetLocaleInfoA},
     {"KERNEL32.dll", "GetEnvironmentVariableA", 3, k_GetEnvironmentVariableA},
     {"KERNEL32.dll", "GetUserDefaultLCID", 0, k_GetUserDefaultLCID},
+    {"KERNEL32.dll", "GetUserDefaultLangID", 0, k_GetUserDefaultLCID}, // 0x0409 either way
+    {"KERNEL32.dll", "GetSystemDefaultLangID", 0, k_GetUserDefaultLCID},
     {"KERNEL32.dll", "GetSystemDefaultLCID", 0, k_GetUserDefaultLCID},
     {"KERNEL32.dll", "IsValidCodePage", 1, k_IsValidCodePage},
     {"KERNEL32.dll", "IsValidLocale", 2, k_IsValidLocale},

@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- More of the Win32 calls 1990s games make: `OpenFile`, `wsprintfA`,
+  `SetKeyboardState`, `lstrcmpA`/`lstrcmpiA` (a stub's 0 matched every
+  string), `GetUserDefaultLangID`, `GlobalHandle`, `FindResourceA` with ANSI
+  names, `LoadAcceleratorsA`/`TranslateAcceleratorA`, the 16-bit file calls (`_lopen`,
+  `_lcreat`, `_lread`, `_lwrite`, `_llseek`, `_lclose`) with small HFILEs,
+  `OpenFile` with `OF_CREATE` alone creating for writing, `GetFileTime`, the
+  ANSI profile and atom calls (`Get/WritePrivateProfileStringA`,
+  `GetPrivateProfileIntA`, `GlobalAddAtomA`, `GlobalFindAtomA`), `lstrcpynA`,
+  `GetWindowsDirectoryA`, `GetProcessVersion`, SHLWAPI's `SHGetValueA`/
+  `SHSetValueA` and path helpers, `MoveWindow`, the `DeferWindowPos` calls,
+  `ChildWindowFromPoint`, `GetDialogBaseUnits`, `InvalidateRgn`, `CharToOemA`/
+  `OemToCharA`, `CharUpperA` in Windows-1252, `GetClassLongA`/`SetClassLongA`,
+  `ChangeDisplaySettingsA`, `joyGetNumDevs`, `GlobalSize`, `LockFile`,
+  `RegisterWindowMessageA`, `GetExitCodeProcess` (failing: no process is ever
+  started), and a 256-colour system palette that
+  `GetSystemPaletteEntries` reads back (the twenty static colours and the last
+  realized palette). Coktel Vision's `LoadServ.dll` network client answers
+  with no network, and DirectPlay's lobby, `keybd_event`, the joystick calls
+  and `WinExec` have argument counts and no-device answers (an unknown count
+  left the stack drifting until the game faulted). `DirectPlayEnumerateA`
+  offers the TCP/IP service provider, so a game that counts providers at
+  startup goes on.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh
