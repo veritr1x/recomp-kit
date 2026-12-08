@@ -2461,6 +2461,25 @@ extern "C" void host_audio_play(const HostAudioPlay *p) {
             g_audio_peak = b;
     }
 }
+// Samples written into a ring that is already sounding (waveOut and DirectSound
+// rings): nothing to schedule here, but they count towards the loudest sample,
+// or a game whose sound all arrives this way reports silence.
+extern "C" int32_t host_audio_write(int32_t channel, const void *pcm, uint32_t, uint32_t bytes) {
+    if (channel < 0 || channel >= SMOKE_CHANNELS || !pcm || !bytes || !g_channels[channel].playing)
+        return 0;
+    const SmokeChannel &ch = g_channels[channel];
+    uint32_t frame = host_audio_frame_bytes(ch.bits, ch.channels);
+    if (!frame)
+        return 0;
+    uint32_t frames = std::min<uint32_t>(bytes / frame, 65536);
+    std::vector<float> left(frames), right(frames);
+    uint32_t got = host_audio_decode_pcm(pcm, frames * frame, ch.bits, ch.channels, left.data(),
+                                         right.data(), frames);
+    for (uint32_t i = 0; i < got; ++i)
+        g_audio_peak =
+            std::max({g_audio_peak, (double)std::fabs(left[i]), (double)std::fabs(right[i])});
+    return (int32_t)bytes;
+}
 extern "C" void host_audio_stop(int32_t channel) {
     if (channel >= 0 && channel < SMOKE_CHANNELS)
         g_channels[channel].playing = false;
