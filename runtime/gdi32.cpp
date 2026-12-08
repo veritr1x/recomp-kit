@@ -1847,6 +1847,17 @@ void bitmap_bits(X86 *c) {
         memcpy(g_mem + out, g_mem + d->bits, n);
     set_eax(c, out ? n : d->size);
 }
+// SetBitmapBits(bitmap, count, bits): GetBitmapBits the other way.
+void set_bitmap_bits(X86 *c) {
+    auto *d = dib_of(arg(c, 0));
+    uint32_t in = arg(c, 2), n = d ? std::min(d->size, arg(c, 1)) : 0;
+    if (!d || !in || !gm_valid(in, n)) {
+        set_eax(c, 0);
+        return;
+    }
+    memmove(g_mem + d->bits, g_mem + in, n);
+    set_eax(c, n);
+}
 void color_table(X86 *c) {
     auto *d = dib_in_dc(arg(c, 0));
     uint32_t start = arg(c, 1), count = arg(c, 2), out = arg(c, 3);
@@ -2070,17 +2081,76 @@ void stretch_dibits(X86 *c) {
 void set_dibits_device(X86 *c) {
     dib_to_device(c, false);
 }
+// Video for Windows' DrawDib (MSVFW32): a DIB stretched onto a device
+// context, which is StretchDIBits with its arguments in another order.
+// DrawDibOpen hands out a token; Begin, End, Close and Realize have nothing
+// to set up. A destination size of -1 is the source's, a source size of -1
+// the whole bitmap.
+void drawdib_open(X86 *c) {
+    static uint32_t next = 0x5d1b0000;
+    set_eax(c, ++next);
+}
+void drawdib_true(X86 *c) {
+    set_eax(c, 1);
+}
+void drawdib_realize(X86 *c) {
+    set_eax(c, 0); // no palette entries changed
+}
+void drawdib_draw(X86 *c) {
+    uint32_t bi = arg(c, 6);
+    if (!bi || !gm_valid(bi, 40)) {
+        set_eax(c, 0);
+        return;
+    }
+    int32_t w = (int32_t)rd32(bi + 4), h = (int32_t)rd32(bi + 8);
+    if (h < 0)
+        h = -h;
+    int32_t sw = (int32_t)arg(c, 10), sh = (int32_t)arg(c, 11);
+    if (sw == -1)
+        sw = w;
+    if (sh == -1)
+        sh = h;
+    int32_t dw = (int32_t)arg(c, 4), dh = (int32_t)arg(c, 5);
+    if (dw == -1)
+        dw = sw;
+    if (dh == -1)
+        dh = sh;
+    uint32_t bits = arg(c, 7);
+    if (!bits) // the bits follow the header and its colour table
+        bits = bi + rd32(bi) +
+               4 * (rd16(bi + 14) <= 8 ? (rd32(bi + 32) ? rd32(bi + 32) : 1u << rd16(bi + 14)) : 0);
+    X86 t = *c;
+    t.r[R_ESP] = c->r[R_ESP] - 64;
+    const uint32_t args[13] = {arg(c, 1),    arg(c, 2), arg(c, 3), (uint32_t)dw,
+                               (uint32_t)dh, arg(c, 8), arg(c, 9), (uint32_t)sw,
+                               (uint32_t)sh, bits,      bi,        0 /* DIB_RGB_COLORS */,
+                               0x00cc0020 /* SRCCOPY */};
+    for (int a = 0; a < 13; a++)
+        wr32(t.r[R_ESP] + 4 + 4 * a, args[a]);
+    dib_to_device(&t, true);
+    set_eax(c, t.r[R_EAX] ? 1 : 0);
+}
 } // namespace
 void gdi_bitmaps_register() {
 #define G(n, a, f)                                                                                 \
     {                                                                                              \
         "GDI32.dll", n, a, f                                                                       \
     }
-    static const ImportShim shims[] = {
-        G("CreateDIBSection", 6, create_section),      G("CreateBitmap", 5, create_bitmap),
-        G("CreateDIBitmap", 6, create_dibitmap),       G("SetDIBits", 7, set_dibits),
-        G("SetDIBitsToDevice", 12, set_dibits_device), G("StretchDIBits", 13, stretch_dibits),
-        G("GetDIBColorTable", 4, color_table),         G("GetBitmapBits", 3, bitmap_bits)};
+    static const ImportShim shims[] = {G("CreateDIBSection", 6, create_section),
+                                       G("CreateBitmap", 5, create_bitmap),
+                                       G("CreateDIBitmap", 6, create_dibitmap),
+                                       G("SetDIBits", 7, set_dibits),
+                                       G("SetDIBitsToDevice", 12, set_dibits_device),
+                                       G("StretchDIBits", 13, stretch_dibits),
+                                       G("GetDIBColorTable", 4, color_table),
+                                       G("GetBitmapBits", 3, bitmap_bits),
+                                       G("SetBitmapBits", 3, set_bitmap_bits),
+                                       {"MSVFW32.dll", "DrawDibOpen", 0, drawdib_open},
+                                       {"MSVFW32.dll", "DrawDibClose", 1, drawdib_true},
+                                       {"MSVFW32.dll", "DrawDibBegin", 8, drawdib_true},
+                                       {"MSVFW32.dll", "DrawDibEnd", 1, drawdib_true},
+                                       {"MSVFW32.dll", "DrawDibRealize", 3, drawdib_realize},
+                                       {"MSVFW32.dll", "DrawDibDraw", 13, drawdib_draw}};
 #undef G
     imports_register(shims, sizeof(shims) / sizeof(shims[0]));
 }
