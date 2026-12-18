@@ -1,5 +1,8 @@
-// Shared reader for the loaded PE image's resource directory. Returned handles
-// and payloads are guest addresses. No module or host pointer is substituted.
+// Shared reader for the loaded PE images' resource directories. Returned
+// handles and payloads are guest addresses; no host pointer is substituted.
+// The plain forms read the executable; the _in forms take a guest module
+// handle: 0 or the executable's base reads the executable, an attached
+// auxiliary DLL's base reads that DLL (a Director Xtra's own strings).
 #pragma once
 #include <cstdint>
 #include <string>
@@ -22,3 +25,12 @@ uint32_t resource_data(uint32_t entry, uint32_t *size, std::string *why = nullpt
 // or temporary guest buffers escape this reader. False explains failure in why.
 bool resource_names(uint32_t type_id_or_name, std::vector<ResourceName> *names,
                     std::string *why = nullptr);
+
+uint32_t resource_find_in(uint32_t module, uint32_t type_id_or_name, uint32_t name_id_or_name,
+                          std::string *why = nullptr, bool ansi = false);
+uint32_t resource_data_in(uint32_t module, uint32_t entry, uint32_t *size,
+                          std::string *why = nullptr);
+bool resource_names_in(uint32_t module, uint32_t type_id_or_name, std::vector<ResourceName> *names,
+                       std::string *why = nullptr);
+// True for the handles the _in forms accept.
+bool resource_module_known(uint32_t module);

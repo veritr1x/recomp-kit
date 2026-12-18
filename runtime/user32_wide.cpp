@@ -236,7 +236,9 @@ void find_ex_w(X86 *c) {
 // RT_STRING blocks contain sixteen WORD-length-prefixed UTF-16 strings.
 void load_string(X86 *c) {
     uint32_t id = arg(c, 1) & 0xffff, out = arg(c, 2), cap = arg(c, 3), bytes = 0;
-    uint32_t p = resource_data(resource_find(6, (id >> 4) + 1), &bytes), end = p + bytes;
+    uint32_t module = arg(c, 0);
+    uint32_t p = resource_data_in(module, resource_find_in(module, 6, (id >> 4) + 1), &bytes),
+             end = p + bytes;
     for (uint32_t i = 0; p && i < 16; ++i) {
         if (end - p < 2)
             break;
@@ -267,7 +269,8 @@ void load_string(X86 *c) {
     set_eax(c, 0);
 }
 void load_bitmap(X86 *c) {
-    uint32_t bytes = 0, p = resource_data(resource_find(2, arg(c, 1)), &bytes);
+    uint32_t bytes = 0,
+             p = resource_data_in(arg(c, 0), resource_find_in(arg(c, 0), 2, arg(c, 1)), &bytes);
     GdiImage image;
     set_eax(c, p && gdi_decode_image(p, bytes, &image) ? gdi_image_bitmap(image) : 0);
 }
@@ -276,12 +279,14 @@ void load_icon(X86 *c) {
         alias_ansi(c, "LoadIconA");
         return;
     }
-    uint32_t bytes = 0, p = resource_data(resource_find(14, arg(c, 1)), &bytes);
+    const uint32_t module = arg(c, 0);
+    uint32_t bytes = 0,
+             p = resource_data_in(module, resource_find_in(module, 14, arg(c, 1)), &bytes);
     if (!p || bytes < 20 || !rd16(p + 4)) {
         set_eax(c, 0);
         return;
     }
-    p = resource_data(resource_find(3, rd16(p + 18)), &bytes);
+    p = resource_data_in(module, resource_find_in(module, 3, rd16(p + 18)), &bytes);
     GdiImage image;
     // Icon DIB heights include the AND mask. Decode the XOR plane at half height.
     if (!p || bytes < 40 || rd32(p) < 40) {
