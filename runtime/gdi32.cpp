@@ -2043,3 +2043,18 @@ void gdi_unbind_surface_dc(uint32_t dc) {
         dibs().erase(d->bitmap);
     dcs().erase(dc);
 }
+
+// The pixel layout of a DIB section or bitmap, for a client that wraps one
+// (QuickTime's NewGWorldFromHBITMAP): its rows' guest address, size and depth.
+bool gdi_bitmap_layout(uint32_t bitmap, uint32_t *bits, int32_t *width, int32_t *height,
+                       uint16_t *bpp, uint32_t *stride) {
+    const Dib *d = dib_of(bitmap);
+    if (!d)
+        return false;
+    *bits = d->bits;
+    *width = d->width;
+    *height = d->height;
+    *bpp = d->bpp;
+    *stride = d->stride;
+    return true;
+}

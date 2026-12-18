@@ -7,6 +7,10 @@ struct GdiImage {
     int32_t width = 0, height = 0;
     std::vector<uint32_t> pixels;
 };
+// A bitmap's rows (guest address), size as created (negative height: top-down),
+// depth and row stride; false for a handle that is no bitmap.
+bool gdi_bitmap_layout(uint32_t bitmap, uint32_t *bits, int32_t *width, int32_t *height,
+                       uint16_t *bpp, uint32_t *stride);
 bool gdi_read_bitmap(uint32_t bitmap, GdiImage *image, bool preserve_alpha = false);
 uint32_t gdi_image_bitmap(const GdiImage &image);
 uint32_t gdi_image_mask(const GdiImage &image);

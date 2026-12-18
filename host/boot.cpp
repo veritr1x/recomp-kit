@@ -604,6 +604,7 @@ void boot_run() {
     if (sched_guest_threads_stopped()) {
         bink_shutdown();
         waveout_shutdown();
+        qtsound_shutdown();
     }
     // The drive left this thread registered and holding the baton on purpose:
     // the exits above are mod code and need it. This is where it goes back.

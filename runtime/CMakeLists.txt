@@ -4,7 +4,7 @@ set(POP_RUNTIME_SOURCES
   memory.cpp loader.cpp imports.cpp imports_cs.cpp cpu.cpp thunks.cpp seh.cpp msvc_eh.cpp crt_core.cpp crt_strings.cpp crt_math.cpp crt_stdio.cpp crt_startup.cpp crt_cpp.cpp profile.cpp kernel32.cpp kernel32_wide.cpp
   resources.cpp oleaut32.cpp mods_seam.cpp user32.cpp user32_wide.cpp user32_vcl.cpp user32_static.cpp
   misc.cpp misc_dlls.cpp comctl32.cpp gdi32.cpp gdi32_draw.cpp gdi32_text.cpp gdi32_truetype.cpp msimg32.cpp
-  media_foundation.cpp layout.cpp interp.cpp discovery.cpp)
+  media_foundation.cpp quicktime.cpp layout.cpp interp.cpp discovery.cpp)
 
 # The faces the runtime's GDI draws Windows' own UI fonts with
 # (third_party/fonts/opensans/README.md), embedded as byte arrays.
@@ -83,7 +83,7 @@ foreach(suite IN ITEMS guest_memory guest_memory_2gb guest_memory_aux)
 endforeach()
 target_compile_definitions(guest_memory_2gb_tests PRIVATE TEST_GUEST_SIZE=0x80000000u)
 target_compile_definitions(guest_memory_aux_tests PRIVATE TEST_GUEST_SIZE=0x11000000u TEST_GUEST_LAYOUT_END=0x10000000u)
-foreach(suite IN ITEMS message startup null_guard)
+foreach(suite IN ITEMS message startup null_guard quicktime)
   add_executable(${suite}_tests tests/${suite}_tests.cpp tests/stub_recomp_call.cpp)
   target_link_libraries(${suite}_tests PRIVATE recomp_platform recomp_runtime_testing)
   target_compile_options(${suite}_tests PRIVATE ${POP_WARN_HOST})

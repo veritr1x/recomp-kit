@@ -25,6 +25,7 @@
 #include "../../runtime/win32.h"
 #include "../../platform/os.h"
 #include "fixtures/tone_mp3.h"
+#include "fixtures/film_mov.h"
 #include "fixtures/quad_shaders.h"
 #include "../d3d11.h"
 #include "guest_abi.h"
@@ -6681,6 +6682,206 @@ static uint32_t build_test_wave() {
     for (uint32_t i = 0; i < 8; ++i)
         wr8(wav + 44 + i, (uint8_t)(0x80 + i));
     return wav;
+}
+
+// QuickTime's Sound Manager (Director's "QT3Mix" sound device): a channel plays
+// each bufferCmd's samples as 16-bit little-endian PCM, queued behind the
+// last, and a callBackCmd runs the channel's callback once the host has
+// played up to it.
+static int g_snd_callbacks = 0;
+static uint32_t g_snd_param2 = 0;
+// QuickTime films decode on the host: the picture for a time into the film,
+// going back as well as forward, and the soundtrack from a time on.
+static void test_quicktime_film_codec() {
+#ifdef RECOMP_HAVE_FFMPEG
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/recomp-qtfilm-XXXXXX", os_temp_dir());
+    CHECK(os_mkdtemp(dir) == 0);
+    const std::string path = std::string(dir) + "/film.mov";
+    FILE *f = fopen(path.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (!f)
+        return;
+    fwrite(kFilmMov, 1, kFilmMovSize, f);
+    fclose(f);
+    const QuickTimeFilmCodec *codec = qtfilm_codec();
+    void *film = codec->open(path.c_str());
+    CHECK(film != nullptr);
+    if (!film)
+        return;
+    // Red, green and blue a fifth of a second each; the colour at a pixel
+    // after Sorenson's lossy coding.
+    auto colour_at = [&](double t, uint32_t *serial) {
+        const uint32_t *argb = nullptr;
+        int32_t w = 0, h = 0;
+        if (!codec->frame(film, t, &argb, &w, &h, serial) || w != 32 || h != 24)
+            return -1;
+        const uint32_t p = argb[12 * 32 + 16];
+        const int r = int(p >> 16 & 255), g = int(p >> 8 & 255), b = int(p & 255);
+        return r > 150 && g < 80 && b < 80   ? 0
+               : g > 80 && r < 80 && b < 80  ? 1
+               : b > 150 && r < 80 && g < 80 ? 2
+                                             : 3;
+    };
+    uint32_t first = 0, again = 0, later = 0;
+    CHECK_EQ(colour_at(0.0, &first), 0);
+    CHECK_EQ(colour_at(0.05, &again), 0);
+    CHECK_EQ(again, first); // the same picture until the next is due
+    CHECK_EQ(colour_at(0.25, &later), 1);
+    CHECK(later != first);
+    CHECK_EQ(colour_at(0.55, &later), 2);
+    CHECK_EQ(colour_at(0.15, &later), 0); // back: decoded again from the start
+    CHECK_EQ(colour_at(5.0, &later), 2);  // past the end: the last picture stays
+    // The soundtrack from 0.25 s on: 8 kHz mono, so 2000 frames in.
+    g_plays.clear();
+    g_stops.clear();
+    codec->play_sound(film, 0.25, 0x100);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (g_plays.size() == 1) {
+        CHECK_EQ(g_plays[0].rate, 8000);
+        CHECK_EQ(g_plays[0].channels, 1);
+        CHECK_EQ(g_plays[0].bits, 16);
+        CHECK_EQ(g_plays[0].start_offset, 2000u * 2);
+        CHECK(g_plays[0].bytes >= 4700u * 2 && g_plays[0].bytes <= 4800u * 2);
+        CHECK_EQ(g_plays[0].volume, 0);
+        // A tone (lavfi's sine is an eighth of full scale), little-endian on
+        // the host whatever the file's order: smooth, where swapped bytes
+        // would jump about.
+        int peak = 0, step = 0, previous = 0;
+        for (size_t i = 0; i + 1 < g_plays[0].pcm.size(); i += 2) {
+            const int v = int16_t(g_plays[0].pcm[i] | g_plays[0].pcm[i + 1] << 8);
+            peak = std::max(peak, std::abs(v));
+            if (i)
+                step = std::max(step, std::abs(v - previous));
+            previous = v;
+        }
+        CHECK(peak > 3000);
+        CHECK(step < peak / 2);
+    }
+    codec->stop_sound(film);
+    CHECK_EQ(g_stops.size(), 1u);
+    codec->close(film);
+    CHECK(codec->open((std::string(dir) + "/missing.mov").c_str()) == nullptr);
+    remove(path.c_str());
+    os_rmdir(dir);
+#endif
+}
+
+static void test_quicktime_sound_manager() {
+    cpu_reset();
+    g_queue_enabled = true;
+    g_test_audio_pos = 0;
+    g_plays.clear();
+    g_queues.clear();
+    const uint32_t qt = tramp("QuickTime.qts", "theQuickTimeDispatcher");
+    auto sm = [&](uint32_t selector, std::initializer_list<uint32_t> a) {
+        g_cpu.r[R_EAX] = selector;
+        return call_shim(qt, a);
+    };
+    static uint32_t cb = imports_alloc_trampoline(
+        "TEST", "SndCallBack",
+        [](X86 *c) {
+            ++g_snd_callbacks;
+            g_snd_param2 = rd32(arg(c, 1) + 4);
+            set_eax(c, 0);
+        },
+        ARGC_CDECL);
+    gm_zero(sc(0), 4);
+    CHECK_EQ(sm(0x00250006, {sc(0), 5, 0xc0, cb}), 0u); // SndNewChannel
+    const uint32_t chan = rd32(sc(0));
+    CHECK(chan != 0);
+    // An ExtSoundHeader: four stereo frames of big-endian 16-bit at 22050 Hz.
+    const uint32_t ext = sc(0x100), samples = sc(0x200), cmd = sc(0x300);
+    gm_zero(ext, 64);
+    wr32(ext, samples);
+    wr32(ext + 4, 2);
+    wr32(ext + 8, 22050u << 16);
+    wr8(ext + 20, 0xff);
+    wr32(ext + 22, 4);
+    wr16(ext + 48, 16);
+    // The samples are the machine's own: little-endian, as Director's QT3Mix
+    // writes its mix (Physicus's Maschine.aif, read big-endian, crackled).
+    static const int16_t wave[8] = {1000, -1000, 2000, -2000, 12345, -12345, 32767, -32768};
+    for (uint32_t i = 0; i < 8; ++i)
+        wr16(samples + 2 * i, uint16_t(wave[i]));
+    auto command = [&](uint16_t what, uint16_t p1, uint32_t p2, bool immediate = false) {
+        wr16(cmd, what);
+        wr16(cmd + 2, p1);
+        wr32(cmd + 4, p2);
+        return immediate ? sm(0x00250005, {chan, cmd}) : sm(0x00250004, {chan, cmd, 0});
+    };
+    CHECK_EQ(command(81, 0, ext), 0u); // bufferCmd
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty()) {
+        CHECK_EQ(g_plays.back().rate, 22050);
+        CHECK_EQ(g_plays.back().channels, 2);
+        CHECK_EQ(g_plays.back().bits, 16);
+        CHECK_EQ(g_plays.back().bytes, 16u);
+        bool same = g_plays.back().pcm.size() == 16;
+        for (uint32_t i = 0; same && i < 8; ++i)
+            same =
+                int16_t(g_plays.back().pcm[2 * i] | g_plays.back().pcm[2 * i + 1] << 8) == wave[i];
+        CHECK(same); // the same sample values, not byte-swapped
+    }
+    g_snd_callbacks = 0;
+    CHECK_EQ(command(13, 7, 0x99), 0u); // callBackCmd
+    CHECK_EQ(command(81, 0, ext), 0u);  // queued behind the first
+    CHECK_EQ(g_queues.size(), 1u);
+    qtsound_frame_pump(&g_cpu);
+    CHECK_EQ(g_snd_callbacks, 0); // nothing played yet
+    const uint32_t status = sc(0x400);
+    CHECK_EQ(sm(0x0025000f, {chan, 24, status}), 0u); // SndChannelStatus
+    CHECK_EQ(rd8(status + 12), 1u);                   // scChannelBusy
+    g_stream_played = 16;                             // the first buffer has played
+    qtsound_frame_pump(&g_cpu);
+    CHECK_EQ(g_snd_callbacks, 1);
+    CHECK_EQ(g_snd_param2, 0x99u);
+    qtsound_frame_pump(&g_cpu);
+    CHECK_EQ(g_snd_callbacks, 1); // once
+    // volumeCmd at half: about -6 dB.
+    CHECK_EQ(command(46, 0, 0x00800080, true), 0u);
+    // A compressed header saying 'twos' is big-endian: 0x1234 reads as 0x1234.
+    const uint32_t cmp = sc(0x600), cmp_samples = sc(0x680);
+    gm_zero(cmp, 64);
+    wr32(cmp, cmp_samples);
+    wr32(cmp + 4, 2);
+    wr32(cmp + 8, 22050u << 16);
+    wr8(cmp + 20, 0xfe);
+    wr32(cmp + 22, 1);
+    for (int i = 0; i < 4; ++i)
+        wr8(cmp + 40 + i, uint8_t("twos"[i]));
+    wr16(cmp + 62, 16);
+    wr8(cmp_samples, 0x12);
+    wr8(cmp_samples + 1, 0x34);
+    wr8(cmp_samples + 2, 0xff);
+    wr8(cmp_samples + 3, 0xfe);
+    const size_t plays_before = g_plays.size(), queues_before = g_queues.size();
+    CHECK_EQ(command(81, 0, cmp), 0u);
+    const std::vector<uint8_t> *got = g_plays.size() > plays_before     ? &g_plays.back().pcm
+                                      : g_queues.size() > queues_before ? &g_queues.back().pcm
+                                                                        : nullptr;
+    CHECK(got && got->size() == 4 && int16_t((*got)[0] | (*got)[1] << 8) == 0x1234 &&
+          int16_t((*got)[2] | (*got)[3] << 8) == int16_t(0xfffe));
+    // A standard header (8-bit unsigned mono) is another format: a new play.
+    const uint32_t std_header = sc(0x500);
+    gm_zero(std_header, 24);
+    wr32(std_header + 4, 2);
+    wr32(std_header + 8, 11025u << 16);
+    wr8(std_header + 22, 0x80);
+    wr8(std_header + 23, 0xff);
+    CHECK_EQ(command(81, 0, std_header), 0u);
+    CHECK(g_plays.size() >= 2u);
+    if (g_plays.size() >= 2) {
+        CHECK_EQ(g_plays.back().channels, 1);
+        CHECK_EQ(g_plays.back().rate, 11025);
+        CHECK(g_plays.back().pcm.size() == 4 && g_plays.back().pcm[0] == 0 &&
+              g_plays.back().pcm[1] == 0 && g_plays.back().pcm[3] == 0x7f);
+    }
+    wr8(std_header + 20, 0x42);                           // no such encoding
+    CHECK_EQ(command(81, 0, std_header), uint32_t(-206)); // badFormat
+    CHECK_EQ(sm(0x00250007, {chan, 1}), 0u);              // SndDisposeChannel
+    CHECK_EQ(command(81, 0, ext), uint32_t(-205));        // badChannel
+    g_queue_enabled = false;
 }
 
 // FMOD's exported suffixes are the stdcall stack contract, independent of
@@ -13423,6 +13624,8 @@ int main() {
         {"unsigned 8-bit media audio", test_media_u8_wav},
         {"MCI digital video device", test_mci_device},
         {"MCI cdaudio without tracks", test_mci_cdaudio_without_tracks},
+        {"QuickTime Sound Manager", test_quicktime_sound_manager},
+        {"QuickTime film decoder", test_quicktime_film_codec},
         {"GetDeviceData stride", test_device_data_stride16},
         {"GetClipStatus canary", test_clipstatus_canary},
         {"overflow rejection", test_overflow_rejection},

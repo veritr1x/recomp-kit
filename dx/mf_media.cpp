@@ -207,7 +207,10 @@ bool Media::next_video(VideoFrame *out) {
             // Windows codecs decode to: Cinepak gives RGB24, or PAL8 for an
             // 8-bit film; MS Video 1 and RLE give 16-bit RGB or a palette.
             // Indeo 5 decodes to YUV 4:1:0, a chroma sample per 4x4 block.
-            const bool known = f.format == AV_PIX_FMT_YUV420P || f.format == AV_PIX_FMT_YUV410P ||
+            // Sorenson Video 3 gives full-range 4:2:0 (YUVJ420P), converted as
+            // the limited range: a touch of contrast, nothing missing.
+            const bool yuv420 = f.format == AV_PIX_FMT_YUV420P || f.format == AV_PIX_FMT_YUVJ420P;
+            const bool known = yuv420 || f.format == AV_PIX_FMT_YUV410P ||
                                f.format == AV_PIX_FMT_RGB24 || f.format == AV_PIX_FMT_BGR24 ||
                                f.format == AV_PIX_FMT_PAL8 || f.format == AV_PIX_FMT_RGB555LE ||
                                f.format == AV_PIX_FMT_RGB565LE;
@@ -221,7 +224,7 @@ bool Media::next_video(VideoFrame *out) {
             for (int y = 0; y < f.height; ++y) {
                 uint32_t *dst = out->argb.data() + size_t(y) * size_t(f.width);
                 const uint8_t *row = f.data[0] + size_t(y) * f.linesize[0];
-                if (f.format == AV_PIX_FMT_YUV420P || f.format == AV_PIX_FMT_YUV410P) {
+                if (yuv420 || f.format == AV_PIX_FMT_YUV410P) {
                     const unsigned shift = f.format == AV_PIX_FMT_YUV410P ? 2 : 1;
                     video_frame_convert_row(reinterpret_cast<uint8_t *>(dst), row,
                                             f.data[1] + size_t(y >> shift) * f.linesize[1],

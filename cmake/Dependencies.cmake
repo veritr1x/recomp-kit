@@ -112,7 +112,10 @@ if(RECOMP_VIDEO)
     # MPEG-1 films (a program stream of mpeg1video and MP2), which DirectX
     # Media games play through IAMMultiMediaStream.
     --enable-decoder=mpeg1video,mpeg2video,mp2,mp2float
-    --enable-demuxer=bink,smacker,asf,mp3,avi,ogg,wav,mpegps,mpegvideo
+    # QuickTime films of the Director era: Sorenson Video 1 and 3 and Cinepak
+    # with big-endian PCM, in a .mov (Physicus plays them through QuickTime 6).
+    --enable-decoder=svq1,svq3,pcm_s16be
+    --enable-demuxer=bink,smacker,asf,mp3,avi,ogg,wav,mpegps,mpegvideo,mov
     --enable-parser=vc1,mpegaudio,mpegvideo
     --enable-protocol=file
     --disable-autodetect --disable-xlib --disable-libxcb --disable-sdl2
