@@ -6953,9 +6953,34 @@ static void test_mss32_arities() {
     CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_open_stream@12"), {0, 0, 0}), 0u);
     CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_sample_status@4"), {0}), 1u);
     CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_stream_status@4"), {0}), 2u);
-    CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_3D_sample_status@4"), {0}), 2u);
+    CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_3D_sample_status@4"), {0}), 1u); // SMP_FREE
     CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_set_3D_orientation@28"), {0, 0, 0, 0, 0, 0, 0}),
              0u);
+    // One provider, by a name the DirectSound3D games look for; its samples
+    // are 3D sample handles that take a WAVE image.
+    const uint32_t next = sc(0x20), dest = sc(0x24), name = sc(0x28);
+    wr32(next, 0);
+    CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_enumerate_3D_providers@12"), {next, dest, name}),
+             1u);
+    CHECK(gm_str(rd32(name)) == "DirectSound3D Software Emulation");
+    CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_enumerate_3D_providers@12"), {next, dest, name}),
+             0u);
+    const uint32_t provider = rd32(dest);
+    CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_open_3D_provider@4"), {provider}), 0u);
+    const uint32_t listener = call_shim(tramp("mss32.dll", "_AIL_open_3D_listener@4"), {provider});
+    CHECK(listener != 0);
+    const uint32_t s3d =
+        call_shim(tramp("mss32.dll", "_AIL_allocate_3D_sample_handle@4"), {provider});
+    CHECK(s3d != 0);
+    CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_3D_sample_status@4"), {s3d}), 2u); // SMP_DONE
+    float x = 3.0f;
+    uint32_t xb;
+    memcpy(&xb, &x, 4);
+    CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_set_3D_position@16"), {s3d, xb, 0, 0}), 0u);
+    const uint32_t px = sc(0x30);
+    call_shim(tramp("mss32.dll", "_AIL_3D_position@16"), {s3d, px, 0, 0});
+    CHECK_EQ(rd32(px), xb);
+    call_shim(tramp("mss32.dll", "_AIL_release_3D_sample_handle@4"), {s3d});
 }
 
 // A canonical 44-byte header and eight bytes of mono, 8-bit PCM at 22050 Hz.

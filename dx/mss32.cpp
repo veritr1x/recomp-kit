@@ -1,8 +1,10 @@
 // mss32.cpp - Miles Sound System 6 (mss32.dll) as a game imports it:
 // stdcall exports whose decorated names carry their arity (_AIL_name@bytes).
 // Samples play PCM WAVE images and streams decode MP3 through shared host
-// audio channels; XMIDI sequences play through the host MIDI synth. The 3D
-// provider API reports "no providers" so a game can use its plain 2D path. Every entry preserves the guest's stdcall stack.
+// audio channels; XMIDI sequences play through the host MIDI synth. One 3D
+// provider is offered: its samples are ordinary samples placed by distance
+// and direction from the listener (attenuation and pan, recomputed on the
+// frame seam). Every entry preserves the guest's stdcall stack.
 #include "com.h"
 #include "dx.h"
 #include "host_api.h"
@@ -16,6 +18,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <string>
 #include <vector>
 #include <iterator>
 #include <map>
@@ -62,6 +66,15 @@ struct Sample {
     uint32_t queued = 0, busy_until[2] = {0, 0};
     int next = 0;
     std::vector<uint8_t> convert;
+    // Paused by AIL_stop_sample: the byte offset AIL_resume_sample goes on from.
+    bool paused = false;
+    uint32_t paused_at = 0;
+    // A 3D sample: where it is and how it fades with distance (DirectSound3D's
+    // model: full volume inside min, min / distance out to max).
+    bool is3d = false;
+    float pos[3] = {0, 0, 0};
+    float min_dist = 1.0f, max_dist = 1.0e9f;
+    int32_t gain_mb = 0, place_pan = 0;
 };
 std::vector<Sample> g_samples(64);
 
@@ -109,8 +122,10 @@ void sample_play(Sample &s) {
     p.channels = s.wave.channels;
     p.bits = s.wave.bits;
     p.loop = s.loops == 0 ? 1 : 0;
-    p.volume = std::max(-10000, sample_volume(s));
-    p.pan = miles_pan_mb(s.pan);
+    p.volume = std::max(-10000, sample_volume(s) + (s.is3d ? s.gain_mb : 0));
+    p.pan = s.is3d ? s.place_pan : miles_pan_mb(s.pan);
+    p.start_offset = s.paused_at < s.wave.pcm_bytes ? s.paused_at : 0;
+    s.paused_at = 0;
     host_audio_play(&p);
     s.playing = true;
 }
@@ -336,8 +351,37 @@ void ail_start_sample(X86 *c) {
 }
 
 void ail_end_sample(X86 *c) {
-    if (Sample *s = sample_for(arg(c, 0)))
+    if (Sample *s = sample_for(arg(c, 0))) {
         sample_stop(*s);
+        s->paused = false;
+        s->paused_at = 0;
+    }
+    set_eax(c, 0);
+}
+
+// AIL_stop_sample pauses: AIL_resume_sample goes on from the same place.
+void ail_stop_sample(X86 *c) {
+    if (Sample *s = sample_for(arg(c, 0)); s && s->playing && !s->buffered) {
+        uint32_t at = s->channel >= 0 ? host_audio_position(s->channel) : 0;
+        uint32_t remaining = s->remaining;
+        sample_stop(*s);
+        s->paused = true;
+        s->paused_at = at;
+        s->remaining = remaining;
+    }
+    set_eax(c, 0);
+}
+void ail_resume_sample(X86 *c) {
+    if (Sample *s = sample_for(arg(c, 0)); s && s->paused && s->wave.pcm_bytes) {
+        s->paused = false;
+        if (s->channel < 0)
+            s->channel = dx_alloc_audio_channel();
+        if (s->channel >= 0) {
+            if (!s->remaining)
+                s->remaining = s->loops;
+            sample_play(*s);
+        }
+    }
     set_eax(c, 0);
 }
 
@@ -900,6 +944,12 @@ void ail_set_sequence_tempo(X86 *c) {
 }
 
 // 0-127, reached linearly over `ms`.
+// The volume a sequence is fading to (or holds), 0..127.
+void ail_sequence_volume(X86 *c) {
+    Sequence *s = sequence_for(arg(c, 0));
+    set_eax(c, s ? (uint32_t)s->target : 0);
+}
+
 void ail_set_sequence_volume(X86 *c) {
     if (Sequence *s = sequence_for(arg(c, 0))) {
         s->target = std::clamp((int32_t)arg(c, 1), 0, 127);
@@ -937,6 +987,288 @@ void ail_shutdown(X86 *c) {
         host_midi_close();
     g_midi_open = false;
     g_xmidi_master = 127;
+    set_eax(c, 0);
+}
+
+// --- The 3D provider. One provider, opened by name like any of the
+// DirectSound3D ones a game looks for; its samples are 2D samples placed
+// against one listener.
+const uint32_t PROVIDER_3D = 0x3d000001u, LISTENER_3D = 0x3d100001u;
+const char *const k_provider_name = "DirectSound3D Software Emulation";
+uint32_t g_provider_name = 0; // the name in guest memory, for the enumerator
+struct Listener {
+    float pos[3] = {0, 0, 0};
+    float front[3] = {0, 0, 1}, up[3] = {0, 1, 0};
+} g_listener;
+
+// AIL_enumerate_3D_providers(HPROENUM *next, HPROVIDER *dest, char **name)
+void ail_enumerate_3d_providers(X86 *c) {
+    uint32_t next = arg(c, 0), dest = arg(c, 1), name = arg(c, 2);
+    set_eax(c, 0);
+    if (!next || !gm_valid(next, 4) || rd32(next) != 0)
+        return;
+    if (!g_provider_name || gm_str(g_provider_name) != k_provider_name) {
+        g_provider_name = heap_alloc(64, true);
+        if (!g_provider_name)
+            return;
+        gm_put_str(g_provider_name, k_provider_name, 64);
+    }
+    wr32(next, 1);
+    if (dest && gm_valid(dest, 4))
+        wr32(dest, PROVIDER_3D);
+    if (name && gm_valid(name, 4))
+        wr32(name, g_provider_name);
+    set_eax(c, 1);
+}
+void ail_open_3d_provider(X86 *c) {
+    set_eax(c, arg(c, 0) == PROVIDER_3D ? 0 : 1); // M3D_NOERR, M3D_NOTFOUND
+}
+// AIL_3D_provider_attribute(provider, name, value*): the sample budget.
+void ail_3d_provider_attribute(X86 *c) {
+    uint32_t out = arg(c, 2);
+    if (out && gm_valid(out, 4))
+        wr32(out, gm_str(arg(c, 1)) == "Maximum supported samples" ? 32u : 0u);
+    set_eax(c, 0);
+}
+void ail_open_3d_listener(X86 *c) {
+    g_listener = Listener{};
+    set_eax(c, arg(c, 0) == PROVIDER_3D ? LISTENER_3D : 0);
+}
+void ail_allocate_3d_sample_handle(X86 *c) {
+    set_eax(c, 0);
+    if (arg(c, 0) != PROVIDER_3D)
+        return;
+    for (uint32_t i = 0; i < g_samples.size(); ++i) {
+        Sample &s = g_samples[i];
+        if (s.alive)
+            continue;
+        s = Sample{};
+        s.handle = i + 1;
+        s.alive = true;
+        s.is3d = true;
+        set_eax(c, s.handle);
+        return;
+    }
+}
+float f_arg(X86 *c, int i) {
+    uint32_t bits = arg(c, i);
+    float f;
+    memcpy(&f, &bits, 4);
+    return std::isfinite(f) ? f : 0.0f;
+}
+// Where a 3D sample sits relative to the listener: the attenuation (hundredths
+// of a dB) and the pan its direction gives, Miles's left-handed axes.
+void place_3d(Sample &s) {
+    float d[3];
+    for (int k = 0; k < 3; ++k)
+        d[k] = s.pos[k] - g_listener.pos[k];
+    float dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    float mn = s.min_dist > 0 ? s.min_dist : 1.0f;
+    float gain = dist <= mn ? 1.0f : mn / std::min(dist, std::max(s.max_dist, mn));
+    s.gain_mb =
+        gain > 0 ? std::max(-10000, (int32_t)std::lround(2000.0 * std::log10(gain))) : -10000;
+    const float *f = g_listener.front, *u = g_listener.up;
+    float right[3] = {u[1] * f[2] - u[2] * f[1], u[2] * f[0] - u[0] * f[2],
+                      u[0] * f[1] - u[1] * f[0]};
+    float rl = std::sqrt(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+    float side = dist > 1e-4f && rl > 1e-6f
+                     ? (d[0] * right[0] + d[1] * right[1] + d[2] * right[2]) / (dist * rl)
+                     : 0.0f;
+    // Full left or right is -/+ 20 dB on the far side, not silence.
+    s.place_pan = (int32_t)std::lround(std::clamp(side, -1.0f, 1.0f) * 2000.0f);
+}
+void apply_3d(Sample &s) {
+    place_3d(s);
+    if (s.channel >= 0 && s.playing) {
+        host_audio_set_volume(s.channel, std::max(-10000, sample_volume(s) + s.gain_mb));
+        host_audio_set_pan(s.channel, s.place_pan);
+    }
+}
+Sample *sample3d_for(uint32_t h) {
+    Sample *s = sample_for(h);
+    return s && s->is3d ? s : nullptr;
+}
+// AIL_set_3D_sample_file(sample, file_image): the WAVE image, as for 2D.
+void ail_set_3d_sample_file(X86 *c) {
+    set_eax(c, 0);
+    Sample *s = sample3d_for(arg(c, 0));
+    if (!s)
+        return;
+    sample_stop(*s);
+    s->paused = false;
+    s->wave = RiffWave{};
+    s->decoded.clear();
+    uint32_t image = arg(c, 1);
+    if (!image || !gm_valid(image, 12))
+        return;
+    uint64_t bytes = (uint64_t)rd32(image + 4) + 8;
+    uint32_t allocated = heap_size(image);
+    if (bytes > UINT32_MAX || (allocated != UINT32_MAX && bytes > allocated))
+        return;
+    if (riff_parse_wave(image, (uint32_t)bytes, &s->wave)) {
+        // DirectSound3D places mono sounds; a stereo one plays as recorded.
+        set_eax(c, 1);
+    }
+}
+void ail_start_3d_sample(X86 *c) {
+    if (Sample *s = sample3d_for(arg(c, 0)); s && s->wave.pcm_bytes) {
+        if (s->channel < 0)
+            s->channel = dx_alloc_audio_channel();
+        if (s->channel >= 0) {
+            s->paused = false;
+            s->paused_at = 0;
+            s->remaining = s->loops;
+            place_3d(*s);
+            sample_play(*s);
+        }
+    }
+    set_eax(c, 0);
+}
+void ail_stop_3d_sample(X86 *c) {
+    if (sample3d_for(arg(c, 0)))
+        ail_stop_sample(c);
+    set_eax(c, 0);
+}
+void ail_resume_3d_sample(X86 *c) {
+    if (Sample *s = sample3d_for(arg(c, 0)); s && s->paused)
+        place_3d(*s);
+    ail_resume_sample(c);
+}
+void ail_end_3d_sample(X86 *c) {
+    if (sample3d_for(arg(c, 0)))
+        ail_end_sample(c);
+    set_eax(c, 0);
+}
+void ail_3d_sample_status(X86 *c) {
+    Sample *s = sample3d_for(arg(c, 0));
+    if (s)
+        sample_update(*s);
+    set_eax(c, !s ? SMP_FREE : s->playing ? SMP_PLAYING : SMP_DONE);
+}
+void ail_release_3d_sample_handle(X86 *c) {
+    if (Sample *s = sample3d_for(arg(c, 0))) {
+        sample_reset(*s);
+        s->alive = false;
+    }
+    set_eax(c, 0);
+}
+void ail_set_3d_sample_volume(X86 *c) {
+    if (Sample *s = sample3d_for(arg(c, 0))) {
+        s->volume = std::clamp((int32_t)arg(c, 1), 0, 127);
+        apply_3d(*s);
+    }
+    set_eax(c, 0);
+}
+void ail_set_3d_sample_loop_count(X86 *c) {
+    if (Sample *s = sample3d_for(arg(c, 0)))
+        s->loops = arg(c, 1);
+    set_eax(c, 0);
+}
+void ail_3d_sample_loop_count(X86 *c) {
+    Sample *s = sample3d_for(arg(c, 0));
+    set_eax(c, s ? s->loops : 0);
+}
+void ail_set_3d_sample_playback_rate(X86 *c) {
+    if (Sample *s = sample3d_for(arg(c, 0))) {
+        s->rate = std::clamp(arg(c, 1), 100u, 200000u);
+        if (s->channel >= 0 && s->playing)
+            host_audio_set_frequency(s->channel, s->rate);
+    }
+    set_eax(c, 0);
+}
+// AIL_set_3D_sample_distances(sample, max_dist, min_dist)
+void ail_set_3d_sample_distances(X86 *c) {
+    if (Sample *s = sample3d_for(arg(c, 0))) {
+        s->max_dist = f_arg(c, 1);
+        s->min_dist = f_arg(c, 2);
+        apply_3d(*s);
+    }
+    set_eax(c, 0);
+}
+void ail_3d_sample_distances(X86 *c) {
+    Sample *s = sample3d_for(arg(c, 0));
+    if (arg(c, 1) && gm_valid(arg(c, 1), 4))
+        wrf32(arg(c, 1), s ? s->max_dist : 0.0f);
+    if (arg(c, 2) && gm_valid(arg(c, 2), 4))
+        wrf32(arg(c, 2), s ? s->min_dist : 0.0f);
+    set_eax(c, 0);
+}
+// AIL_set_3D_position(object, x, y, z): a sample or the listener.
+void ail_set_3d_position(X86 *c) {
+    const float p[3] = {f_arg(c, 1), f_arg(c, 2), f_arg(c, 3)};
+    if (arg(c, 0) == LISTENER_3D) {
+        memcpy(g_listener.pos, p, sizeof p);
+        for (auto &s : g_samples)
+            if (s.alive && s.is3d && s.playing)
+                apply_3d(s);
+    } else if (Sample *s = sample3d_for(arg(c, 0))) {
+        memcpy(s->pos, p, sizeof p);
+        apply_3d(*s);
+    }
+    set_eax(c, 0);
+}
+void ail_3d_position(X86 *c) {
+    const float *p = arg(c, 0) == LISTENER_3D ? g_listener.pos : nullptr;
+    if (Sample *s = sample3d_for(arg(c, 0)))
+        p = s->pos;
+    for (int k = 0; k < 3; ++k)
+        if (arg(c, 1 + k) && gm_valid(arg(c, 1 + k), 4))
+            wrf32(arg(c, 1 + k), p ? p[k] : 0.0f);
+    set_eax(c, 0);
+}
+// AIL_set_3D_orientation(object, front x y z, up x y z): the listener's turns
+// the pan; a sample's own facing (cones) is not modelled.
+void ail_set_3d_orientation(X86 *c) {
+    if (arg(c, 0) == LISTENER_3D) {
+        for (int k = 0; k < 3; ++k) {
+            g_listener.front[k] = f_arg(c, 1 + k);
+            g_listener.up[k] = f_arg(c, 4 + k);
+        }
+        for (auto &s : g_samples)
+            if (s.alive && s.is3d && s.playing)
+                apply_3d(s);
+    }
+    set_eax(c, 0);
+}
+
+// AIL_file_size(filename): the bytes AIL_file_read would load, or -1.
+void ail_file_size(X86 *c) {
+    set_eax(c, 0xffffffffu);
+    std::string path = win32_host_path_op(gm_str(arg(c, 0)), WIN32_FILE_READ);
+    int fd = path.empty() ? -1 : os_fd_open(path.c_str(), OS_O_RDONLY);
+    if (fd < 0)
+        return;
+    OsStat st{};
+    if (os_fd_stat(fd, &st) == 0 && st.is_regular && st.size <= INT32_MAX)
+        set_eax(c, (uint32_t)st.size);
+    os_fd_close(fd);
+}
+// AIL_get_DirectSound_info(sample, LPDIRECTSOUND*, LPDIRECTSOUNDBUFFER*):
+// there is no DirectSound object behind the samples to hand over.
+void ail_get_directsound_info(X86 *c) {
+    if (arg(c, 1) && gm_valid(arg(c, 1), 4))
+        wr32(arg(c, 1), 0);
+    if (arg(c, 2) && gm_valid(arg(c, 2), 4))
+        wr32(arg(c, 2), 0);
+    set_eax(c, 0);
+}
+// AIL_pause_stream(stream, onoff): pausing silences it; resuming starts the
+// stream again from its start, which is what a menu's music does anyway.
+void ail_pause_stream(X86 *c) {
+    if (Stream *s = stream_for(arg(c, 0))) {
+        if (arg(c, 1)) {
+            host_audio_stop(s->channel);
+            s->playing = false;
+        } else if (!s->playing) {
+            ail_start_stream(c);
+            return;
+        }
+    }
+    set_eax(c, 0);
+}
+void ail_set_stream_pan(X86 *c) {
+    if (Stream *s = stream_for(arg(c, 0)))
+        host_audio_set_pan(s->channel, miles_pan_mb((int32_t)arg(c, 1)));
     set_eax(c, 0);
 }
 
@@ -1002,22 +1334,49 @@ const ImportShim g_mss32_shims[] = {
     AIL(set_sequence_loop_count, 8, ail_set_sequence_loop_count),
     AIL(set_sequence_tempo, 12, ail_set_sequence_tempo),
     AIL(set_sequence_volume, 12, ail_set_sequence_volume),
-    AIL(enumerate_3D_providers, 12, ret0),
-    AIL(open_3D_provider, 4, ret1),
+    AIL(sequence_volume, 4, ail_sequence_volume),
+    AIL(enumerate_3D_providers, 12, ail_enumerate_3d_providers),
+    AIL(open_3D_provider, 4, ail_open_3d_provider),
     AIL(close_3D_provider, 4, ret0),
     AIL(set_3D_provider_preference, 12, ret0),
-    AIL(3D_provider_attribute, 12, ret0),
-    AIL(allocate_3D_sample_handle, 4, ret0),
-    AIL(release_3D_sample_handle, 4, ret0),
-    AIL(set_3D_sample_file, 8, ret0),
-    AIL(start_3D_sample, 4, ret0),
-    AIL(end_3D_sample, 4, ret0),
-    AIL(3D_sample_status, 4, ret_done),
-    AIL(set_3D_sample_volume, 8, ret0),
-    AIL(set_3D_sample_loop_count, 8, ret0),
-    AIL(set_3D_position, 16, ret0),
-    AIL(set_3D_orientation, 28, ret0),
+    AIL(3D_provider_attribute, 12, ail_3d_provider_attribute),
+    AIL(open_3D_listener, 4, ail_open_3d_listener),
+    AIL(close_3D_listener, 4, ret0),
+    AIL(allocate_3D_sample_handle, 4, ail_allocate_3d_sample_handle),
+    AIL(release_3D_sample_handle, 4, ail_release_3d_sample_handle),
+    AIL(set_3D_sample_file, 8, ail_set_3d_sample_file),
+    AIL(start_3D_sample, 4, ail_start_3d_sample),
+    AIL(stop_3D_sample, 4, ail_stop_3d_sample),
+    AIL(resume_3D_sample, 4, ail_resume_3d_sample),
+    AIL(end_3D_sample, 4, ail_end_3d_sample),
+    AIL(3D_sample_status, 4, ail_3d_sample_status),
+    AIL(set_3D_sample_volume, 8, ail_set_3d_sample_volume),
+    AIL(set_3D_sample_loop_count, 8, ail_set_3d_sample_loop_count),
+    AIL(3D_sample_loop_count, 4, ail_3d_sample_loop_count),
+    AIL(set_3D_sample_playback_rate, 8, ail_set_3d_sample_playback_rate),
+    AIL(set_3D_sample_distances, 12, ail_set_3d_sample_distances),
+    AIL(3D_sample_distances, 12, ail_3d_sample_distances),
+    AIL(set_3D_position, 16, ail_set_3d_position),
+    AIL(3D_position, 16, ail_3d_position),
+    AIL(set_3D_orientation, 28, ail_set_3d_orientation),
     AIL(3D_update_position, 8, ret0),
+    AIL(stop_sample, 4, ail_stop_sample),
+    AIL(resume_sample, 4, ail_resume_sample),
+    AIL(file_size, 4, ail_file_size),
+    AIL(get_DirectSound_info, 12, ail_get_directsound_info),
+    AIL(lock, 0, ret0),
+    AIL(unlock, 0, ret0),
+    AIL(set_redist_directory, 4, ret0),
+    AIL(pause_stream, 8, ail_pause_stream),
+    AIL(set_stream_pan, 8, ail_set_stream_pan),
+    AIL(auto_service_stream, 8, ret0),
+    AIL(register_stream_callback, 8, ret0),
+    // DLS collections and MIDI conversion: nothing to download into, so a
+    // game's DLS synthesiser and its MIDI go unopened.
+    AIL(DLS_open, 28, ret0),
+    AIL(DLS_close, 8, ret0),
+    AIL(DLS_load_file, 12, ret0),
+    AIL(MIDI_to_XMI, 20, ret0),
 };
 
 } // namespace
