@@ -6602,6 +6602,13 @@ static void test_host_mouse_routing() {
         check(rd32(s + 0x300) == 125 && rd32(s + 0x304) == 150,
               "mouse routing preserves the converted screen cursor position");
     }
+    // A window never shown is not the picture the host shows (a Director
+    // projector's single-instance helper, 10x10 far off screen, is its first
+    // window): its point is already a screen one.
+    host_post_client_mouse_message(hidden, 0x200, 0, 125, 150);
+    check(call_import(&c, "USER32.dll", "PeekMessageW", {msg, 0, 0x200, 0x209, 1}) == 1 &&
+              rd32(msg) == child && rd32(msg + 20) == 125 && rd32(msg + 24) == 150,
+          "a hidden window's client point is a screen point");
     host_set_key_state(0x10, true);
     host_set_key_state(0x11, true);
     host_post_mouse_message(0x200, 0, 125, 150);
