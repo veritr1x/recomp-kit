@@ -7275,6 +7275,244 @@ static void test_bink_smack_stubs() {
     CHECK_EQ(imports_argc(tramp("smackw32.dll", "_SmackToBuffer@28")), 7u);
 }
 
+// A hand-built 16x16 Smacker file of three frames, one second each. FFmpeg
+// cannot encode Smacker, so the bitstream is the smallest the decoder takes:
+// three absent trees and a type tree of one leaf that fills every block with
+// palette index 1. Each frame's picture is therefore its palette's entry 1:
+// red in frame 0, unchanged in frame 1, yellow in frame 2. Every frame also
+// carries eight samples of mono 16-bit PCM, 1000 times its frame number + 1.
+static std::vector<uint8_t> build_test_smacker() {
+    std::vector<uint8_t> trees;
+    uint32_t bit = 0;
+    auto put = [&](uint32_t value, int bits) {
+        for (int i = 0; i < bits; ++i, ++bit) {
+            if (bit / 8 >= trees.size())
+                trees.push_back(0);
+            trees[bit / 8] |= uint8_t(((value >> i) & 1) << (bit % 8));
+        }
+    };
+    put(0, 3);                 // no MMAP, MCLR or FULL tree
+    put(1, 1);                 // a TYPE tree
+    put(0b0'11111111'0'1, 11); // low byte: one leaf, 0xff (a fill run of 2048 blocks)
+    put(0b0'00000001'0'1, 11); // high byte: one leaf, 0x01 (palette index 1)
+    put(0, 48);                // escapes, none of them the leaf's value
+    put(0b10, 2);              // the leaf, then the end bit
+    trees.resize(12);
+    auto palette = [](uint8_t r, uint8_t g, uint8_t b) {
+        // Entry 0 black, entry 1 the colour, then skip 254 entries; padded to
+        // whole words, the first byte counting them.
+        return std::vector<uint8_t>{3, 0, 0, 0, r, g, b, 0xfe, 0xfe, 0, 0, 0};
+    };
+    std::vector<std::vector<uint8_t>> frames;
+    const std::vector<uint8_t> palettes[] = {palette(63, 0, 0), {}, palette(63, 63, 0)};
+    for (int frame = 0; frame < 3; ++frame) {
+        std::vector<uint8_t> data = palettes[frame];
+        const uint8_t audio[] = {20, 0, 0, 0};
+        data.insert(data.end(), audio, audio + 4);
+        for (int i = 0; i < 8; ++i) {
+            const uint16_t sample = uint16_t(1000 * (frame + 1));
+            data.push_back(uint8_t(sample));
+            data.push_back(uint8_t(sample >> 8));
+        }
+        data.insert(data.end(), 4, 0); // the video bits: nothing to read
+        frames.push_back(data);
+    }
+    std::vector<uint8_t> file;
+    auto u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            file.push_back(uint8_t(v >> (i * 8)));
+    };
+    file.insert(file.end(), {'S', 'M', 'K', '2'});
+    u32(16);   // width
+    u32(16);   // height
+    u32(3);    // frames
+    u32(1000); // milliseconds per frame
+    u32(0);    // no ring frame, no Y scaling
+    u32(16);   // the largest audio chunk of track 1
+    for (int i = 1; i < 7; ++i)
+        u32(0);
+    u32(uint32_t(trees.size()));
+    u32(0); // MMAP, MCLR and FULL tree sizes
+    u32(0);
+    u32(0);
+    u32(4);                  // TYPE tree size
+    u32(0x60000000 | 22050); // track 1: present, 16-bit, mono, uncompressed
+    for (int i = 1; i < 7; ++i)
+        u32(0);
+    u32(0);
+    for (size_t i = 0; i < frames.size(); ++i)
+        u32(uint32_t(frames[i].size()) | (i == 0 ? 1 : 0));
+    file.insert(file.end(), {3, 2, 3}); // frame flags: palette (1), track 1 (2)
+    file.insert(file.end(), trees.begin(), trees.end());
+    for (const auto &frame : frames)
+        file.insert(file.end(), frame.begin(), frame.end());
+    return file;
+}
+
+// A film inside a container, opened from a guest file handle positioned at
+// it the way Gruntz opens its .FEC archive.
+static void test_smack_play() {
+    cpu_reset();
+#ifdef RECOMP_HAVE_FFMPEG
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/recomp-smack-XXXXXX", os_temp_dir());
+    CHECK(os_mkdtemp(dir) == 0);
+    const std::string file = std::string(dir) + "/FILMS.FEC";
+    const std::vector<uint8_t> smacker = build_test_smacker();
+    FILE *f = fopen(file.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (!f)
+        return;
+    const uint8_t container[16] = {'F', 'E', 'C', 1};
+    CHECK_EQ(fwrite(container, 1, sizeof container, f), sizeof container);
+    CHECK_EQ(fwrite(smacker.data(), 1, smacker.size(), f), smacker.size());
+    CHECK_EQ(fclose(f), 0);
+    std::string previous_dir = win32_game_dir();
+    win32_init(dir);
+    g_plays.clear();
+    g_queues.clear();
+    g_stops.clear();
+    g_queue_enabled = true;
+    g_queued_bytes = 0;
+    g_test_audio_pos = 0;
+    g_ch_streaming = false;
+
+    uint32_t name = sc(0x100);
+    gm_put_str(name, "C:\\films.fec", 0x100);
+    const uint32_t handle =
+        call_shim(tramp("KERNEL32.dll", "CreateFileA"), {name, 0x80000000, 1, 0, 3, 0, 0});
+    CHECK(handle != 0 && handle != 0xffffffffu);
+    const uint32_t seek = tramp("KERNEL32.dll", "SetFilePointer");
+    CHECK_EQ(call_shim(seek, {handle, 16, 0, 0}), 16u);
+    auto smack = [](const char *name) { return tramp("smackw32.dll", name); };
+    CHECK_EQ(call_shim(smack("_SmackSoundUseDirectSound@4"), {0}), 1u);
+    const uint32_t smk = call_shim(smack("_SmackOpen@12"), {handle, 0xff000, 0xffffffff});
+    CHECK(smk != 0);
+    if (!smk) {
+        g_queue_enabled = false;
+        win32_init(previous_dir);
+        return;
+    }
+    // The decoder reads through its own descriptor.
+    CHECK_EQ(call_shim(seek, {handle, 0, 0, 1}), 16u);
+    CHECK_EQ(memcmp(g_mem + smk, "SMK2", 4), 0);
+    CHECK_EQ(rd32(smk + 4), 16u);
+    CHECK_EQ(rd32(smk + 8), 16u);
+    CHECK_EQ(rd32(smk + 0xc), 3u);
+    CHECK_EQ(rd32(smk + 0x10), 1000u);
+    CHECK_EQ(rd32(smk + 0x48), 0x60000000u | 22050);
+    CHECK_EQ(rd32(smk + 0x390), 0xff000u);
+    // Frame 0 is read at open, so its palette is there before DoFrame.
+    CHECK_EQ(rd32(smk + 0x374), 0u);
+    CHECK_EQ(rd32(smk + 0x68), 1u);
+    CHECK_EQ(rd8(smk + 0x6c + 3), 255u);
+    CHECK_EQ(rd8(smk + 0x6c + 4), 0u);
+    CHECK_EQ(rd8(smk + 0x6c + 5), 0u);
+    CHECK(g_plays.empty());
+
+    const uint32_t pitch = 40, dest = heap_alloc(pitch * 32, true, 16);
+    CHECK(dest != 0);
+    memset(g_mem + dest, 0xa5, pitch * 32);
+    call_shim(smack("_SmackToBuffer@28"), {smk, 0, 0, pitch, 16, dest, 0});
+    call_shim(smack("_SmackDoFrame@4"), {smk});
+    bool indices = true;
+    for (uint32_t y = 0; y < 16; ++y)
+        for (uint32_t x = 0; x < 16; ++x)
+            indices &= rd8(dest + y * pitch + x) == 1;
+    CHECK(indices);
+    CHECK_EQ(rd8(dest + 16), 0xa5u); // the pitch is wider than the film
+    CHECK_EQ(call_shim(smack("_SmackToBufferRect@8"), {smk, 0}), 1u);
+    CHECK_EQ(rd32(smk + 0x380), 0u);
+    CHECK_EQ(rd32(smk + 0x384), 0u);
+    CHECK_EQ(rd32(smk + 0x388), 16u);
+    CHECK_EQ(rd32(smk + 0x38c), 16u);
+    CHECK_EQ(call_shim(smack("_SmackToBufferRect@8"), {smk, 0}), 0u);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty()) {
+        CHECK_EQ(g_plays[0].bits, 16);
+        CHECK_EQ(g_plays[0].channels, 1);
+        CHECK_EQ(g_plays[0].rate, 22050);
+        CHECK(g_plays[0].pcm.size() >= 2);
+        if (g_plays[0].pcm.size() >= 2)
+            CHECK_EQ(g_plays[0].pcm[0] | g_plays[0].pcm[1] << 8, 1000);
+    }
+    CHECK_EQ(call_shim(smack("_SmackWait@4"), {smk}), 0u); // frame 0 is due at once
+
+    call_shim(smack("_SmackNextFrame@4"), {smk});
+    CHECK_EQ(rd32(smk + 0x374), 1u);
+    CHECK_EQ(rd32(smk + 0x68), 0u);                        // frame 1 keeps the palette
+    CHECK_EQ(call_shim(smack("_SmackWait@4"), {smk}), 1u); // a second away
+
+    call_shim(smack("_SmackNextFrame@4"), {smk});
+    CHECK_EQ(rd32(smk + 0x374), 2u);
+    CHECK_EQ(rd32(smk + 0x68), 1u);
+    CHECK_EQ(rd8(smk + 0x6c + 4), 255u);
+    call_shim(smack("_SmackToBuffer@28"), {smk, 0, 0, pitch, 16, dest, 0xc0000000});
+    call_shim(smack("_SmackDoFrame@4"), {smk});
+    CHECK_EQ(rd16(dest), 0xffe0u);
+    CHECK_EQ(rd16(dest + 15 * pitch + 30), 0xffe0u);
+    call_shim(smack("_SmackToBuffer@28"), {smk, 2, 0, pitch, 16, dest, 0x80000000});
+    call_shim(smack("_SmackDoFrame@4"), {smk});
+    CHECK_EQ(rd16(dest + 4), 0x7fe0u);
+
+    // Past the last frame the film wraps to its first; Goto rewinds too.
+    call_shim(smack("_SmackNextFrame@4"), {smk});
+    CHECK_EQ(rd32(smk + 0x374), 0u);
+    CHECK_EQ(rd32(smk + 0x68), 1u);
+    CHECK_EQ(rd8(smk + 0x6c + 4), 0u);
+    const size_t stops = g_stops.size();
+    call_shim(smack("_SmackSoundOnOff@8"), {smk, 0});
+    CHECK_EQ(g_stops.size(), stops + 1);
+    call_shim(smack("_SmackGoto@8"), {smk, 1});
+    CHECK_EQ(rd32(smk + 0x374), 1u);
+    CHECK_EQ(rd8(smk + 0x6c + 3), 255u);
+    CHECK_EQ(call_shim(smack("_SmackWait@4"), {smk}), 0u); // Goto restarts the clock there
+    size_t plays = g_plays.size();
+    call_shim(smack("_SmackDoFrame@4"), {smk});
+    CHECK_EQ(g_plays.size(), plays); // still off
+    call_shim(smack("_SmackSoundOnOff@8"), {smk, 1});
+    call_shim(smack("_SmackDoFrame@4"), {smk});
+    CHECK_EQ(g_plays.size(), plays + 1);
+
+    // A destination too small for the frame ends the film rather than write.
+    memset(g_mem + dest, 0xa5, pitch * 32);
+    call_shim(smack("_SmackToBuffer@28"), {smk, 0, 0, pitch, 15, dest, 0});
+    call_shim(smack("_SmackDoFrame@4"), {smk});
+    CHECK_EQ(rd8(dest), 0xa5u);
+    CHECK_EQ(rd32(smk + 0x374), 2u);
+    call_shim(smack("_SmackClose@4"), {smk});
+    CHECK(!heap_owns(smk));
+
+    // Interlacing doubles the height and leaves every second row alone; in a
+    // bottom-up buffer the film's first row is the buffer's last.
+    CHECK_EQ(call_shim(seek, {handle, 16, 0, 0}), 16u);
+    const uint32_t tall = call_shim(smack("_SmackOpen@12"), {handle, 0x1ff000, 0xffffffff});
+    CHECK(tall != 0);
+    if (tall) {
+        CHECK_EQ(rd32(tall + 8), 32u);
+        memset(g_mem + dest, 0xa5, pitch * 32);
+        call_shim(smack("_SmackToBuffer@28"), {tall, 0, 0, pitch, 32, dest, 1});
+        call_shim(smack("_SmackDoFrame@4"), {tall});
+        CHECK_EQ(rd8(dest), 0xa5u);
+        CHECK_EQ(rd8(dest + pitch), 1u);
+        CHECK_EQ(rd8(dest + 31 * pitch), 1u);
+        call_shim(smack("_SmackClose@4"), {tall});
+    }
+    CHECK_EQ(call_shim(tramp("KERNEL32.dll", "CloseHandle"), {handle}), 1u);
+    heap_free(dest);
+
+    // A file that is not a Smacker film is refused by name as well.
+    gm_put_str(name, "C:\\films.fec", 0x100);
+    CHECK_EQ(call_shim(smack("_SmackOpen@12"), {name, 0xfe000, 0xffffffff}), 0u);
+    g_queue_enabled = false;
+    win32_init(previous_dir);
+    CHECK_EQ(remove(file.c_str()), 0);
+    CHECK_EQ(os_rmdir(dir), 0);
+#else
+    CHECK_EQ(call_shim(tramp("smackw32.dll", "_SmackOpen@12"), {0, 0xfe000, 0}), 0u);
+#endif
+}
+
 static void test_bink_entry_points_resolve() {
     cpu_reset();
     gm_put_str(sc(0), "BINKW32.DLL", 0x100);
@@ -13166,6 +13404,7 @@ int main() {
         {"AVI reader", test_avi_reader},
         {"Miles streams", test_mss32_stream},
         {"Bink/Smacker stubs", test_bink_smack_stubs},
+        {"Smacker play", test_smack_play},
         {"Bink entry points resolve", test_bink_entry_points_resolve},
         {"video frame conversion", test_video_frame_convert},
         {"Bink play", test_bink_play},

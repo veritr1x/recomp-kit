@@ -1,6 +1,6 @@
-// Bink video imports decode through FFmpeg when available. A build without
-// it returns a finished record; Smacker remains refused. All decoder state
-// stays on the host, keyed by a 32-bit guest record address.
+// Bink and Smacker video imports decode through FFmpeg when available. A
+// build without it returns a finished Bink record and refuses Smacker files.
+// All decoder state stays on the host, keyed by a 32-bit guest record address.
 #include "dx.h"
 #include "com.h"
 #include "host_api.h"
@@ -134,6 +134,9 @@ struct BinkPlayer : Record {
     uint32_t paused_at = 0;
     bool eof = false, flushed = false, failed = false;
     bool have_frame = false, audio_started = false, audio_unavailable = false, seeking = false;
+    // A Smacker player shares the demuxer and audio path but owns a
+    // different guest struct, which the Bink record writers must not touch.
+    bool smacker = false;
 
     ~BinkPlayer() {
         if (channel >= 0) {
@@ -226,7 +229,7 @@ int64_t seek_file_window(void *opaque, int64_t offset, int whence) {
 // Byte zero is the handle's current offset, and AVSEEK_SIZE reports the rest
 // of the host file. Bink's own header bounds its frames, so trailing archive
 // data is harmless. The player owns every allocation even if open fails.
-bool open_custom_io(BinkPlayer &p) {
+bool open_custom_io(BinkPlayer &p, const AVInputFormat *format = nullptr) {
     p.input = avformat_alloc_context();
     if (!p.input)
         return video_error("cannot allocate video input");
@@ -241,10 +244,11 @@ bool open_custom_io(BinkPlayer &p) {
     }
     p.input->pb = p.io;
     p.input->flags |= AVFMT_FLAG_CUSTOM_IO;
-    const int rc = avformat_open_input(&p.input, nullptr, nullptr, nullptr);
+    const int rc = avformat_open_input(&p.input, nullptr, format, nullptr);
     return rc < 0 ? decoder_error("open input", rc) : true;
 }
-bool open_file_window(BinkPlayer &p, const std::string &path, int64_t offset) {
+bool open_file_window(BinkPlayer &p, const std::string &path, int64_t offset,
+                      const AVInputFormat *format = nullptr) {
     p.file_fd = os_fd_open(path.c_str(), OS_O_RDONLY);
     if (p.file_fd < 0)
         return decoder_error("open video file", AVERROR(errno));
@@ -258,7 +262,7 @@ bool open_file_window(BinkPlayer &p, const std::string &path, int64_t offset) {
     p.file_start = offset;
     p.file_length = (int64_t)st.size - offset;
     p.file_bytes = uint32_t(std::min<int64_t>(p.file_length, UINT32_MAX));
-    return open_custom_io(p);
+    return open_custom_io(p, format);
 }
 
 // Legacy ports read duplicated count/counter pairs. The SDK instead uses
@@ -319,30 +323,52 @@ bool open_decoder(AVFormatContext *input, int index, AVCodecContext **context) {
     return rc < 0 ? decoder_error("open decoder", rc) : true;
 }
 
-// Bink audio is float PCM, packed or planar. Clamp before conversion so
-// full-scale peaks and non-finite decoder output cannot overflow s16.
+// Bink audio is float PCM and Smacker audio is 8- or 16-bit integer PCM,
+// packed or planar. Clamp floats before conversion so full-scale peaks and
+// non-finite decoder output cannot overflow s16.
+int16_t audio_sample(const AVFrame &f, int i, int ch, int channels) {
+    const bool planar = av_sample_fmt_is_planar(AVSampleFormat(f.format));
+    const uint8_t *data = f.extended_data[planar ? ch : 0];
+    const int at = planar ? i : i * channels + ch;
+    switch (f.format) {
+    case AV_SAMPLE_FMT_U8:
+    case AV_SAMPLE_FMT_U8P:
+        return int16_t((data[at] - 128) * 256);
+    case AV_SAMPLE_FMT_S16:
+    case AV_SAMPLE_FMT_S16P:
+        return reinterpret_cast<const int16_t *>(data)[at];
+    default:
+        float value = reinterpret_cast<const float *>(data)[at];
+        if (!std::isfinite(value))
+            value = 0;
+        int sample = (int)std::lround(std::clamp(value, -1.0f, 1.0f) * 32768.0f);
+        return (int16_t)std::clamp(sample, -32768, 32767);
+    }
+}
 bool decode_audio(BinkPlayer &p, const AVPacket *packet) {
     int rc = avcodec_send_packet(p.audio, packet);
     if (rc < 0)
         return decoder_error("send audio packet", rc);
     while ((rc = avcodec_receive_frame(p.audio, p.audio_frame)) >= 0) {
         const AVFrame &f = *p.audio_frame;
-        if (f.format != AV_SAMPLE_FMT_FLT && f.format != AV_SAMPLE_FMT_FLTP)
-            return video_error("unsupported audio sample format (expected float PCM)");
+        switch (f.format) {
+        case AV_SAMPLE_FMT_FLT:
+        case AV_SAMPLE_FMT_FLTP:
+        case AV_SAMPLE_FMT_S16:
+        case AV_SAMPLE_FMT_S16P:
+        case AV_SAMPLE_FMT_U8:
+        case AV_SAMPLE_FMT_U8P:
+            break;
+        default:
+            return video_error("unsupported audio sample format (expected float or integer PCM)");
+        }
         int channels = f.ch_layout.nb_channels;
         if (channels != p.audio->ch_layout.nb_channels || f.sample_rate != p.audio->sample_rate)
             return video_error("audio format changed during playback");
         if (!p.audio_unavailable && !p.seeking) {
             for (int i = 0; i < f.nb_samples; ++i)
-                for (int ch = 0; ch < channels; ++ch) {
-                    const float *samples = reinterpret_cast<const float *>(
-                        f.extended_data[f.format == AV_SAMPLE_FMT_FLTP ? ch : 0]);
-                    float value = samples[f.format == AV_SAMPLE_FMT_FLTP ? i : i * channels + ch];
-                    if (!std::isfinite(value))
-                        value = 0;
-                    int sample = (int)std::lround(std::clamp(value, -1.0f, 1.0f) * 32768.0f);
-                    p.pending.push_back((int16_t)std::clamp(sample, -32768, 32767));
-                }
+                for (int ch = 0; ch < channels; ++ch)
+                    p.pending.push_back(audio_sample(f, i, ch, channels));
         }
         av_frame_unref(p.audio_frame);
     }
@@ -556,7 +582,7 @@ void service_audio(uint32_t rec, BinkPlayer &p) {
             p.pending_pos += (uint32_t)taken / 2;
         }
     }
-    if (p.failed) {
+    if (p.failed && !p.smacker) {
         p.current = p.count;
         write_frame_count(rec, p);
     }
@@ -803,6 +829,428 @@ void BinkGoto(X86 *c) {
         p->paused_at = host_millis();
     write_frame_count(rec, *p);
 }
+
+// Smacker. The SDK hands the guest a struct it reads directly: the file
+// header's first 0x68 bytes (with the rate field turned into milliseconds per
+// frame), NewPalette at +0x68, 256 RGB triplets at +0x6c, the 0-based
+// FrameNum at +0x374 and the last dirty rectangle at +0x380. A game reads
+// NewPalette before it calls DoFrame, so the frame is decoded when it is
+// reached (Open, NextFrame, Goto) and DoFrame only converts it.
+constexpr uint32_t SMACK_STRUCT_BYTES = 0x400, SMACK_HEADER_BYTES = 0x68;
+constexpr uint32_t SMACK_NEW_PALETTE = 0x68, SMACK_PALETTE = 0x6c, SMACK_FRAME_NUM = 0x374,
+                   SMACK_LAST_RECT = 0x380, SMACK_OPEN_FLAGS = 0x390;
+constexpr uint32_t SMACK_FILE_HANDLE = 0x1000, SMACK_TRACK1 = 0x2000;
+constexpr uint32_t SMACK_Y_INTERLACE = 0x100000, SMACK_Y_DOUBLE = 0x200000;
+constexpr uint32_t SMACK_BUFFER_REVERSED = 1, SMACK_BUFFER_16 = 0x80000000,
+                   SMACK_BUFFER_565 = 0x40000000;
+// The file header's own scaling flags, which open flags may override.
+constexpr uint32_t SMACK_FILE_Y_INTERLACE = 2, SMACK_FILE_Y_DOUBLE = 4;
+
+struct SmackPlayer : BinkPlayer {
+    uint32_t us_per_frame = 100000;
+    bool y_double = false, y_interlace = false, rect_pending = false;
+    // The SmackToBuffer destination: guest address, position, pitch, row count.
+    uint32_t dest = 0, left = 0, top = 0, pitch = 0, dest_height = 0, dest_flags = 0;
+};
+std::map<uint32_t, std::unique_ptr<SmackPlayer>> g_smackers;
+
+uint32_t rd32le(const uint8_t *bytes) {
+    return uint32_t(bytes[0]) | uint32_t(bytes[1]) << 8 | uint32_t(bytes[2]) << 16 |
+           uint32_t(bytes[3]) << 24;
+}
+
+SmackPlayer *smacker_for(uint32_t smk) {
+    auto it = g_smackers.find(smk);
+    return it == g_smackers.end() ? nullptr : it->second.get();
+}
+
+// The header is read through a separate descriptor so the decoder's window
+// still begins at the guest handle's position.
+bool read_smack_header(const std::string &path, int64_t offset, uint8_t *header) {
+    const int fd = os_fd_open(path.c_str(), OS_O_RDONLY);
+    if (fd < 0)
+        return decoder_error("open video file", AVERROR(errno));
+    int64_t got = -1;
+    if (os_fd_seek(fd, offset, OS_SEEK_SET) >= 0)
+        got = os_fd_read(fd, header, SMACK_HEADER_BYTES);
+    os_fd_close(fd);
+    if (got != SMACK_HEADER_BYTES)
+        return video_error("Smacker header is truncated");
+    if (std::memcmp(header, "SMK2", 4) && std::memcmp(header, "SMK4", 4))
+        return video_error("not a Smacker file");
+    return true;
+}
+
+uint32_t smack_height(const SmackPlayer &p) {
+    return p.height * (p.y_double || p.y_interlace ? 2 : 1);
+}
+
+// When a frame is due, in milliseconds after the film's clock started.
+uint32_t smack_due(const SmackPlayer &p, uint32_t frame) {
+    return uint32_t(std::min<uint64_t>(uint64_t(frame) * p.us_per_frame / 1000, UINT32_MAX));
+}
+
+// Decode the next frame. The demuxer puts the frame's full palette in front
+// of every video packet, after a flag byte whose low bit marks a change.
+bool smack_read_frame(SmackPlayer &p, bool &new_palette) {
+    while (p.video_packets.empty() && !p.eof)
+        if (!read_packet(p))
+            return false;
+    if (p.video_packets.empty())
+        return video_error("video ended before its frame count");
+    AVPacket *packet = p.video_packets.front();
+    p.video_packets.pop_front();
+    new_palette = packet->size > 0 && (packet->data[0] & 1);
+    int rc = avcodec_send_packet(p.video, packet);
+    av_packet_free(&packet);
+    if (rc < 0)
+        return decoder_error("send video packet", rc);
+    rc = avcodec_receive_frame(p.video, p.frame);
+    if (rc < 0)
+        return decoder_error("receive video frame", rc);
+    if (p.frame->format != AV_PIX_FMT_PAL8)
+        return video_error("unsupported video pixel format (expected PAL8)");
+    if (p.frame->width != p.video->width || p.frame->height != p.video->height)
+        return video_error("video dimensions changed during playback");
+    p.have_frame = true;
+    return true;
+}
+
+void smack_publish(uint32_t smk, const SmackPlayer &p, bool new_palette) {
+    if (p.have_frame) {
+        const auto *palette = reinterpret_cast<const uint32_t *>(p.frame->data[1]);
+        uint8_t *out = gm_ptr(smk + SMACK_PALETTE);
+        for (int i = 0; i < 256; ++i) {
+            out[i * 3] = uint8_t(palette[i] >> 16);
+            out[i * 3 + 1] = uint8_t(palette[i] >> 8);
+            out[i * 3 + 2] = uint8_t(palette[i]);
+        }
+    }
+    wr32(smk + SMACK_NEW_PALETTE, new_palette);
+    wr32(smk + SMACK_FRAME_NUM, p.current);
+}
+
+// A failed or closed-down film reports its last frame, which is how a game's
+// playback loop recognises the end.
+void smack_finish(uint32_t smk, SmackPlayer &p) {
+    p.failed = true;
+    p.current = p.count - 1;
+    wr32(smk + SMACK_FRAME_NUM, p.current);
+}
+
+// Rewind to the first frame and decode forward to the target. The skipped
+// frames' sound is kept: Smacker front-loads a track into its first frames,
+// so dropping it would lose up to a second of a looping film's audio.
+bool smack_seek(uint32_t smk, SmackPlayer &p, uint32_t target) {
+    const int rc = av_seek_frame(p.input, p.video_index, 0, AVSEEK_FLAG_BACKWARD);
+    if (rc < 0)
+        return decoder_error("rewind video", rc);
+    for (auto *packet : p.video_packets)
+        av_packet_free(&packet);
+    p.video_packets.clear();
+    avcodec_flush_buffers(p.video);
+    if (p.audio)
+        avcodec_flush_buffers(p.audio);
+    p.pending.clear();
+    p.pending_pos = 0;
+    if (p.channel >= 0) {
+        host_audio_stop(p.channel);
+        dx_free_audio_channel(p.channel);
+        p.channel = -1;
+    }
+    p.audio_started = false;
+    p.audio_unavailable = false;
+    p.eof = p.failed = p.have_frame = p.rect_pending = false;
+    bool new_palette = false, changed = false;
+    for (uint32_t frame = 0; frame <= target; ++frame) {
+        if (!smack_read_frame(p, changed))
+            return false;
+        new_palette |= changed;
+    }
+    p.current = target;
+    p.t0 = host_millis() - smack_due(p, target);
+    smack_publish(smk, p, new_palette);
+    return true;
+}
+
+// Convert the decoded frame into the SmackToBuffer destination: palette
+// indices, or RGB555/565 when the destination asks for 16-bit pixels. Every
+// destination row is validated before any is written.
+bool smack_draw(SmackPlayer &p) {
+    const uint64_t bpp = (p.dest_flags & SMACK_BUFFER_16) ? 2 : 1;
+    const uint64_t rows = smack_height(p), row_bytes = uint64_t(p.width) * bpp;
+    if (!p.dest || uint64_t(p.top) + rows > p.dest_height ||
+        uint64_t(p.left) * bpp + row_bytes > p.pitch)
+        return video_error("Smacker destination is smaller than the frame");
+    const bool reversed = p.dest_flags & SMACK_BUFFER_REVERSED;
+    const uint64_t first = reversed ? p.dest_height - p.top - rows : p.top;
+    const uint64_t start = p.dest + first * p.pitch + uint64_t(p.left) * bpp;
+    const uint64_t span = (rows - 1) * p.pitch + row_bytes;
+    if (start > UINT32_MAX || span > UINT32_MAX || !gm_valid(uint32_t(start), uint32_t(span)))
+        return video_error("Smacker destination is outside guest memory");
+    uint16_t colours[256];
+    if (bpp == 2) {
+        const auto *palette = reinterpret_cast<const uint32_t *>(p.frame->data[1]);
+        const bool rgb565 = p.dest_flags & SMACK_BUFFER_565;
+        for (int i = 0; i < 256; ++i) {
+            const uint32_t r = (palette[i] >> 16) & 0xff, g = (palette[i] >> 8) & 0xff,
+                           b = palette[i] & 0xff;
+            colours[i] = uint16_t(rgb565 ? (r >> 3) << 11 | (g >> 2) << 5 | b >> 3
+                                         : (r >> 3) << 10 | (g >> 3) << 5 | b >> 3);
+        }
+    }
+    for (uint64_t row = 0; row < rows; ++row) {
+        // Interlaced films leave every second row as it was.
+        if (p.y_interlace && (row & 1))
+            continue;
+        const uint64_t source = p.y_double || p.y_interlace ? row / 2 : row;
+        const uint8_t *in = p.frame->data[0] + ptrdiff_t(source) * p.frame->linesize[0];
+        uint8_t *out = g_mem + start + (reversed ? rows - 1 - row : row) * p.pitch;
+        if (bpp == 1) {
+            std::memcpy(out, in, p.width);
+            continue;
+        }
+        for (uint32_t x = 0; x < p.width; ++x) {
+            out[x * 2] = uint8_t(colours[in[x]]);
+            out[x * 2 + 1] = uint8_t(colours[in[x]] >> 8);
+        }
+    }
+    return true;
+}
+
+void SmackOpen(X86 *c) {
+    set_eax(c, 0);
+    g_error[0] = 0;
+    const uint32_t name = arg(c, 0), flags = arg(c, 1);
+    std::string path, guest;
+    int64_t offset = 0;
+    if (flags & SMACK_FILE_HANDLE) {
+        if (!win32_file_handle_position(name, &path, &offset)) {
+            video_error("invalid video file handle");
+            return;
+        }
+        guest = win32_guest_path(path);
+    } else {
+        if (!name || !gm_valid(name, 1)) {
+            video_error("invalid video filename");
+            return;
+        }
+        guest = gm_str(name);
+        path = win32_host_path_op(guest, WIN32_FILE_READ);
+        if (path.empty()) {
+            video_error("cannot resolve video filename");
+            return;
+        }
+    }
+    uint8_t header[SMACK_HEADER_BYTES];
+    if (!read_smack_header(path, offset, header))
+        return;
+    auto p = std::make_unique<SmackPlayer>();
+    p->smacker = true;
+    p->flags = flags;
+    if (!open_file_window(*p, path, offset, av_find_input_format("smk")))
+        return;
+    // The demuxer numbers audio streams in track order, skipping absent
+    // tracks. Play the first track the open flags ask for; discard the rest.
+    int track_stream = 0;
+    for (uint32_t track = 0; track < 7; ++track) {
+        if (!(rd32le(header + 0x48 + track * 4) & 0xffffff))
+            continue;
+        const int index = 1 + track_stream++;
+        if (index >= int(p->input->nb_streams))
+            break;
+        if (p->audio_index < 0 && (flags & (SMACK_TRACK1 << track)))
+            p->audio_index = index;
+        else
+            p->input->streams[index]->discard = AVDISCARD_ALL;
+    }
+    p->video_index = 0;
+    if (!p->input->nb_streams || p->input->streams[0]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) {
+        video_error("input has no video stream");
+        return;
+    }
+    if (!open_decoder(p->input, p->video_index, &p->video) ||
+        (p->audio_index >= 0 && !open_decoder(p->input, p->audio_index, &p->audio)))
+        return;
+    if (p->audio && (p->audio->sample_rate <= 0 || p->audio->ch_layout.nb_channels < 1 ||
+                     p->audio->ch_layout.nb_channels > 2)) {
+        video_error("unsupported audio rate or channel count");
+        return;
+    }
+    p->width = rd32le(header + 4);
+    p->height = rd32le(header + 8);
+    p->count = rd32le(header + 12);
+    if (!p->width || !p->height || p->width > 16384 || p->height > 8192 || !p->count) {
+        video_error("invalid video dimensions or frame count");
+        return;
+    }
+    // The rate field is milliseconds per frame when positive, tens of
+    // microseconds when negative, and 10 frames a second when zero.
+    const int32_t rate = int32_t(rd32le(header + 16));
+    p->us_per_frame = rate > 0   ? uint32_t(rate) * 1000
+                      : rate < 0 ? uint32_t(-int64_t(rate)) * 10
+                                 : 100000;
+    const uint32_t file_flags = rd32le(header + 20),
+                   scale = flags & (SMACK_Y_INTERLACE | SMACK_Y_DOUBLE);
+    if (scale == (SMACK_Y_INTERLACE | SMACK_Y_DOUBLE)) {
+        // Both bits together ask for the file's rows unscaled.
+    } else if (scale) {
+        p->y_interlace = scale == SMACK_Y_INTERLACE;
+        p->y_double = scale == SMACK_Y_DOUBLE;
+    } else {
+        p->y_interlace = file_flags & SMACK_FILE_Y_INTERLACE;
+        p->y_double = !p->y_interlace && (file_flags & SMACK_FILE_Y_DOUBLE);
+    }
+    p->frame = av_frame_alloc();
+    p->audio_frame = av_frame_alloc();
+    if (!p->frame || !p->audio_frame) {
+        video_error("cannot allocate decoded frames");
+        return;
+    }
+    bool new_palette = false;
+    if (!smack_read_frame(*p, new_palette))
+        return;
+    const uint32_t smk = heap_alloc(SMACK_STRUCT_BYTES, true, 16);
+    if (!smk) {
+        video_error("cannot allocate video record");
+        return;
+    }
+    std::memset(g_mem + smk, 0, SMACK_STRUCT_BYTES);
+    std::memcpy(g_mem + smk, header, SMACK_HEADER_BYTES);
+    wr32(smk + 8, smack_height(*p));
+    wr32(smk + 16, p->us_per_frame / 1000);
+    wr32(smk + SMACK_OPEN_FLAGS, flags);
+    p->current = 0;
+    p->t0 = host_millis();
+    smack_publish(smk, *p, true);
+    LOGW("smack: open \"%s\" -> %ux%u, %u frames, %u us/frame, audio %s, struct %08x",
+         guest.c_str(), p->width, smack_height(*p), p->count, p->us_per_frame,
+         p->audio ? "on" : "none", smk);
+    g_smackers.emplace(smk, std::move(p));
+    set_eax(c, smk);
+}
+
+void SmackToBuffer(X86 *c) {
+    set_eax(c, 0);
+    if (SmackPlayer *p = smacker_for(arg(c, 0))) {
+        p->left = arg(c, 1);
+        p->top = arg(c, 2);
+        p->pitch = arg(c, 3);
+        p->dest_height = arg(c, 4);
+        p->dest = arg(c, 5);
+        p->dest_flags = arg(c, 6);
+    }
+}
+
+// The whole frame is redrawn, so a decoded frame dirties one rectangle.
+void SmackDoFrame(X86 *c) {
+    set_eax(c, 0);
+    const uint32_t smk = arg(c, 0);
+    SmackPlayer *p = smacker_for(smk);
+    if (!p)
+        return;
+    if (host_close_requested()) {
+        smack_finish(smk, *p);
+        return;
+    }
+    if (p->have_frame && !p->failed) {
+        if (!smack_draw(*p)) {
+            smack_finish(smk, *p);
+            return;
+        }
+        wr32(smk + SMACK_LAST_RECT, 0);
+        wr32(smk + SMACK_LAST_RECT + 4, 0);
+        wr32(smk + SMACK_LAST_RECT + 8, p->width);
+        wr32(smk + SMACK_LAST_RECT + 12, smack_height(*p));
+        p->rect_pending = true;
+    }
+    service_audio(smk, *p);
+}
+
+// Each call hands out one dirty rectangle in LastRect and returns 1, then 0.
+void SmackToBufferRect(X86 *c) {
+    SmackPlayer *p = smacker_for(arg(c, 0));
+    set_eax(c, p && p->rect_pending);
+    if (p)
+        p->rect_pending = false;
+}
+
+// Past the last frame the SDK wraps to the first.
+void SmackNextFrame(X86 *c) {
+    set_eax(c, 0);
+    const uint32_t smk = arg(c, 0);
+    SmackPlayer *p = smacker_for(smk);
+    if (!p || p->failed)
+        return;
+    if (host_close_requested()) {
+        smack_finish(smk, *p);
+        return;
+    }
+    bool ok, new_palette = false;
+    if (p->current + 1 >= p->count) {
+        ok = smack_seek(smk, *p, 0);
+    } else {
+        ++p->current;
+        ok = smack_read_frame(*p, new_palette);
+        if (ok)
+            smack_publish(smk, *p, new_palette);
+    }
+    if (!ok)
+        smack_finish(smk, *p);
+    else
+        service_audio(smk, *p);
+}
+
+void SmackGoto(X86 *c) {
+    set_eax(c, 0);
+    const uint32_t smk = arg(c, 0), target = arg(c, 1);
+    SmackPlayer *p = smacker_for(smk);
+    if (!p)
+        return;
+    if (target >= p->count) {
+        video_error("seek target is outside the video");
+        return;
+    }
+    if (!smack_seek(smk, *p, target))
+        smack_finish(smk, *p);
+}
+
+// Nonzero while the current frame's time has not come yet.
+void SmackWait(X86 *c) {
+    const uint32_t smk = arg(c, 0);
+    SmackPlayer *p = smacker_for(smk);
+    if (p)
+        service_audio(smk, *p);
+    set_eax(c, p && !p->failed && !host_close_requested() &&
+                   host_millis() - p->t0 < smack_due(*p, p->current));
+}
+
+// Sound off stops the channel and drops what it had queued; audio decoded
+// meanwhile is kept, and plays when sound comes back on.
+void SmackSoundOnOff(X86 *c) {
+    set_eax(c, 0);
+    SmackPlayer *p = smacker_for(arg(c, 0));
+    if (!p || !p->audio)
+        return;
+    const bool on = arg(c, 1) != 0;
+    if (!on && !p->paused) {
+        if (p->channel >= 0) {
+            host_audio_stop(p->channel);
+            dx_free_audio_channel(p->channel);
+            p->channel = -1;
+        }
+        p->audio_started = false;
+    }
+    p->paused = !on;
+    set_eax(c, 1);
+}
+
+void SmackClose(X86 *c) {
+    const uint32_t smk = arg(c, 0);
+    if (g_smackers.erase(smk))
+        heap_free(smk);
+    set_eax(c, 0);
+}
 #else
 // A finished record makes a guest continue past cinematics on builds without
 // FFmpeg. It is a successful skip, so GetError remains an empty string.
@@ -882,6 +1330,34 @@ void BinkCopyToBuffer(X86 *c) {
     ret0(c);
 }
 void BinkGoto(X86 *c) {
+    ret0(c);
+}
+// Without a decoder a Smacker film is refused, and the guest skips it.
+void SmackOpen(X86 *c) {
+    ret0(c);
+}
+void SmackToBuffer(X86 *c) {
+    ret0(c);
+}
+void SmackDoFrame(X86 *c) {
+    ret0(c);
+}
+void SmackToBufferRect(X86 *c) {
+    ret0(c);
+}
+void SmackNextFrame(X86 *c) {
+    ret0(c);
+}
+void SmackGoto(X86 *c) {
+    ret0(c);
+}
+void SmackWait(X86 *c) {
+    ret0(c);
+}
+void SmackSoundOnOff(X86 *c) {
+    ret0(c);
+}
+void SmackClose(X86 *c) {
     ret0(c);
 }
 #endif
@@ -1061,13 +1537,17 @@ const ImportShim g_video_shims[] = {
     BINK(ShouldSkip, 4, BinkShouldSkip),
     BINK(Goto, 12, BinkGoto),
     BINK(BufferClose, 4, ret0),
-    SMACK(Open, 12, ret0),
-    SMACK(SoundUseMSS, 4, ret0),
-    SMACK(DoFrame, 4, ret0),
-    SMACK(NextFrame, 4, ret0),
-    SMACK(Wait, 4, ret0),
-    SMACK(ToBuffer, 28, ret0),
-    SMACK(Close, 4, ret0),
+    SMACK(Open, 12, SmackOpen),
+    SMACK(SoundUseDirectSound, 4, ret1),
+    SMACK(SoundUseMSS, 4, ret1),
+    SMACK(DoFrame, 4, SmackDoFrame),
+    SMACK(NextFrame, 4, SmackNextFrame),
+    SMACK(Wait, 4, SmackWait),
+    SMACK(ToBuffer, 28, SmackToBuffer),
+    SMACK(ToBufferRect, 8, SmackToBufferRect),
+    SMACK(Goto, 8, SmackGoto),
+    SMACK(SoundOnOff, 8, SmackSoundOnOff),
+    SMACK(Close, 4, SmackClose),
 };
 
 } // namespace
@@ -1082,6 +1562,12 @@ void bink_shutdown() {
         g_players.erase(it);
         heap_free(rec);
     }
+    while (!g_smackers.empty()) {
+        auto it = g_smackers.begin();
+        uint32_t smk = it->first;
+        g_smackers.erase(it);
+        heap_free(smk);
+    }
 #endif
 #ifndef RECOMP_HAVE_FFMPEG
     for (const auto &[rec, state] : fallback_records)
@@ -1093,6 +1579,7 @@ void bink_shutdown() {
 void bink_reset() {
 #ifdef RECOMP_HAVE_FFMPEG
     g_players.clear();
+    g_smackers.clear();
 #endif
     // mem_init already discarded the old guest heap.
     g_error_string = 0;
