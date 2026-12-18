@@ -434,6 +434,22 @@ void k_GetPrivateProfileIntA(X86 *c) {
     // A missing or empty value gives the default; one that is not a number, 0.
     set_eax(c, value.empty() ? arg(c, 2) : end == value.c_str() ? 0 : (uint32_t)n);
 }
+// GetProfileIntA(section, key, default) and GetProfileStringA(section, key,
+// default, out, size) read WIN.INI. The guest has none, as on a fresh
+// install no program has written to: every lookup answers its default,
+// which is what Director's Iml32.dll asks WIN.INI for at start-up.
+void k_GetProfileIntA(X86 *c) {
+    set_eax(c, arg(c, 2));
+}
+void k_GetProfileStringA(X86 *c) {
+    uint32_t out = arg(c, 3), cap = arg(c, 4);
+    if (!out || cap == 0) {
+        set_eax(c, 0);
+        return;
+    }
+    std::string value = arg(c, 2) ? trim(gm_str(arg(c, 2))) : std::string();
+    set_eax(c, gm_put_str(out, value.c_str(), cap));
+}
 static void write_private_profile_string(X86 *c, bool wide) {
     if (!arg(c, 0)) {
         set_eax(c, !arg(c, 1) && !arg(c, 2));
@@ -1234,6 +1250,8 @@ static const ImportShim g_kernel32_wide[] = {
     {"KERNEL32.dll", "GetPrivateProfileStringA", 6, k_GetPrivateProfileStringA},
     {"KERNEL32.dll", "WritePrivateProfileStringA", 4, k_WritePrivateProfileStringA},
     {"KERNEL32.dll", "GetPrivateProfileIntA", 4, k_GetPrivateProfileIntA},
+    {"KERNEL32.dll", "GetProfileIntA", 3, k_GetProfileIntA},
+    {"KERNEL32.dll", "GetProfileStringA", 5, k_GetProfileStringA},
 
     {"KERNEL32.dll", "CreateFileW", 7, k_CreateFileW},
     {"KERNEL32.dll", "FindFirstFileW", 2, k_FindFirstFileW},

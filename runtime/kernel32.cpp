@@ -6092,6 +6092,9 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "_lcreat", 2, k__lcreat},
     {"KERNEL32.dll", "_lread", 3, k__lread},
     {"KERNEL32.dll", "_lwrite", 3, k__lwrite},
+    // The "huge" forms take a 32-bit count too; in Win32 they are the same calls.
+    {"KERNEL32.dll", "_hread", 3, k__lread},
+    {"KERNEL32.dll", "_hwrite", 3, k__lwrite},
     {"KERNEL32.dll", "_llseek", 3, k__llseek},
     {"KERNEL32.dll", "_lclose", 1, k__lclose},
     {"KERNEL32.dll", "FlushFileBuffers", 1, k_FlushFileBuffers},
