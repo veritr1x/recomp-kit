@@ -18,6 +18,7 @@
 #include "../../runtime/display_seam.h"
 #include "../../runtime/native_seam.h"
 #include "../riff.h"
+#include "../xmidi.h"
 #include "../video_frame.h"
 #include "../mf_media.h"
 #include "../ddraw.h"
@@ -6666,6 +6667,201 @@ static void test_mss32_double_buffer() {
     g_queue_enabled = false;
 }
 
+// A two-sequence XMIDI image as MIDIFORM writes one: FORM XDIR, then CAT XMID.
+static std::vector<uint8_t> xmidi_fixture() {
+    auto chunk = [](const char *id, std::vector<uint8_t> body) {
+        std::vector<uint8_t> out(id, id + 4);
+        uint32_t n = (uint32_t)body.size();
+        for (int i = 3; i >= 0; --i)
+            out.push_back((uint8_t)(n >> (i * 8)));
+        out.insert(out.end(), body.begin(), body.end());
+        if (n & 1)
+            out.push_back(0);
+        return out;
+    };
+    auto form = [&](const char *id, const char *type, std::vector<uint8_t> inner) {
+        std::vector<uint8_t> body(type, type + 4);
+        body.insert(body.end(), inner.begin(), inner.end());
+        return chunk(id, body);
+    };
+    auto cat = [](std::vector<uint8_t> a, const std::vector<uint8_t> &b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+    // Sequence 0: a program change and a 60-tick note at 0; a delay of
+    // 127 + 127 + 2 = 256 ticks; a 128-tick note (a two-byte VLQ duration);
+    // a FOR-loop controller, which is Miles's own and is dropped; 60 ticks
+    // on, a zero-length note; the end of track. TIMB is skipped.
+    std::vector<uint8_t> evnt0 = {0xc0, 5,  0x90, 60,   100,  60,   0x7f, 0x7f, 2,
+                                  0x90, 64, 80,   0x81, 0x00, 0xb0, 116,  1,    60,
+                                  0x90, 60, 100,  0,    0xff, 0x2f, 0};
+    // Sequence 1, channel 2: a sysex, then a note struck again on the tick
+    // the first one ends.
+    std::vector<uint8_t> evnt1 = {0xf0, 3,    0x7e, 0x7f, 0xf7, 0x91, 60,   100, 60,
+                                  60,   0x91, 60,   100,  10,   0xff, 0x2f, 0};
+    auto seq0 = form("FORM", "XMID", cat(chunk("TIMB", {2, 0, 5, 0, 0, 0}), chunk("EVNT", evnt0)));
+    auto seq1 = form("FORM", "XMID", chunk("EVNT", evnt1));
+    return cat(form("FORM", "XDIR", chunk("INFO", {2, 0})), form("CAT ", "XMID", cat(seq0, seq1)));
+}
+
+static void test_xmidi_parse() {
+    std::vector<uint8_t> image = xmidi_fixture();
+    image.push_back(0xee); // whatever follows the image in memory
+    CHECK_EQ(xmidi_image_bytes(image.data(), image.size()), image.size() - 1);
+    image.pop_back();
+    CHECK_EQ(xmidi_image_bytes(image.data(), image.size() - 1), 0u); // CAT runs past the end
+    CHECK_EQ(xmidi_sequence_count(image.data(), image.size()), 2u);
+
+    XmidiSequence seq;
+    CHECK(xmidi_parse(image.data(), image.size(), 0, seq));
+    struct Want {
+        uint32_t tick, message;
+    };
+    const Want want0[] = {{0, 0x05c0},     {0, 0x643c90}, {60, 0x3c80}, {256, 0x504090},
+                          {316, 0x643c90}, {316, 0x3c80}, {384, 0x4080}};
+    CHECK_EQ(seq.events.size(), std::size(want0));
+    for (size_t i = 0; i < std::min(seq.events.size(), std::size(want0)); ++i) {
+        CHECK_EQ(seq.events[i].tick, want0[i].tick);
+        CHECK_EQ(seq.events[i].message, want0[i].message);
+    }
+    CHECK_EQ(seq.ticks, 384u); // the last note-off, past the end of track at 316
+    CHECK_EQ(seq.channels, 1u);
+
+    CHECK(xmidi_parse(image.data(), image.size(), 1, seq));
+    const Want want1[] = {{0, 0}, {0, 0x643c91}, {60, 0x3c81}, {60, 0x643c91}, {70, 0x3c81}};
+    CHECK_EQ(seq.events.size(), std::size(want1));
+    for (size_t i = 0; i < std::min(seq.events.size(), std::size(want1)); ++i) {
+        CHECK_EQ(seq.events[i].tick, want1[i].tick);
+        CHECK_EQ(seq.events[i].message, want1[i].message);
+    }
+    if (!seq.events.empty())
+        CHECK(seq.events[0].sysex == std::vector<uint8_t>({0xf0, 0x7e, 0x7f, 0xf7}));
+    CHECK_EQ(seq.ticks, 70u);
+    CHECK_EQ(seq.channels, 2u);
+
+    CHECK(!xmidi_parse(image.data(), image.size(), 2, seq));
+    CHECK(seq.events.empty());
+    // A lone FORM XMID is sequence 0 of its own image.
+    const size_t lone = 22 + 12; // the XDIR form, then the CAT header
+    const size_t lone_bytes = 8 + (size_t)(image[lone + 4] << 24 | image[lone + 5] << 16 |
+                                           image[lone + 6] << 8 | image[lone + 7]);
+    CHECK_EQ(xmidi_sequence_count(image.data() + lone, lone_bytes), 1u);
+    CHECK(xmidi_parse(image.data() + lone, lone_bytes, 0, seq));
+    CHECK_EQ(seq.ticks, 384u);
+    // A data byte with its top bit set is a malformed EVNT, refused whole.
+    std::vector<uint8_t> broken = image;
+    broken[lone + 12 + 14 + 8 + 1] = 0x85; // the program change's program
+    CHECK(!xmidi_parse(broken.data() + lone, lone_bytes, 0, seq));
+    const uint8_t junk[16] = {'R', 'I', 'F', 'F'};
+    CHECK_EQ(xmidi_image_bytes(junk, sizeof junk), 0u);
+}
+
+// Miles sequences: a game-owned image is read in place, scheduled at 120 Hz on
+// the frame seam, paused and resumed, looped, and scaled by two volumes.
+static void test_mss32_sequences() {
+    cpu_reset();
+    auto f = [](const char *name, std::initializer_list<uint32_t> args) {
+        return call_shim(tramp("mss32.dll", name), args);
+    };
+    auto sent = [](uint32_t msg) {
+        return (uint32_t)std::count(g_midi_messages.begin(), g_midi_messages.end(), msg);
+    };
+    const uint32_t PLAYING = 4, DONE = 2, STOPPED = 8, FREE = 1;
+    std::vector<uint8_t> image = xmidi_fixture();
+    uint32_t img = sc(0x400);
+    memcpy(g_mem + img, image.data(), image.size());
+    host_set_time_source_pinned(1000, 250); // 30 ticks a step
+
+    uint32_t driver = sc(0x10);
+    wr32(driver, 0);
+    g_midi_available = true;
+    CHECK_EQ(f("_AIL_midiOutOpen@12", {driver, 0, 0xffffffffu}), 0u);
+    CHECK(rd32(driver) != 0);
+    uint32_t seq = f("_AIL_allocate_sequence_handle@4", {rd32(driver)});
+    CHECK(seq != 0);
+    CHECK_EQ(f("_AIL_init_sequence@12", {seq, img, 5}), 0u);     // no such sequence
+    CHECK_EQ(f("_AIL_init_sequence@12", {seq, img + 4, 0}), 0u); // not an image
+    CHECK_EQ(f("_AIL_init_sequence@12", {seq, img, 1}), 1u);
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), DONE);
+
+    // Start: channel 2's volume at the MIDI default, then the first note.
+    g_midi_messages.clear();
+    f("_AIL_start_sequence@4", {seq});
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), PLAYING);
+    CHECK_EQ(sent(0x6407b1), 1);
+    CHECK_EQ(sent(0x643c91), 1);
+    host_pinned_clock_advance(); // tick 30
+    mss32_frame_pump(&g_cpu);
+    CHECK_EQ(sent(0x3c81), 0);
+    host_pinned_clock_advance(); // tick 60: the note ends before it is struck again
+    mss32_frame_pump(&g_cpu);
+    CHECK_EQ(sent(0x3c81), 1);
+    CHECK_EQ(sent(0x643c91), 2);
+    CHECK(g_midi_messages.size() >= 2 && g_midi_messages.end()[-2] == 0x3c81u &&
+          g_midi_messages.back() == 0x643c91u);
+
+    // Master and sequence volume scale the channel's own; both are 0-127.
+    f("_AIL_set_XMIDI_master_volume@8", {rd32(driver), 64});
+    CHECK_EQ(f("_AIL_XMIDI_master_volume@4", {rd32(driver)}), 64u);
+    CHECK_EQ(sent(0x3207b1), 1); // 100 * 64 / 127
+    f("_AIL_set_sequence_volume@12", {seq, 0, 0});
+    CHECK_EQ(sent(0x0007b1), 1);
+    f("_AIL_set_XMIDI_master_volume@8", {rd32(driver), 127});
+    f("_AIL_set_sequence_volume@12", {seq, 127, 0});
+
+    // Stop pauses and releases the held note; the clock does not run on.
+    f("_AIL_stop_sequence@4", {seq});
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), STOPPED);
+    CHECK_EQ(sent(0x3c81), 2);
+    host_pinned_clock_advance();
+    host_pinned_clock_advance();
+    mss32_frame_pump(&g_cpu);
+    CHECK_EQ(sent(0x3c81), 2);
+    f("_AIL_resume_sequence@4", {seq});
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), PLAYING);
+    host_pinned_clock_advance(); // tick 90: past the end at 70
+    mss32_frame_pump(&g_cpu);
+    CHECK_EQ(sent(0x3c81), 2); // its note-off was already sent by the stop
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), DONE);
+
+    // Loop count 0 repeats from the top; 2 plays twice in all.
+    g_midi_messages.clear();
+    f("_AIL_start_sequence@4", {seq});
+    f("_AIL_set_sequence_loop_count@8", {seq, 0});
+    for (int i = 0; i < 12; ++i) {
+        host_pinned_clock_advance();
+        mss32_frame_pump(&g_cpu);
+    }
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), PLAYING);
+    CHECK(sent(0x643c91) >= 8); // 360 ticks: five passes of 70, two notes each
+    f("_AIL_set_sequence_loop_count@8", {seq, 2});
+    for (int i = 0; i < 12; ++i) {
+        host_pinned_clock_advance();
+        mss32_frame_pump(&g_cpu);
+    }
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), DONE);
+    CHECK_EQ(sent(0x643c91), sent(0x3c81)); // nothing left sounding
+
+    // Double tempo plays the 70 ticks in two steps of 60.
+    f("_AIL_set_sequence_loop_count@8", {seq, 1});
+    f("_AIL_start_sequence@4", {seq});
+    f("_AIL_set_sequence_tempo@12", {seq, 200, 0});
+    host_pinned_clock_advance();
+    host_pinned_clock_advance();
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), DONE);
+
+    // End stops it where it is; release frees the handle.
+    f("_AIL_start_sequence@4", {seq});
+    f("_AIL_end_sequence@4", {seq});
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), DONE);
+    CHECK_EQ(sent(0x643c91), sent(0x3c81));
+    f("_AIL_release_sequence_handle@4", {seq});
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), FREE);
+    f("_AIL_shutdown@0", {});
+    host_clear_time_source();
+    g_midi_available = false;
+}
+
 static void test_mss32_arities() {
     cpu_reset();
     struct {
@@ -6718,6 +6914,20 @@ static void test_mss32_arities() {
         {"_AIL_set_3D_position@16", 4},
         {"_AIL_set_3D_orientation@28", 7},
         {"_AIL_3D_update_position@8", 2},
+        {"_AIL_midiOutOpen@12", 3},
+        {"_AIL_set_XMIDI_master_volume@8", 2},
+        {"_AIL_XMIDI_master_volume@4", 1},
+        {"_AIL_allocate_sequence_handle@4", 1},
+        {"_AIL_release_sequence_handle@4", 1},
+        {"_AIL_init_sequence@12", 3},
+        {"_AIL_start_sequence@4", 1},
+        {"_AIL_stop_sequence@4", 1},
+        {"_AIL_resume_sequence@4", 1},
+        {"_AIL_end_sequence@4", 1},
+        {"_AIL_sequence_status@4", 1},
+        {"_AIL_set_sequence_loop_count@8", 2},
+        {"_AIL_set_sequence_tempo@12", 3},
+        {"_AIL_set_sequence_volume@12", 3},
     };
     for (auto &e : expected) {
         uint32_t t = tramp("mss32.dll", e.name);
@@ -13187,6 +13397,8 @@ int main() {
         {"FMOD streams", test_fmod_stream},
         {"Soundlib MIDI", test_soundlib_stub},
         {"Miles arities", test_mss32_arities},
+        {"XMIDI parse", test_xmidi_parse},
+        {"Miles sequences", test_mss32_sequences},
         {"RIFF WAVE", test_riff_parse},
         {"Miles samples", test_mss32_sample},
         {"Legacy audio", test_legacy_audio},
