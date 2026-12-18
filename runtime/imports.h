@@ -100,6 +100,29 @@ void oleaut32_register();
 void misc_dlls_register();
 void comctl32_register();
 void media_foundation_register();
+void quicktime_register();
+// QuickTime's Sound Manager (selectors 0x0025xxxx) plays through the host's
+// audio, which lives with the DirectX shims: they register here. The handler
+// answers a selector it models (setting EAX) and returns false for the rest.
+typedef bool (*QuickTimeSoundHandler)(X86 *c, uint32_t selector);
+void quicktime_set_sound_handler(QuickTimeSoundHandler handler);
+// A film's pictures and sound, decoded on the host (FFmpeg, with the DirectX
+// shims). Without one registered, or for a file it cannot open, a film opens
+// already over, as it always did.
+struct QuickTimeFilmCodec {
+    // A host path; null when the file has nothing this build can decode.
+    void *(*open)(const char *host_path);
+    void (*close)(void *film);
+    // The picture showing `seconds` into the film: top-down 0xFFRRGGBB pixels
+    // that stay valid until the next call. `serial` changes with the picture.
+    bool (*frame)(void *film, double seconds, const uint32_t **argb, int32_t *width,
+                  int32_t *height, uint32_t *serial);
+    // The soundtrack from `seconds` on, at QuickTime's volume (0x100 is full);
+    // stop_sound silences it.
+    void (*play_sound)(void *film, double seconds, int volume);
+    void (*stop_sound)(void *film);
+};
+void quicktime_set_film_codec(const QuickTimeFilmCodec *codec);
 
 // Allocates (or returns the existing) trampoline for dll!name. If a shim was
 // registered under that name its fn/argc win unless a non-null fn is passed

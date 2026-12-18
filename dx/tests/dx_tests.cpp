@@ -25,6 +25,7 @@
 #include "../../runtime/win32.h"
 #include "../../platform/os.h"
 #include "fixtures/tone_mp3.h"
+#include "fixtures/film_mov.h"
 #include "fixtures/quad_shaders.h"
 #include "../d3d11.h"
 #include "guest_abi.h"
@@ -6683,6 +6684,206 @@ static uint32_t build_test_wave() {
     return wav;
 }
 
+// QuickTime's Sound Manager (Director's "QT3Mix" sound device): a channel plays
+// each bufferCmd's samples as 16-bit little-endian PCM, queued behind the
+// last, and a callBackCmd runs the channel's callback once the host has
+// played up to it.
+static int g_snd_callbacks = 0;
+static uint32_t g_snd_param2 = 0;
+// QuickTime films decode on the host: the picture for a time into the film,
+// going back as well as forward, and the soundtrack from a time on.
+static void test_quicktime_film_codec() {
+#ifdef RECOMP_HAVE_FFMPEG
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/recomp-qtfilm-XXXXXX", os_temp_dir());
+    CHECK(os_mkdtemp(dir) == 0);
+    const std::string path = std::string(dir) + "/film.mov";
+    FILE *f = fopen(path.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (!f)
+        return;
+    fwrite(kFilmMov, 1, kFilmMovSize, f);
+    fclose(f);
+    const QuickTimeFilmCodec *codec = qtfilm_codec();
+    void *film = codec->open(path.c_str());
+    CHECK(film != nullptr);
+    if (!film)
+        return;
+    // Red, green and blue a fifth of a second each; the colour at a pixel
+    // after Sorenson's lossy coding.
+    auto colour_at = [&](double t, uint32_t *serial) {
+        const uint32_t *argb = nullptr;
+        int32_t w = 0, h = 0;
+        if (!codec->frame(film, t, &argb, &w, &h, serial) || w != 32 || h != 24)
+            return -1;
+        const uint32_t p = argb[12 * 32 + 16];
+        const int r = int(p >> 16 & 255), g = int(p >> 8 & 255), b = int(p & 255);
+        return r > 150 && g < 80 && b < 80   ? 0
+               : g > 80 && r < 80 && b < 80  ? 1
+               : b > 150 && r < 80 && g < 80 ? 2
+                                             : 3;
+    };
+    uint32_t first = 0, again = 0, later = 0;
+    CHECK_EQ(colour_at(0.0, &first), 0);
+    CHECK_EQ(colour_at(0.05, &again), 0);
+    CHECK_EQ(again, first); // the same picture until the next is due
+    CHECK_EQ(colour_at(0.25, &later), 1);
+    CHECK(later != first);
+    CHECK_EQ(colour_at(0.55, &later), 2);
+    CHECK_EQ(colour_at(0.15, &later), 0); // back: decoded again from the start
+    CHECK_EQ(colour_at(5.0, &later), 2);  // past the end: the last picture stays
+    // The soundtrack from 0.25 s on: 8 kHz mono, so 2000 frames in.
+    g_plays.clear();
+    g_stops.clear();
+    codec->play_sound(film, 0.25, 0x100);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (g_plays.size() == 1) {
+        CHECK_EQ(g_plays[0].rate, 8000);
+        CHECK_EQ(g_plays[0].channels, 1);
+        CHECK_EQ(g_plays[0].bits, 16);
+        CHECK_EQ(g_plays[0].start_offset, 2000u * 2);
+        CHECK(g_plays[0].bytes >= 4700u * 2 && g_plays[0].bytes <= 4800u * 2);
+        CHECK_EQ(g_plays[0].volume, 0);
+        // A tone (lavfi's sine is an eighth of full scale), little-endian on
+        // the host whatever the file's order: smooth, where swapped bytes
+        // would jump about.
+        int peak = 0, step = 0, previous = 0;
+        for (size_t i = 0; i + 1 < g_plays[0].pcm.size(); i += 2) {
+            const int v = int16_t(g_plays[0].pcm[i] | g_plays[0].pcm[i + 1] << 8);
+            peak = std::max(peak, std::abs(v));
+            if (i)
+                step = std::max(step, std::abs(v - previous));
+            previous = v;
+        }
+        CHECK(peak > 3000);
+        CHECK(step < peak / 2);
+    }
+    codec->stop_sound(film);
+    CHECK_EQ(g_stops.size(), 1u);
+    codec->close(film);
+    CHECK(codec->open((std::string(dir) + "/missing.mov").c_str()) == nullptr);
+    remove(path.c_str());
+    os_rmdir(dir);
+#endif
+}
+
+static void test_quicktime_sound_manager() {
+    cpu_reset();
+    g_queue_enabled = true;
+    g_test_audio_pos = 0;
+    g_plays.clear();
+    g_queues.clear();
+    const uint32_t qt = tramp("QuickTime.qts", "theQuickTimeDispatcher");
+    auto sm = [&](uint32_t selector, std::initializer_list<uint32_t> a) {
+        g_cpu.r[R_EAX] = selector;
+        return call_shim(qt, a);
+    };
+    static uint32_t cb = imports_alloc_trampoline(
+        "TEST", "SndCallBack",
+        [](X86 *c) {
+            ++g_snd_callbacks;
+            g_snd_param2 = rd32(arg(c, 1) + 4);
+            set_eax(c, 0);
+        },
+        ARGC_CDECL);
+    gm_zero(sc(0), 4);
+    CHECK_EQ(sm(0x00250006, {sc(0), 5, 0xc0, cb}), 0u); // SndNewChannel
+    const uint32_t chan = rd32(sc(0));
+    CHECK(chan != 0);
+    // An ExtSoundHeader: four stereo frames of big-endian 16-bit at 22050 Hz.
+    const uint32_t ext = sc(0x100), samples = sc(0x200), cmd = sc(0x300);
+    gm_zero(ext, 64);
+    wr32(ext, samples);
+    wr32(ext + 4, 2);
+    wr32(ext + 8, 22050u << 16);
+    wr8(ext + 20, 0xff);
+    wr32(ext + 22, 4);
+    wr16(ext + 48, 16);
+    // The samples are the machine's own: little-endian, as Director's QT3Mix
+    // writes its mix (Physicus's Maschine.aif, read big-endian, crackled).
+    static const int16_t wave[8] = {1000, -1000, 2000, -2000, 12345, -12345, 32767, -32768};
+    for (uint32_t i = 0; i < 8; ++i)
+        wr16(samples + 2 * i, uint16_t(wave[i]));
+    auto command = [&](uint16_t what, uint16_t p1, uint32_t p2, bool immediate = false) {
+        wr16(cmd, what);
+        wr16(cmd + 2, p1);
+        wr32(cmd + 4, p2);
+        return immediate ? sm(0x00250005, {chan, cmd}) : sm(0x00250004, {chan, cmd, 0});
+    };
+    CHECK_EQ(command(81, 0, ext), 0u); // bufferCmd
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty()) {
+        CHECK_EQ(g_plays.back().rate, 22050);
+        CHECK_EQ(g_plays.back().channels, 2);
+        CHECK_EQ(g_plays.back().bits, 16);
+        CHECK_EQ(g_plays.back().bytes, 16u);
+        bool same = g_plays.back().pcm.size() == 16;
+        for (uint32_t i = 0; same && i < 8; ++i)
+            same =
+                int16_t(g_plays.back().pcm[2 * i] | g_plays.back().pcm[2 * i + 1] << 8) == wave[i];
+        CHECK(same); // the same sample values, not byte-swapped
+    }
+    g_snd_callbacks = 0;
+    CHECK_EQ(command(13, 7, 0x99), 0u); // callBackCmd
+    CHECK_EQ(command(81, 0, ext), 0u);  // queued behind the first
+    CHECK_EQ(g_queues.size(), 1u);
+    qtsound_frame_pump(&g_cpu);
+    CHECK_EQ(g_snd_callbacks, 0); // nothing played yet
+    const uint32_t status = sc(0x400);
+    CHECK_EQ(sm(0x0025000f, {chan, 24, status}), 0u); // SndChannelStatus
+    CHECK_EQ(rd8(status + 12), 1u);                   // scChannelBusy
+    g_stream_played = 16;                             // the first buffer has played
+    qtsound_frame_pump(&g_cpu);
+    CHECK_EQ(g_snd_callbacks, 1);
+    CHECK_EQ(g_snd_param2, 0x99u);
+    qtsound_frame_pump(&g_cpu);
+    CHECK_EQ(g_snd_callbacks, 1); // once
+    // volumeCmd at half: about -6 dB.
+    CHECK_EQ(command(46, 0, 0x00800080, true), 0u);
+    // A compressed header saying 'twos' is big-endian: 0x1234 reads as 0x1234.
+    const uint32_t cmp = sc(0x600), cmp_samples = sc(0x680);
+    gm_zero(cmp, 64);
+    wr32(cmp, cmp_samples);
+    wr32(cmp + 4, 2);
+    wr32(cmp + 8, 22050u << 16);
+    wr8(cmp + 20, 0xfe);
+    wr32(cmp + 22, 1);
+    for (int i = 0; i < 4; ++i)
+        wr8(cmp + 40 + i, uint8_t("twos"[i]));
+    wr16(cmp + 62, 16);
+    wr8(cmp_samples, 0x12);
+    wr8(cmp_samples + 1, 0x34);
+    wr8(cmp_samples + 2, 0xff);
+    wr8(cmp_samples + 3, 0xfe);
+    const size_t plays_before = g_plays.size(), queues_before = g_queues.size();
+    CHECK_EQ(command(81, 0, cmp), 0u);
+    const std::vector<uint8_t> *got = g_plays.size() > plays_before     ? &g_plays.back().pcm
+                                      : g_queues.size() > queues_before ? &g_queues.back().pcm
+                                                                        : nullptr;
+    CHECK(got && got->size() == 4 && int16_t((*got)[0] | (*got)[1] << 8) == 0x1234 &&
+          int16_t((*got)[2] | (*got)[3] << 8) == int16_t(0xfffe));
+    // A standard header (8-bit unsigned mono) is another format: a new play.
+    const uint32_t std_header = sc(0x500);
+    gm_zero(std_header, 24);
+    wr32(std_header + 4, 2);
+    wr32(std_header + 8, 11025u << 16);
+    wr8(std_header + 22, 0x80);
+    wr8(std_header + 23, 0xff);
+    CHECK_EQ(command(81, 0, std_header), 0u);
+    CHECK(g_plays.size() >= 2u);
+    if (g_plays.size() >= 2) {
+        CHECK_EQ(g_plays.back().channels, 1);
+        CHECK_EQ(g_plays.back().rate, 11025);
+        CHECK(g_plays.back().pcm.size() == 4 && g_plays.back().pcm[0] == 0 &&
+              g_plays.back().pcm[1] == 0 && g_plays.back().pcm[3] == 0x7f);
+    }
+    wr8(std_header + 20, 0x42);                           // no such encoding
+    CHECK_EQ(command(81, 0, std_header), uint32_t(-206)); // badFormat
+    CHECK_EQ(sm(0x00250007, {chan, 1}), 0u);              // SndDisposeChannel
+    CHECK_EQ(command(81, 0, ext), uint32_t(-205));        // badChannel
+    g_queue_enabled = false;
+}
+
 // FMOD's exported suffixes are the stdcall stack contract, independent of
 // the host channel ids shared with the other sound libraries.
 static void test_fmod() {
@@ -7273,6 +7474,244 @@ static void test_bink_smack_stubs() {
     CHECK_EQ(call_shim(tramp("smackw32.dll", "_SmackOpen@12"), {0, 0, 0}), 0u);
     CHECK_EQ(imports_argc(tramp("binkw32.dll", "_BinkCopyToBuffer@28")), 7u);
     CHECK_EQ(imports_argc(tramp("smackw32.dll", "_SmackToBuffer@28")), 7u);
+}
+
+// A hand-built 16x16 Smacker file of three frames, one second each. FFmpeg
+// cannot encode Smacker, so the bitstream is the smallest the decoder takes:
+// three absent trees and a type tree of one leaf that fills every block with
+// palette index 1. Each frame's picture is therefore its palette's entry 1:
+// red in frame 0, unchanged in frame 1, yellow in frame 2. Every frame also
+// carries eight samples of mono 16-bit PCM, 1000 times its frame number + 1.
+static std::vector<uint8_t> build_test_smacker() {
+    std::vector<uint8_t> trees;
+    uint32_t bit = 0;
+    auto put = [&](uint32_t value, int bits) {
+        for (int i = 0; i < bits; ++i, ++bit) {
+            if (bit / 8 >= trees.size())
+                trees.push_back(0);
+            trees[bit / 8] |= uint8_t(((value >> i) & 1) << (bit % 8));
+        }
+    };
+    put(0, 3);                 // no MMAP, MCLR or FULL tree
+    put(1, 1);                 // a TYPE tree
+    put(0b0'11111111'0'1, 11); // low byte: one leaf, 0xff (a fill run of 2048 blocks)
+    put(0b0'00000001'0'1, 11); // high byte: one leaf, 0x01 (palette index 1)
+    put(0, 48);                // escapes, none of them the leaf's value
+    put(0b10, 2);              // the leaf, then the end bit
+    trees.resize(12);
+    auto palette = [](uint8_t r, uint8_t g, uint8_t b) {
+        // Entry 0 black, entry 1 the colour, then skip 254 entries; padded to
+        // whole words, the first byte counting them.
+        return std::vector<uint8_t>{3, 0, 0, 0, r, g, b, 0xfe, 0xfe, 0, 0, 0};
+    };
+    std::vector<std::vector<uint8_t>> frames;
+    const std::vector<uint8_t> palettes[] = {palette(63, 0, 0), {}, palette(63, 63, 0)};
+    for (int frame = 0; frame < 3; ++frame) {
+        std::vector<uint8_t> data = palettes[frame];
+        const uint8_t audio[] = {20, 0, 0, 0};
+        data.insert(data.end(), audio, audio + 4);
+        for (int i = 0; i < 8; ++i) {
+            const uint16_t sample = uint16_t(1000 * (frame + 1));
+            data.push_back(uint8_t(sample));
+            data.push_back(uint8_t(sample >> 8));
+        }
+        data.insert(data.end(), 4, 0); // the video bits: nothing to read
+        frames.push_back(data);
+    }
+    std::vector<uint8_t> file;
+    auto u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i)
+            file.push_back(uint8_t(v >> (i * 8)));
+    };
+    file.insert(file.end(), {'S', 'M', 'K', '2'});
+    u32(16);   // width
+    u32(16);   // height
+    u32(3);    // frames
+    u32(1000); // milliseconds per frame
+    u32(0);    // no ring frame, no Y scaling
+    u32(16);   // the largest audio chunk of track 1
+    for (int i = 1; i < 7; ++i)
+        u32(0);
+    u32(uint32_t(trees.size()));
+    u32(0); // MMAP, MCLR and FULL tree sizes
+    u32(0);
+    u32(0);
+    u32(4);                  // TYPE tree size
+    u32(0x60000000 | 22050); // track 1: present, 16-bit, mono, uncompressed
+    for (int i = 1; i < 7; ++i)
+        u32(0);
+    u32(0);
+    for (size_t i = 0; i < frames.size(); ++i)
+        u32(uint32_t(frames[i].size()) | (i == 0 ? 1 : 0));
+    file.insert(file.end(), {3, 2, 3}); // frame flags: palette (1), track 1 (2)
+    file.insert(file.end(), trees.begin(), trees.end());
+    for (const auto &frame : frames)
+        file.insert(file.end(), frame.begin(), frame.end());
+    return file;
+}
+
+// A film inside a container, opened from a guest file handle positioned at
+// it the way Gruntz opens its .FEC archive.
+static void test_smack_play() {
+    cpu_reset();
+#ifdef RECOMP_HAVE_FFMPEG
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/recomp-smack-XXXXXX", os_temp_dir());
+    CHECK(os_mkdtemp(dir) == 0);
+    const std::string file = std::string(dir) + "/FILMS.FEC";
+    const std::vector<uint8_t> smacker = build_test_smacker();
+    FILE *f = fopen(file.c_str(), "wb");
+    CHECK(f != nullptr);
+    if (!f)
+        return;
+    const uint8_t container[16] = {'F', 'E', 'C', 1};
+    CHECK_EQ(fwrite(container, 1, sizeof container, f), sizeof container);
+    CHECK_EQ(fwrite(smacker.data(), 1, smacker.size(), f), smacker.size());
+    CHECK_EQ(fclose(f), 0);
+    std::string previous_dir = win32_game_dir();
+    win32_init(dir);
+    g_plays.clear();
+    g_queues.clear();
+    g_stops.clear();
+    g_queue_enabled = true;
+    g_queued_bytes = 0;
+    g_test_audio_pos = 0;
+    g_ch_streaming = false;
+
+    uint32_t name = sc(0x100);
+    gm_put_str(name, "C:\\films.fec", 0x100);
+    const uint32_t handle =
+        call_shim(tramp("KERNEL32.dll", "CreateFileA"), {name, 0x80000000, 1, 0, 3, 0, 0});
+    CHECK(handle != 0 && handle != 0xffffffffu);
+    const uint32_t seek = tramp("KERNEL32.dll", "SetFilePointer");
+    CHECK_EQ(call_shim(seek, {handle, 16, 0, 0}), 16u);
+    auto smack = [](const char *name) { return tramp("smackw32.dll", name); };
+    CHECK_EQ(call_shim(smack("_SmackSoundUseDirectSound@4"), {0}), 1u);
+    const uint32_t smk = call_shim(smack("_SmackOpen@12"), {handle, 0xff000, 0xffffffff});
+    CHECK(smk != 0);
+    if (!smk) {
+        g_queue_enabled = false;
+        win32_init(previous_dir);
+        return;
+    }
+    // The decoder reads through its own descriptor.
+    CHECK_EQ(call_shim(seek, {handle, 0, 0, 1}), 16u);
+    CHECK_EQ(memcmp(g_mem + smk, "SMK2", 4), 0);
+    CHECK_EQ(rd32(smk + 4), 16u);
+    CHECK_EQ(rd32(smk + 8), 16u);
+    CHECK_EQ(rd32(smk + 0xc), 3u);
+    CHECK_EQ(rd32(smk + 0x10), 1000u);
+    CHECK_EQ(rd32(smk + 0x48), 0x60000000u | 22050);
+    CHECK_EQ(rd32(smk + 0x390), 0xff000u);
+    // Frame 0 is read at open, so its palette is there before DoFrame.
+    CHECK_EQ(rd32(smk + 0x374), 0u);
+    CHECK_EQ(rd32(smk + 0x68), 1u);
+    CHECK_EQ(rd8(smk + 0x6c + 3), 255u);
+    CHECK_EQ(rd8(smk + 0x6c + 4), 0u);
+    CHECK_EQ(rd8(smk + 0x6c + 5), 0u);
+    CHECK(g_plays.empty());
+
+    const uint32_t pitch = 40, dest = heap_alloc(pitch * 32, true, 16);
+    CHECK(dest != 0);
+    memset(g_mem + dest, 0xa5, pitch * 32);
+    call_shim(smack("_SmackToBuffer@28"), {smk, 0, 0, pitch, 16, dest, 0});
+    call_shim(smack("_SmackDoFrame@4"), {smk});
+    bool indices = true;
+    for (uint32_t y = 0; y < 16; ++y)
+        for (uint32_t x = 0; x < 16; ++x)
+            indices &= rd8(dest + y * pitch + x) == 1;
+    CHECK(indices);
+    CHECK_EQ(rd8(dest + 16), 0xa5u); // the pitch is wider than the film
+    CHECK_EQ(call_shim(smack("_SmackToBufferRect@8"), {smk, 0}), 1u);
+    CHECK_EQ(rd32(smk + 0x380), 0u);
+    CHECK_EQ(rd32(smk + 0x384), 0u);
+    CHECK_EQ(rd32(smk + 0x388), 16u);
+    CHECK_EQ(rd32(smk + 0x38c), 16u);
+    CHECK_EQ(call_shim(smack("_SmackToBufferRect@8"), {smk, 0}), 0u);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty()) {
+        CHECK_EQ(g_plays[0].bits, 16);
+        CHECK_EQ(g_plays[0].channels, 1);
+        CHECK_EQ(g_plays[0].rate, 22050);
+        CHECK(g_plays[0].pcm.size() >= 2);
+        if (g_plays[0].pcm.size() >= 2)
+            CHECK_EQ(g_plays[0].pcm[0] | g_plays[0].pcm[1] << 8, 1000);
+    }
+    CHECK_EQ(call_shim(smack("_SmackWait@4"), {smk}), 0u); // frame 0 is due at once
+
+    call_shim(smack("_SmackNextFrame@4"), {smk});
+    CHECK_EQ(rd32(smk + 0x374), 1u);
+    CHECK_EQ(rd32(smk + 0x68), 0u);                        // frame 1 keeps the palette
+    CHECK_EQ(call_shim(smack("_SmackWait@4"), {smk}), 1u); // a second away
+
+    call_shim(smack("_SmackNextFrame@4"), {smk});
+    CHECK_EQ(rd32(smk + 0x374), 2u);
+    CHECK_EQ(rd32(smk + 0x68), 1u);
+    CHECK_EQ(rd8(smk + 0x6c + 4), 255u);
+    call_shim(smack("_SmackToBuffer@28"), {smk, 0, 0, pitch, 16, dest, 0xc0000000});
+    call_shim(smack("_SmackDoFrame@4"), {smk});
+    CHECK_EQ(rd16(dest), 0xffe0u);
+    CHECK_EQ(rd16(dest + 15 * pitch + 30), 0xffe0u);
+    call_shim(smack("_SmackToBuffer@28"), {smk, 2, 0, pitch, 16, dest, 0x80000000});
+    call_shim(smack("_SmackDoFrame@4"), {smk});
+    CHECK_EQ(rd16(dest + 4), 0x7fe0u);
+
+    // Past the last frame the film wraps to its first; Goto rewinds too.
+    call_shim(smack("_SmackNextFrame@4"), {smk});
+    CHECK_EQ(rd32(smk + 0x374), 0u);
+    CHECK_EQ(rd32(smk + 0x68), 1u);
+    CHECK_EQ(rd8(smk + 0x6c + 4), 0u);
+    const size_t stops = g_stops.size();
+    call_shim(smack("_SmackSoundOnOff@8"), {smk, 0});
+    CHECK_EQ(g_stops.size(), stops + 1);
+    call_shim(smack("_SmackGoto@8"), {smk, 1});
+    CHECK_EQ(rd32(smk + 0x374), 1u);
+    CHECK_EQ(rd8(smk + 0x6c + 3), 255u);
+    CHECK_EQ(call_shim(smack("_SmackWait@4"), {smk}), 0u); // Goto restarts the clock there
+    size_t plays = g_plays.size();
+    call_shim(smack("_SmackDoFrame@4"), {smk});
+    CHECK_EQ(g_plays.size(), plays); // still off
+    call_shim(smack("_SmackSoundOnOff@8"), {smk, 1});
+    call_shim(smack("_SmackDoFrame@4"), {smk});
+    CHECK_EQ(g_plays.size(), plays + 1);
+
+    // A destination too small for the frame ends the film rather than write.
+    memset(g_mem + dest, 0xa5, pitch * 32);
+    call_shim(smack("_SmackToBuffer@28"), {smk, 0, 0, pitch, 15, dest, 0});
+    call_shim(smack("_SmackDoFrame@4"), {smk});
+    CHECK_EQ(rd8(dest), 0xa5u);
+    CHECK_EQ(rd32(smk + 0x374), 2u);
+    call_shim(smack("_SmackClose@4"), {smk});
+    CHECK(!heap_owns(smk));
+
+    // Interlacing doubles the height and leaves every second row alone; in a
+    // bottom-up buffer the film's first row is the buffer's last.
+    CHECK_EQ(call_shim(seek, {handle, 16, 0, 0}), 16u);
+    const uint32_t tall = call_shim(smack("_SmackOpen@12"), {handle, 0x1ff000, 0xffffffff});
+    CHECK(tall != 0);
+    if (tall) {
+        CHECK_EQ(rd32(tall + 8), 32u);
+        memset(g_mem + dest, 0xa5, pitch * 32);
+        call_shim(smack("_SmackToBuffer@28"), {tall, 0, 0, pitch, 32, dest, 1});
+        call_shim(smack("_SmackDoFrame@4"), {tall});
+        CHECK_EQ(rd8(dest), 0xa5u);
+        CHECK_EQ(rd8(dest + pitch), 1u);
+        CHECK_EQ(rd8(dest + 31 * pitch), 1u);
+        call_shim(smack("_SmackClose@4"), {tall});
+    }
+    CHECK_EQ(call_shim(tramp("KERNEL32.dll", "CloseHandle"), {handle}), 1u);
+    heap_free(dest);
+
+    // A file that is not a Smacker film is refused by name as well.
+    gm_put_str(name, "C:\\films.fec", 0x100);
+    CHECK_EQ(call_shim(smack("_SmackOpen@12"), {name, 0xfe000, 0xffffffff}), 0u);
+    g_queue_enabled = false;
+    win32_init(previous_dir);
+    CHECK_EQ(remove(file.c_str()), 0);
+    CHECK_EQ(os_rmdir(dir), 0);
+#else
+    CHECK_EQ(call_shim(tramp("smackw32.dll", "_SmackOpen@12"), {0, 0xfe000, 0}), 0u);
+#endif
 }
 
 static void test_bink_entry_points_resolve() {
@@ -12847,6 +13286,159 @@ static void test_avi_asset(const char *path) {
     heap_free(output);
 }
 
+// Unsigned 8-bit PCM, the soundtrack format of 1990s AVI and WAV files,
+// decodes to centred signed samples rather than to silence.
+static void test_media_u8_wav() {
+#ifdef RECOMP_HAVE_FFMPEG
+    const char *path = "build/recomp/u8-test.wav";
+    const uint8_t pcm[] = {128, 255, 0, 192, 64, 128, 128, 128};
+    std::vector<uint8_t> f;
+    auto put32 = [&](uint32_t v) {
+        for (int k = 0; k < 4; ++k)
+            f.push_back(uint8_t(v >> (8 * k)));
+    };
+    auto put16 = [&](uint16_t v) {
+        f.push_back(uint8_t(v));
+        f.push_back(uint8_t(v >> 8));
+    };
+    f.insert(f.end(), {'R', 'I', 'F', 'F'});
+    put32(36 + sizeof pcm);
+    f.insert(f.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+    put32(16);
+    put16(1);    // PCM
+    put16(1);    // mono
+    put32(8000); // Hz
+    put32(8000);
+    put16(1);
+    put16(8);
+    f.insert(f.end(), {'d', 'a', 't', 'a'});
+    put32(sizeof pcm);
+    f.insert(f.end(), pcm, pcm + sizeof pcm);
+    FILE *out = fopen(path, "wb");
+    CHECK(out != nullptr);
+    if (!out)
+        return;
+    fwrite(f.data(), 1, f.size(), out);
+    fclose(out);
+    mf::Media media;
+    CHECK(media.open(path));
+    CHECK(media.has_audio());
+    media.fill_audio(64);
+    auto got = media.take_audio();
+    CHECK(got.size() >= 4);
+    if (got.size() >= 4) {
+        CHECK_EQ(got[0], 0);
+        CHECK(got[1] > 32000);
+        CHECK(got[2] < -32000);
+        CHECK(got[3] > 16000 && got[3] < 16500);
+    }
+    remove(path);
+#endif
+}
+
+// MCI digital video: the paths a game takes before and around a film.
+static void test_mci_device() {
+    cpu_reset();
+    uint32_t send = tramp("WINMM.dll", "mciSendCommandA"),
+             getid = tramp("WINMM.dll", "mciGetDeviceIDA");
+    uint32_t p = sc(0x100);
+    gm_zero(p, 32);
+    // MCI_OPEN with MCI_OPEN_TYPE alone loads the driver and names a device.
+    CHECK_EQ(call_shim(send, {0, 0x803, 0x2000, p}), 0u);
+    CHECK(rd32(p + 4) != 0);
+    gm_put_str(sc(0x200), "avivideo", 32);
+    CHECK_EQ(call_shim(getid, {sc(0x200)}), 0u); // no film open
+    // A film that is not there is MCIERR_FILE_NOT_FOUND.
+    gm_zero(p, 32);
+    gm_put_str(sc(0x240), "video\\no-such-film.avi", 64);
+    wr32(p + 12, sc(0x240));
+    CHECK_EQ(call_shim(send, {0, 0x803, 0x30200, p}), 275u);
+    // Commands to a device that is not open are MCIERR_INVALID_DEVICE_ID; a close is harmless.
+    CHECK_EQ(call_shim(send, {1, 0x806, 1, p}), 257u);
+    CHECK_EQ(call_shim(send, {1, 0x804, 0, p}), 0u);
+
+    // A film that is there but cannot be decoded opens and, once played, is
+    // over at once: a game waiting for its end moves on.
+    std::string previous_dir = win32_game_dir();
+    char cwd[4096] = ".";
+    os_getcwd(cwd, sizeof cwd);
+    std::string dir = std::string(cwd) + "/build";
+    win32_init(dir);
+    std::string host = dir + "/undecodable-film.avi";
+    if (FILE *f = fopen(host.c_str(), "wb")) {
+        fputs("not a film", f);
+        fclose(f);
+    }
+    gm_zero(p, 32);
+    gm_put_str(sc(0x240), "undecodable-film.avi", 64);
+    wr32(p + 12, sc(0x240));
+    CHECK_EQ(call_shim(send, {0, 0x803, 0x30200, p}), 0u);
+    uint32_t device = rd32(p + 4);
+    uint32_t status = sc(0x300);
+    gm_zero(status, 16);
+    wr32(status + 8, 4); // MCI_STATUS_MODE
+    CHECK_EQ(call_shim(send, {device, 0x814, 0x100, status}), 0u);
+    CHECK_EQ(rd32(status + 4), 525u);                     // opened, never played: MCI_MODE_STOP
+    CHECK_EQ(call_shim(send, {device, 0x806, 0, p}), 0u); // MCI_PLAY
+    X86 cpu{};
+    mci_frame_pump(&cpu);
+    CHECK_EQ(call_shim(send, {device, 0x814, 0x100, status}), 0u);
+    CHECK_EQ(rd32(status + 4), 525u); // MCI_MODE_STOP
+    CHECK_EQ(call_shim(send, {device, 0x804, 0, p}), 0u);
+    remove(host.c_str());
+    win32_init(previous_dir);
+}
+
+// Optional film probe: a generated film (CI makes an MPEG-1 program stream
+// and a Cinepak AVI with ffmpeg) decodes to frames of its own size, with a
+// picture in them and audio beside, through the decoder the MCI and
+// DirectShow film paths share.
+static void test_film_asset(const char *path) {
+    mf::Media media;
+    std::string why;
+    bool opened = media.open(path, &why);
+    CHECK(opened);
+    if (!opened) {
+        printf("Film open failed: %s\n", why.c_str());
+        return;
+    }
+    CHECK(media.has_video());
+    CHECK(media.width() > 0 && media.height() > 0);
+    mf::VideoFrame frame;
+    int frames = 0;
+    bool picture = false;
+    while (frames < 5 && media.next_video(&frame)) {
+        ++frames;
+        CHECK_EQ(frame.width, media.width());
+        CHECK_EQ(frame.height, media.height());
+        CHECK_EQ(frame.argb.size(), size_t(frame.width) * size_t(frame.height));
+        for (uint32_t px : frame.argb)
+            if (px & 0xffffffu)
+                picture = true;
+    }
+    CHECK(frames > 0);
+    CHECK(picture);
+    printf("Film decoded: %d frames, %dx%d, audio %s\n", frames, media.width(), media.height(),
+           media.has_audio() ? "yes" : "no");
+}
+
+// MCI cdaudio: the stub game configures no CD tracks, which is a drive with
+// no disc in it. A renamed WinMM (WIN32.dll) reaches the same device.
+static void test_mci_cdaudio_without_tracks() {
+    cpu_reset();
+    uint32_t send = tramp("WIN32.dll", "mciSendCommandA");
+    CHECK(send != 0);
+    uint32_t p = sc(0x100);
+    gm_zero(p, 32);
+    gm_put_str(sc(0x200), "CDAudio", 32);
+    wr32(p + 8, sc(0x200));
+    CHECK_EQ(call_shim(send, {0, 0x803, 0x2002, p}), 276u); // MCIERR_DEVICE_NOT_READY
+    CHECK_EQ(rd32(p + 4), 0u);
+    // Commands to the CD device it never opened are MCIERR_INVALID_DEVICE_ID.
+    CHECK_EQ(call_shim(send, {2, 0x806, 0xd, p}), 257u);
+    CHECK_EQ(call_shim(send, {2, 0x804, 2, p}), 0u);
+}
+
 // Optional audio probe uses the same decoder as file-backed CD music. A
 // generated Ogg tone works in CI; private tracks can be checked locally.
 static void test_audio_asset(const char *path) {
@@ -12902,6 +13494,10 @@ int main() {
 
     if (const char *path = getenv("RECOMP_TEST_AVI")) {
         test_avi_asset(path);
+        return g_failures ? 1 : 0;
+    }
+    if (const char *path = getenv("RECOMP_TEST_FILM")) {
+        test_film_asset(path);
         return g_failures ? 1 : 0;
     }
     if (const char *path = getenv("RECOMP_TEST_AUDIO")) {
@@ -13009,6 +13605,7 @@ int main() {
         {"AVI reader", test_avi_reader},
         {"Miles streams", test_mss32_stream},
         {"Bink/Smacker stubs", test_bink_smack_stubs},
+        {"Smacker play", test_smack_play},
         {"Bink entry points resolve", test_bink_entry_points_resolve},
         {"video frame conversion", test_video_frame_convert},
         {"Bink play", test_bink_play},
@@ -13024,6 +13621,11 @@ int main() {
         {"SetRenderTarget self", test_setrendertarget_same_surface},
         {"FindDevice, literal", test_find_device_literal},
         {"viewport record", test_viewport_record},
+        {"unsigned 8-bit media audio", test_media_u8_wav},
+        {"MCI digital video device", test_mci_device},
+        {"MCI cdaudio without tracks", test_mci_cdaudio_without_tracks},
+        {"QuickTime Sound Manager", test_quicktime_sound_manager},
+        {"QuickTime film decoder", test_quicktime_film_codec},
         {"GetDeviceData stride", test_device_data_stride16},
         {"GetClipStatus canary", test_clipstatus_canary},
         {"overflow rejection", test_overflow_rejection},
