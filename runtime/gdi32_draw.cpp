@@ -556,6 +556,26 @@ void set_region(X86 *c) {
     it->second.spans.clear();
     set_eax(c, 1);
 }
+// OffsetRgn(region, dx, dy): moves the region and its rows; returns its kind
+// as GetRgnBox does (NULLREGION 1, SIMPLEREGION 2, COMPLEXREGION 3).
+void offset_region(X86 *c) {
+    auto it = objects().find(arg(c, 0));
+    if (it == objects().end() || it->second.kind != Object::Region) {
+        set_eax(c, 0);
+        return;
+    }
+    const int32_t dx = si(c, 1), dy = si(c, 2);
+    auto move = [dx, dy](Rect &r) {
+        r.l += dx;
+        r.r += dx;
+        r.t += dy;
+        r.b += dy;
+    };
+    move(it->second.rect);
+    for (Rect &r : it->second.spans)
+        move(r);
+    set_eax(c, !nonempty(it->second.rect) ? 1 : it->second.spans.empty() ? 2 : 3);
+}
 void region_box(X86 *c) {
     auto it = objects().find(arg(c, 0));
     uint32_t p = arg(c, 1);
@@ -569,6 +589,22 @@ void region_box(X86 *c) {
     wr32(p + 8, r.r);
     wr32(p + 12, r.b);
     set_eax(c, nonempty(r) ? 2 : 1);
+}
+// FillRgn(dc, region, brush): the region's rectangle, or its rows, in the
+// brush's colour; fill() keeps to the clip.
+void fill_region(X86 *c) {
+    auto it = objects().find(arg(c, 1));
+    uint32_t color;
+    if (it == objects().end() || it->second.kind != Object::Region ||
+        !brush_color(arg(c, 2), &color)) {
+        set_eax(c, 0);
+        return;
+    }
+    if (it->second.spans.empty())
+        fill(arg(c, 0), it->second.rect, color);
+    for (const Rect &r : it->second.spans)
+        fill(arg(c, 0), r, color);
+    set_eax(c, 1);
 }
 void frame_region(X86 *c) {
     auto it = objects().find(arg(c, 1));
@@ -739,7 +775,9 @@ void register_draw() {
                                        G("SelectClipRgn", 2, select_clip_region),
                                        G("PtVisible", 3, point_visible),
                                        G("GetRgnBox", 2, region_box),
+                                       G("OffsetRgn", 3, offset_region),
                                        G("FrameRgn", 5, frame_region),
+                                       G("FillRgn", 3, fill_region),
                                        G("IntersectClipRect", 5, intersect_clip),
                                        G("ExcludeClipRect", 5, exclude_clip),
                                        G("GetClipBox", 2, get_clip),

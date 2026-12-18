@@ -1279,6 +1279,66 @@ static void test_enum_font_families_a() {
     g_families.clear();
     call_import(&c, "USER32.dll", "ReleaseDC", {hwnd, dc});
 }
+// The ANSI text measures, regions and DC queries Director's Xtras use.
+static void test_director_gdi_calls() {
+    X86 c;
+    loader_init_context(&c);
+    uint32_t s = 0x00360000;
+    uint32_t hwnd = make_test_window(&c, s, 64, 32);
+    uint32_t dc = call_import(&c, "USER32.dll", "GetDC", {hwnd});
+    check(call_import(&c, "USER32.dll", "WindowFromDC", {dc}) == hwnd,
+          "WindowFromDC names the window a DC was taken for");
+    uint32_t mem = call_import(&c, "GDI32.dll", "CreateCompatibleDC", {dc});
+    check(call_import(&c, "USER32.dll", "WindowFromDC", {mem}) == 0, "a memory DC has no window");
+    gm_put_str(s + 0x100, "abcd", 8);
+    call_import(&c, "GDI32.dll", "GetTextExtentPoint32A", {dc, s + 0x100, 4, s + 0x120});
+    const uint32_t width = rd32(s + 0x120);
+    check(width == 32 && rd32(s + 0x124) == 16, "GetTextExtentPoint32A measures the cells (%u)",
+          width);
+    check(call_import(&c, "GDI32.dll", "GetTextExtentExPointA",
+                      {dc, s + 0x100, 4, 20, s + 0x130, s + 0x140, s + 0x150}) == 1 &&
+              rd32(s + 0x130) == 2 && rd32(s + 0x140) == 8 && rd32(s + 0x14c) == 32 &&
+              rd32(s + 0x150) == 32,
+          "GetTextExtentExPointA: fit, prefix widths and extent");
+    check(call_import(&c, "GDI32.dll", "GetCharABCWidthsFloatA", {dc, 'a', 'b', s + 0x160}) == 1,
+          "GetCharABCWidthsFloatA");
+    float b;
+    memcpy(&b, g_mem + s + 0x164, 4);
+    check(b == 8.0f && rd32(s + 0x160) == 0, "ABC widths: no overhang, the advance between");
+    call_import(&c, "GDI32.dll", "SetBkColor", {dc, 0x00123456});
+    check(call_import(&c, "GDI32.dll", "GetBkColor", {dc}) == 0x00123456, "GetBkColor");
+    check(call_import(&c, "GDI32.dll", "GetMapMode", {dc}) == 1, "GetMapMode is MM_TEXT");
+    uint32_t region = call_import(&c, "GDI32.dll", "CreateRectRgn", {0, 0, 4, 4});
+    check(call_import(&c, "GDI32.dll", "OffsetRgn", {region, 10, 5}) == 2, "OffsetRgn");
+    call_import(&c, "GDI32.dll", "GetRgnBox", {region, s + 0x170});
+    check(rd32(s + 0x170) == 10 && rd32(s + 0x174) == 5 && rd32(s + 0x178) == 14 &&
+              rd32(s + 0x17c) == 9,
+          "the region moved");
+    uint32_t brush = call_import(&c, "GDI32.dll", "CreateSolidBrush", {0x000000ff});
+    check(call_import(&c, "GDI32.dll", "FillRgn", {dc, region, brush}) == 1 &&
+              call_import(&c, "GDI32.dll", "GetPixel", {dc, 12, 6}) == 0x000000ff &&
+              call_import(&c, "GDI32.dll", "GetPixel", {dc, 2, 2}) != 0x000000ff,
+          "FillRgn fills the region only");
+    memset(g_mem + s + 0x180, 0, 24);
+    wr32(s + 0x184, 8);
+    wr32(s + 0x188, 2);
+    wr32(s + 0x18c, 2);
+    wr16(s + 0x190, 1);
+    wr16(s + 0x192, 1);
+    uint32_t bitmap = call_import(&c, "GDI32.dll", "CreateBitmapIndirect", {s + 0x180});
+    check(bitmap != 0 && call_import(&c, "GDI32.dll", "GetObjectA", {bitmap, 24, s + 0x1a0}) &&
+              rd32(s + 0x1a4) == 8 && rd32(s + 0x1a8) == 2,
+          "CreateBitmapIndirect is CreateBitmap with the record's fields");
+    wr32(s + 0x200, 72);
+    check(call_import(&c, "USER32.dll", "GetMonitorInfoA", {1, s + 0x200}) == 1 &&
+              gm_str(s + 0x228) == "\\\\.\\DISPLAY1" && rd32(s + 0x224) == 1,
+          "GetMonitorInfoA fills MONITORINFOEXA");
+    call_import(&c, "GDI32.dll", "DeleteObject", {bitmap});
+    call_import(&c, "GDI32.dll", "DeleteObject", {brush});
+    call_import(&c, "GDI32.dll", "DeleteObject", {region});
+    call_import(&c, "GDI32.dll", "DeleteDC", {mem});
+    call_import(&c, "USER32.dll", "ReleaseDC", {hwnd, dc});
+}
 static void test_windows_face_substitute() {
     X86 c;
     loader_init_context(&c);
@@ -1332,6 +1392,7 @@ int main(int argc, char **argv) {
         test_memory_truetype_font();
         test_windows_face_substitute();
         test_enum_font_families_a();
+        test_director_gdi_calls();
         test_window_surface_and_blits(argc < 2 || strcmp(argv[1], "draw") != 0);
     }
     printf("%d checks, %d failures\n", g_checks, g_failures);

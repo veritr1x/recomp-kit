@@ -516,6 +516,11 @@ void next_char(X86 *c) {
     uint32_t p = arg(c, 0);
     set_eax(c, p && rd16(p) ? p + 2 : p);
 }
+// CharNextA: the next byte; the kit's code page has no lead bytes.
+void next_char_a(X86 *c) {
+    uint32_t p = arg(c, 0);
+    set_eax(c, p && rd8(p) ? p + 1 : p);
+}
 void map_key(X86 *c) {
     // Set 1 scan codes for the US layout used by the host input gate.
     static const uint8_t letters[26] = {30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
@@ -637,6 +642,39 @@ void enum_devices(X86 *c) {
     wr32(p + 324, 5);
     set_eax(c, 1);
 }
+// EnumDisplayDevicesA: the one display, as DISPLAY_DEVICEA (424 bytes).
+void enum_devices_a(X86 *c) {
+    uint32_t p = arg(c, 2);
+    if (arg(c, 1) || !p || !gm_valid(p, 424) || rd32(p) < 424) {
+        set_eax(c, 0);
+        return;
+    }
+    memset(g_mem + p + 4, 0, 420);
+    gm_put_str(p + 4, "\\\\.\\DISPLAY1", 32);
+    gm_put_str(p + 36, "Runtime display", 128);
+    wr32(p + 164, 5); // attached to the desktop, primary
+    set_eax(c, 1);
+}
+// ChangeDisplaySettingsExA(device, mode, hwnd, flags, param): as the A form.
+void change_settings_ex_a(X86 *c) {
+    set_eax(c, 0);
+}
+// GetMonitorInfoA: MONITORINFO, or MONITORINFOEXA with its ANSI device name.
+// Director looks for the whole multi-monitor API before trusting any of it,
+// and without it falls back on monitor emulation that needs a window per DC.
+void monitor_info_a(X86 *c) {
+    uint32_t p = arg(c, 1);
+    if (arg(c, 0) != 1 || !p || !gm_valid(p, 40) || rd32(p) < 40) {
+        set_eax(c, 0);
+        return;
+    }
+    display_rect(p + 4);
+    display_rect(p + 20);
+    wr32(p + 36, 1);
+    if (rd32(p) >= 72 && gm_valid(p, 72))
+        gm_put_str(p + 40, "\\\\.\\DISPLAY1", 32);
+    set_eax(c, 1);
+}
 void monitor_info(X86 *c) {
     uint32_t p = arg(c, 1);
     if (arg(c, 0) != 1 || !p || !gm_valid(p, 40) || rd32(p) < 40) {
@@ -696,6 +734,7 @@ const ImportShim shims[] = {
     W("CharUpperBuffA", 2, upper_buff_a),
     W("CharLowerBuffA", 2, lower_buff_a),
     W("CharNextW", 1, next_char),
+    W("CharNextA", 1, next_char_a),
     W("MapVirtualKeyW", 2, map_key),
     W("GetKeyNameTextW", 3, key_name),
     W("GetKeyNameTextA", 3, key_name_a),
@@ -706,6 +745,9 @@ const ImportShim shims[] = {
     W("EnumDisplaySettingsA", 3, enum_settings_a),
     W("EnumDisplayDevicesW", 4, enum_devices),
     W("GetMonitorInfoW", 2, monitor_info),
+    W("GetMonitorInfoA", 2, monitor_info_a),
+    W("EnumDisplayDevicesA", 4, enum_devices_a),
+    W("ChangeDisplaySettingsExA", 5, change_settings_ex_a),
     W("IsDialogMessageW", 2, dialog_message),
     W("IsDialogMessageA", 2, dialog_message),
 #undef W

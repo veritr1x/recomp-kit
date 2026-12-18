@@ -470,6 +470,81 @@ void enumerate_families_a(X86 *c) {
     }
     set_eax(c, result);
 }
+// The ANSI measuring calls Director's text Xtras make, on the same pen the
+// wide calls draw with: each Windows-1252 byte is the character it encodes.
+// GetTextExtentPoint32A(dc, text, count, size).
+void extent_a(X86 *c) {
+    const uint32_t text = arg(c, 1), n = arg(c, 2), out = arg(c, 3);
+    if (!dc_of(arg(c, 0)) || !out || !gm_valid(out, 8) || n > 0x100000 ||
+        (n && (!text || !gm_valid(text, n)))) {
+        set_eax(c, 0);
+        return;
+    }
+    const Pen pen = pen_of(arg(c, 0));
+    int64_t width = 0;
+    for (uint32_t i = 0; i < n; ++i)
+        width += pen.advance(cp1252_high(rd8(text + i)));
+    wr32(out, uint32_t(std::min<int64_t>(width, INT_MAX)));
+    wr32(out + 4, uint32_t(pen.height()));
+    set_eax(c, 1);
+}
+// GetTextExtentExPointA(dc, text, count, max, fit, dx, size): the extent, how
+// many characters fit in `max` (when `fit` is asked for) and each prefix's
+// width.
+void extent_ex_a(X86 *c) {
+    const uint32_t text = arg(c, 1), n = arg(c, 2), fit = arg(c, 4), dx = arg(c, 5),
+                   out = arg(c, 6);
+    const int64_t max = int32_t(arg(c, 3));
+    if (!dc_of(arg(c, 0)) || !out || !gm_valid(out, 8) || n > 0x100000 ||
+        (n && (!text || !gm_valid(text, n))) || (fit && !gm_valid(fit, 4)) ||
+        (dx && !gm_valid(dx, n * 4))) {
+        set_eax(c, 0);
+        return;
+    }
+    const Pen pen = pen_of(arg(c, 0));
+    int64_t width = 0;
+    uint32_t fitted = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        width += pen.advance(cp1252_high(rd8(text + i)));
+        if (width <= max)
+            fitted = i + 1;
+        if (dx)
+            wr32(dx + 4 * i, uint32_t(std::min<int64_t>(width, INT_MAX)));
+    }
+    if (fit)
+        wr32(fit, fitted);
+    wr32(out, uint32_t(std::min<int64_t>(width, INT_MAX)));
+    wr32(out + 4, uint32_t(pen.height()));
+    set_eax(c, 1);
+}
+// GetCharABCWidthsFloatA(dc, first, last, abc): no overhang either side,
+// the advance between.
+void abc_widths_float_a(X86 *c) {
+    const uint32_t first = arg(c, 1), last = arg(c, 2), out = arg(c, 3);
+    if (!dc_of(arg(c, 0)) || last < first || last > 0xff || !out ||
+        !gm_valid(out, (last - first + 1) * 12)) {
+        set_eax(c, 0);
+        return;
+    }
+    const Pen pen = pen_of(arg(c, 0));
+    for (uint32_t ch = first; ch <= last; ++ch) {
+        const float b = float(pen.advance(cp1252_high(uint8_t(ch)))), zero = 0;
+        const uint32_t at = out + 12 * (ch - first);
+        memcpy(g_mem + at, &zero, 4);
+        memcpy(g_mem + at + 4, &b, 4);
+        memcpy(g_mem + at + 8, &zero, 4);
+    }
+    set_eax(c, 1);
+}
+// GetKerningPairsA(dc, count, pairs): the kit's faces are drawn unkerned.
+void kerning_pairs_a(X86 *c) {
+    set_eax(c, 0);
+}
+// SetTextJustification(dc, extra, breaks): accepted. Text is drawn without
+// the extra spacing; Director sets it to zero around each line it measures.
+void text_justification(X86 *c) {
+    set_eax(c, dc_of(arg(c, 0)) ? 1 : 0);
+}
 // AddFontResourceA/RemoveFontResourceA: a game's own .FON files. Text is drawn
 // in the kit's one font, so they are taken and not read.
 void font_file(X86 *c) {
@@ -658,6 +733,11 @@ void register_text() {
                                        G("CreateFontIndirectA", 1, create_font_a),
                                        G("EnumFontsA", 4, enumerate_a),
                                        G("EnumFontFamiliesA", 4, enumerate_families_a),
+                                       G("SetTextJustification", 3, text_justification),
+                                       G("GetTextExtentPoint32A", 4, extent_a),
+                                       G("GetTextExtentExPointA", 7, extent_ex_a),
+                                       G("GetCharABCWidthsFloatA", 4, abc_widths_float_a),
+                                       G("GetKerningPairsA", 3, kerning_pairs_a),
                                        G("AddFontResourceA", 1, font_file),
                                        G("RemoveFontResourceA", 1, font_file),
                                        G("CopyEnhMetaFileA", 2, unsupported),

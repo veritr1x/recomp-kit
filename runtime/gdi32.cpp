@@ -774,6 +774,12 @@ void g_GetTextExtentPointA(X86 *c) {
     wr32(size + 4, TEXT_HEIGHT);
     set_eax(c, 1);
 }
+// WindowFromDC: the window a GetDC/BeginPaint DC was taken for; none for a
+// memory DC, or the screen's (the kit's desktop window is 0).
+void u_WindowFromDC(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc && !dc->memory ? dc->window : 0);
+}
 void g_SetTextColor(X86 *c) {
     auto *found = dc_of(arg(c, 0));
     if (!found) {
@@ -830,8 +836,7 @@ const ImportShim g_gdi32_shims[] = {
     {"GDI32.dll", "GetDeviceCaps", 2, g_GetDeviceCaps},
     {"GDI32.dll", "GetTextMetricsA", 2, g_GetTextMetricsA},
     {"GDI32.dll", "GetTextExtentPointA", 4, g_GetTextExtentPointA},
-    // The 32 form only fixed a Windows 95 off-by-one the kit never had.
-    {"GDI32.dll", "GetTextExtentPoint32A", 4, g_GetTextExtentPointA},
+    {"USER32.dll", "WindowFromDC", 1, u_WindowFromDC},
     {"GDI32.dll", "SetTextColor", 2, g_SetTextColor},
     {"GDI32.dll", "SetBkColor", 2, g_SetBkColor},
     {"GDI32.dll", "SetBkMode", 2, g_SetBkMode},
@@ -1734,6 +1739,15 @@ void get_bk_mode(X86 *c) {
     auto *dc = dc_of(arg(c, 0));
     set_eax(c, dc ? uint32_t(dc->bk_mode) : 0);
 }
+void get_bk_color(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? dc->bk_color : 0xffffffffu); // CLR_INVALID
+}
+// GetMapMode: what SetMapMode last set, MM_TEXT (1) until then.
+void get_map_mode(X86 *c) {
+    auto *dc = dc_of(arg(c, 0));
+    set_eax(c, dc ? uint32_t(dc->map_mode) : 0);
+}
 void get_rop2(X86 *c) {
     auto *dc = dc_of(arg(c, 0));
     set_eax(c, dc ? uint32_t(dc->rop2) : 0);
@@ -1841,6 +1855,8 @@ void gdi_model_register() {
                                        G("GetTextAlign", 1, get_text_align),
                                        G("GetTextColor", 1, get_text_color),
                                        G("GetBkMode", 1, get_bk_mode),
+                                       G("GetBkColor", 1, get_bk_color),
+                                       G("GetMapMode", 1, get_map_mode),
                                        G("GetROP2", 1, get_rop2),
                                        G("GetNearestColor", 2, nearest_color),
                                        G("SetROP2", 2, rop2),
@@ -1950,6 +1966,23 @@ void create_section(X86 *c) {
         return;
     }
     set_eax(c, own_dib(d, out));
+}
+void create_bitmap(X86 *c);
+// CreateBitmapIndirect(bitmap): CreateBitmap with the BITMAP record's fields.
+void create_bitmap_indirect(X86 *c) {
+    const uint32_t bm = arg(c, 0);
+    if (!bm || !gm_valid(bm, 24)) {
+        set_eax(c, 0);
+        return;
+    }
+    X86 t = *c;
+    t.r[R_ESP] = c->r[R_ESP] - 64;
+    const uint32_t args[5] = {rd32(bm + 4), rd32(bm + 8), rd16(bm + 16), rd16(bm + 18),
+                              rd32(bm + 20)};
+    for (int i = 0; i < 5; ++i)
+        wr32(t.r[R_ESP] + 4 + 4 * i, args[i]);
+    create_bitmap(&t);
+    set_eax(c, t.r[R_EAX]);
 }
 void create_bitmap(X86 *c) {
     int32_t w = int32_t(arg(c, 0)), h = int32_t(arg(c, 1));
@@ -2287,6 +2320,7 @@ void gdi_bitmaps_register() {
     }
     static const ImportShim shims[] = {G("CreateDIBSection", 6, create_section),
                                        G("CreateBitmap", 5, create_bitmap),
+                                       G("CreateBitmapIndirect", 1, create_bitmap_indirect),
                                        G("CreateDIBitmap", 6, create_dibitmap),
                                        G("SetDIBits", 7, set_dibits),
                                        G("SetDIBitsToDevice", 12, set_dibits_device),
