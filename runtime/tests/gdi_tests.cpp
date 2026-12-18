@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+#include <string>
 #include <vector>
 static int g_checks = 0, g_failures = 0;
 static bool check(bool ok, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -1268,8 +1269,10 @@ static void test_enum_font_families_a() {
     uint32_t hwnd = make_test_window(&c, s, 64, 64);
     uint32_t dc = call_import(&c, "USER32.dll", "GetDC", {hwnd});
     uint32_t n = call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {dc, 0, 0x00380000, 7});
-    check(n == 7 && g_families.size() == 7 && g_families[0] == "Arial|Arial",
-          "EnumFontFamiliesA lists every family, ENUMLOGFONTA's full name included (%zu)",
+    check(n == 7 && g_families.size() == 8 && g_families[0] == "Arial|Arial" &&
+              g_families[7] == "RecompTest|RecompTest",
+          "EnumFontFamiliesA lists every family, ENUMLOGFONTA's full name included, then "
+          "the ones the program registered (%zu)",
           g_families.size());
     check(!g_family_types.empty() && g_family_types[0] == (4u | 0x27u << 8),
           "Arial is TrueType, variable pitch, Swiss (%08x)",
@@ -1291,6 +1294,76 @@ static void test_enum_font_families_a() {
     g_family_stop = 0;
     g_families.clear();
     call_import(&c, "USER32.dll", "ReleaseDC", {hwnd, dc});
+}
+// A TrueType file installed the Windows 3.1 way, as Director's Font Xtra
+// installs a cast's embedded fonts: CreateScalableFontResource writes a .FOT
+// naming the .TTF, AddFontResource of the .FOT registers it, and from then on
+// EnumFontFamilies finds it - with the null DC Director's text Xtra asks with
+// - and a DC draws with it. The test font is renamed "RecompFile" with a NUL
+// inside its name record, as the Font Xtra's fonts carry one.
+static void test_font_resource_file() {
+    X86 c;
+    loader_init_context(&c);
+    std::vector<uint8_t> ttf(kTestFontTtf, kTestFontTtf + sizeof kTestFontTtf);
+    const uint8_t from[] = {0, 'R', 0, 'e', 0, 'c', 0, 'o', 0, 'm',
+                            0, 'p', 0, 'T', 0, 'e', 0, 's', 0, 't'};
+    const uint8_t to[] = {0, 'R', 0, 'e', 0, 'c', 0, 'o', 0, 'm',
+                          0, 'p', 0, 'F', 0, 'i', 0, 'l', 0, 0};
+    size_t renamed = 0;
+    for (size_t i = 0; i + sizeof from <= ttf.size(); ++i)
+        if (!memcmp(&ttf[i], from, sizeof from)) {
+            memcpy(&ttf[i], to, sizeof to);
+            ++renamed;
+        }
+    check(renamed > 0, "the test font's name is in its name table");
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/recomp-fontfile-XXXXXX", os_temp_dir());
+    check(os_mkdtemp(dir) == 0, "a scratch directory");
+    win32_init(dir);
+    {
+        FILE *f = fopen((std::string(dir) + "/AAX1.TMP").c_str(), "wb");
+        check(f && fwrite(ttf.data(), 1, ttf.size(), f) == ttf.size(), "the .TTF is written");
+        if (f)
+            fclose(f);
+    }
+    const uint32_t s = 0x00339000;
+    gm_put_str(s, "RecompFil", 32);
+    g_families.clear();
+    call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {0, s, 0x00380000, 0x10});
+    check(g_families.empty(), "before it is installed, the font is not there");
+    gm_put_str(s + 0x40, "AAX1.FOT", 32);
+    gm_put_str(s + 0x80, "AAX1.TMP", 32);
+    check(call_import(&c, "GDI32.dll", "CreateScalableFontResourceA", {0, s + 0x40, s + 0x80, 0}) ==
+              1,
+          "CreateScalableFontResourceA takes a .TTF that is there");
+    gm_put_str(s + 0xc0, "GONE.TMP", 32);
+    check(call_import(&c, "GDI32.dll", "CreateScalableFontResourceA", {0, s + 0x40, s + 0xc0, 0}) ==
+              0,
+          "and refuses one that is not");
+    check(call_import(&c, "GDI32.dll", "AddFontResourceA", {s + 0x40}) == 1,
+          "AddFontResourceA of the .FOT installs one font");
+    check(call_import(&c, "GDI32.dll", "AddFontResourceA", {s + 0x40}) == 1,
+          "and the same font again is the font already there");
+    g_families.clear();
+    check(call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {0, s, 0x00380000, 0x10}) == 0x10 &&
+              g_families.size() == 1 && g_families[0] == "RecompFil|RecompFil",
+          "EnumFontFamiliesA with a null DC finds it by its name, up to the NUL (%zu)",
+          g_families.size());
+    uint32_t hwnd = make_test_window(&c, s + 0x1000, 256, 128);
+    uint32_t dc = call_import(&c, "USER32.dll", "GetDC", {hwnd});
+    memset(g_mem + s + 0x100, 0, 60);
+    wr32(s + 0x100, uint32_t(-100));
+    gm_put_str(s + 0x100 + 28, "RecompFil", 32);
+    uint32_t font = call_import(&c, "GDI32.dll", "CreateFontIndirectA", {s + 0x100});
+    call_import(&c, "GDI32.dll", "SelectObject", {dc, font});
+    gm_put_str(s + 0x200, "AB", 8);
+    call_import(&c, "GDI32.dll", "GetTextExtentPoint32A", {dc, s + 0x200, 2, s + 0x220});
+    check(rd32(s + 0x220) == 160, "a DC measures with it (%u, not 8x16 cells)", rd32(s + 0x220));
+    call_import(&c, "USER32.dll", "ReleaseDC", {hwnd, dc});
+    call_import(&c, "USER32.dll", "DestroyWindow", {hwnd});
+    remove((std::string(dir) + "/AAX1.TMP").c_str());
+    remove((std::string(dir) + "/AAX1.FOT").c_str());
+    os_rmdir(dir);
 }
 // The ANSI text measures, regions and DC queries Director's Xtras use.
 static void test_director_gdi_calls() {
@@ -1438,6 +1511,7 @@ int main(int argc, char **argv) {
         test_memory_truetype_font();
         test_windows_face_substitute();
         test_enum_font_families_a();
+        test_font_resource_file();
         test_director_gdi_calls();
         test_create_cursor_image();
         test_window_surface_and_blits(argc < 2 || strcmp(argv[1], "draw") != 0);

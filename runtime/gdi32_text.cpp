@@ -12,6 +12,9 @@
 #include "memory.h"
 #include "win32.h"
 #include <algorithm>
+#include <cctype>
+#include <functional>
+#include <map>
 #include <cstring>
 #include <climits>
 using namespace gdi;
@@ -428,9 +431,10 @@ void enumerate_a(X86 *c) {
 }
 // EnumFontFamiliesA(dc, family, proc, param): one call per family, with an
 // ENUMLOGFONTA (LOGFONTA, full name, style) and a NEWTEXTMETRICA. The
-// families are the ones every Windows installation has; text in the sans
-// faces draws with the bundled stand-in, the rest with the 8x16 cells. A
-// named family is enumerated only when it is one of them. Director's
+// families are the ones every Windows installation has (text in the sans
+// faces draws with the bundled stand-in, the rest with the 8x16 cells) and
+// the TrueType ones the program registered. A named family is enumerated only
+// when it is one of them. Director's
 // Iml32.dll lists every family at start-up to build its font map.
 void enumerate_families_a(X86 *c) {
     struct Family {
@@ -444,14 +448,28 @@ void enumerate_families_a(X86 *c) {
         {"System", 0x22, 1},
     };
     const uint32_t cb = arg(c, 2), param = arg(c, 3);
-    if (!dc_of(arg(c, 0)) || !cb) {
+    // A null DC is the screen's: Director's text Xtra asks whether a font is
+    // there with one, and takes a failure as "no such font".
+    if ((arg(c, 0) && !dc_of(arg(c, 0))) || !cb) {
         set_eax(c, 0);
         return;
     }
     const std::string wanted = arg(c, 1) ? gm_str(arg(c, 1), 32) : std::string();
+    // Then the TrueType families the program registered itself (a Director
+    // cast's embedded fonts), each as the font names it.
+    std::vector<std::string> registered = truetype_families();
+    std::vector<Family> all(std::begin(families), std::end(families));
+    for (const std::string &name : registered) {
+        bool known = false;
+        for (const Family &family : families)
+            known = known || os_strcasecmp(name.c_str(), family.name) == 0;
+        if (!known)
+            all.push_back({name.c_str(), 0x02, 4}); // VARIABLE_PITCH, FF_DONTCARE
+    }
     uint32_t result = 1;
-    for (const Family &family : families) {
-        if (arg(c, 1) && os_strcasecmp(wanted.c_str(), family.name) != 0)
+    for (const Family &family : all) {
+        if (arg(c, 1) && os_strcasecmp(wanted.c_str(), family.name) != 0 &&
+            !(truetype_find(wanted) && truetype_find(wanted) == truetype_find(family.name)))
             continue;
         const uint32_t elf = heap_alloc(156 + 72, true), tm = elf + 156;
         if (!elf) {
@@ -563,8 +581,104 @@ void kerning_pairs_a(X86 *c) {
 void text_justification(X86 *c) {
     set_eax(c, dc_of(arg(c, 0)) ? 1 : 0);
 }
-// AddFontResourceA/RemoveFontResourceA: a game's own .FON files. Text is drawn
-// in the kit's one font, so they are taken and not read.
+// A program's own TrueType file, installed the Windows 3.1 way: a .FOT that
+// names the .TTF (CreateScalableFontResource), then AddFontResource of the
+// .FOT. Director's Font Xtra installs every font embedded in a cast so -
+// Physicus's text is MetaPlusBook-Roman, which Arial stood in for, wider,
+// until the font registered. The .FOT written here only names the .TTF;
+// AddFontResource reads either.
+std::map<std::string, std::string> &font_resources() { // lower-case .FOT -> .TTF
+    static std::map<std::string, std::string> m;
+    return m;
+}
+std::string lower_path(std::string s) {
+    for (char &ch : s)
+        ch = char(std::tolower(uint8_t(ch)));
+    return s;
+}
+constexpr char FOT_MAGIC[] = "recomp .FOT for ";
+// CreateScalableFontResourceA(hidden, fot, ttf, path): the .TTF must be
+// there; `path`, when given, is the directory of a bare .TTF name.
+void scalable_font_resource(X86 *c) {
+    const uint32_t fot = arg(c, 1), ttf = arg(c, 2), dir = arg(c, 3);
+    if (!fot || !ttf) {
+        set_eax(c, 0);
+        return;
+    }
+    std::string font = gm_str(ttf, 260);
+    if (dir && !gm_str(dir, 260).empty()) {
+        std::string base = gm_str(dir, 260);
+        if (base.back() != '\\' && base.back() != '/')
+            base.push_back('\\');
+        font = base + font;
+    }
+    const std::string resource = gm_str(fot, 260);
+    if (win32_host_path_op(font, WIN32_FILE_READ).empty()) {
+        set_eax(c, 0);
+        return;
+    }
+    // The .FOT on disk is a courtesy (a program may delete it); the mapping is
+    // what AddFontResource reads.
+    const std::string out = win32_host_path_op(resource, WIN32_FILE_WRITE);
+    if (FILE *f = out.empty() ? nullptr : fopen(out.c_str(), "wb")) {
+        fputs(FOT_MAGIC, f);
+        fputs(font.c_str(), f);
+        fclose(f);
+    }
+    font_resources()[lower_path(resource)] = font;
+    set_eax(c, 1);
+}
+// AddFontResourceA(file): a .FOT made above, or a .TTF, registers its faces;
+// anything else (a .FON) is taken and not read, and text in it keeps the
+// stand-in. The answer is the number of fonts added, at least 1 for a file
+// that is there.
+void add_font_file(X86 *c) {
+    const std::string name = arg(c, 0) ? gm_str(arg(c, 0), 260) : std::string();
+    const std::string host = win32_host_path_op(name, WIN32_FILE_READ);
+    auto it = font_resources().find(lower_path(name));
+    if (name.empty() || (host.empty() && it == font_resources().end())) {
+        set_eax(c, 0);
+        return;
+    }
+    std::string font = name;
+    std::vector<uint8_t> bytes;
+    auto read = [&](const std::string &path, std::vector<uint8_t> *out) {
+        FILE *f = fopen(path.c_str(), "rb");
+        if (!f)
+            return false;
+        uint8_t buf[65536];
+        size_t got;
+        while ((got = fread(buf, 1, sizeof buf, f)) > 0 && out->size() < (64u << 20))
+            out->insert(out->end(), buf, buf + got);
+        fclose(f);
+        return true;
+    };
+    if (it != font_resources().end()) {
+        font = it->second;
+    } else if (!host.empty() && read(host, &bytes) && bytes.size() > sizeof FOT_MAGIC - 1 &&
+               !memcmp(bytes.data(), FOT_MAGIC, sizeof FOT_MAGIC - 1)) {
+        font.assign(bytes.begin() + (sizeof FOT_MAGIC - 1), bytes.end());
+    }
+    bytes.clear();
+    const std::string ttf = win32_host_path_op(font, WIN32_FILE_READ);
+    uint32_t added = 0;
+    if (!ttf.empty() && read(ttf, &bytes) && bytes.size() >= 12 &&
+        (!memcmp(bytes.data(), "\0\1\0\0", 4) || !memcmp(bytes.data(), "true", 4) ||
+         !memcmp(bytes.data(), "ttcf", 4) || !memcmp(bytes.data(), "OTTO", 4))) {
+        // The same font installed again (each movie that uses it) is the
+        // face already registered.
+        static std::map<size_t, size_t> installed; // hash -> size
+        const size_t hash = std::hash<std::string>()(std::string(bytes.begin(), bytes.end()));
+        auto seen = installed.find(hash);
+        if (seen != installed.end() && seen->second == bytes.size())
+            added = 1;
+        else if ((added = truetype_add_memory(bytes.data(), bytes.size())) != 0)
+            installed[hash] = bytes.size();
+    }
+    set_eax(c, std::max<uint32_t>(added, 1));
+}
+// RemoveFontResourceA: the faces stay registered; a font removed and added
+// again is the same font.
 void font_file(X86 *c) {
     set_eax(c, 1);
 }
@@ -757,7 +871,8 @@ void register_text() {
                                        G("GetTextExtentExPointA", 7, extent_ex_a),
                                        G("GetCharABCWidthsFloatA", 4, abc_widths_float_a),
                                        G("GetKerningPairsA", 3, kerning_pairs_a),
-                                       G("AddFontResourceA", 1, font_file),
+                                       G("AddFontResourceA", 1, add_font_file),
+                                       G("CreateScalableFontResourceA", 4, scalable_font_resource),
                                        G("RemoveFontResourceA", 1, font_file),
                                        G("CopyEnhMetaFileA", 2, unsupported),
                                        G("ExtTextOutW", 8, text_out),
