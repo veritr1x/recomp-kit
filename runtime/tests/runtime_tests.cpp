@@ -6609,6 +6609,13 @@ static void test_host_mouse_routing() {
     check(call_import(&c, "USER32.dll", "PeekMessageW", {msg, 0, 0x200, 0x209, 1}) == 1 &&
               rd32(msg) == child && rd32(msg + 20) == 125 && rd32(msg + 24) == 150,
           "a hidden window's client point is a screen point");
+    host_set_client_cursor_pos(hidden, 125, 150);
+    {
+        const uint32_t pt = msg + 0x40;
+        call_import(&c, "USER32.dll", "GetCursorPos", {pt});
+        check(rd32(pt) == 125 && rd32(pt + 4) == 150,
+              "the cursor placed through a hidden window is at that screen point");
+    }
     host_set_key_state(0x10, true);
     host_set_key_state(0x11, true);
     host_post_mouse_message(0x200, 0, 125, 150);

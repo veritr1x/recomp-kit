@@ -2620,7 +2620,7 @@ void host_post_client_mouse_message(uint32_t hwnd, uint32_t msg, uint32_t mk, in
     // So is a first window never shown: a Director projector's single-instance
     // window, 10x10 at -10000,-10000, put every click ten thousand pixels away.
     const user32::Window *w = user32::find_window(hwnd);
-    if (w && w->visible && w->w > 0 && w->h > 0) {
+    if (w && w->shown && w->w > 0 && w->h > 0) {
         user32::client_origin(hwnd, &origin_x, &origin_y);
         // The host's position is in the picture it shows, which starts at the
         // window's menu bar when it has one, not below it.

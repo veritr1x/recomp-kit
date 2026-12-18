@@ -190,8 +190,19 @@ void host_set_cursor_pos(int32_t x, int32_t y) {
 }
 void host_set_client_cursor_pos(uint32_t hwnd, int32_t x, int32_t y) {
     int32_t origin_x = 0, origin_y = 0;
+    // As host_post_client_mouse_message: a first window that is not the
+    // picture the host shows (never shown, or with no area, like a Director
+    // projector's 10x10 single-instance helper at -10000,-10000) leaves the
+    // point a screen one. Offsetting by it put the cursor ten thousand pixels
+    // away after every motion, until the next mouse message put it back, so
+    // a rollover test in between saw nothing under the mouse.
+    const Window *w = find_window(hwnd);
+    if (!w || !w->shown || w->w <= 0 || w->h <= 0) {
+        host_set_cursor_pos(x, y);
+        return;
+    }
     client_origin(hwnd, &origin_x, &origin_y);
-    origin_y -= menu_bar_height(find_window(hwnd)); // as host_post_client_mouse_message
+    origin_y -= menu_bar_height(w); // as host_post_client_mouse_message
     host_set_cursor_pos(int32_t(uint32_t(x) + uint32_t(origin_x)),
                         int32_t(uint32_t(y) + uint32_t(origin_y)));
 }
