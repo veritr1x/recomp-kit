@@ -18,6 +18,7 @@
 #include "../../runtime/display_seam.h"
 #include "../../runtime/native_seam.h"
 #include "../riff.h"
+#include "../xmidi.h"
 #include "../video_frame.h"
 #include "../mf_media.h"
 #include "../ddraw.h"
@@ -450,6 +451,15 @@ int32_t host_audio_stream(int32_t ch) {
     g_stream_base = g_test_audio_pos; // resumed at the play cursor
     g_stream_played = 0;
     return (int32_t)g_stream_base;
+}
+
+// Samples written into a ring that is sounding: where, and how many bytes.
+// It answers 0 as the default host does, so callers still fall back to
+// queueing where the other tests expect them to.
+static std::vector<std::pair<uint32_t, uint32_t>> g_ring_writes;
+int32_t host_audio_write(int32_t, const void *, uint32_t offset, uint32_t bytes) {
+    g_ring_writes.push_back({offset, bytes});
+    return 0;
 }
 
 uint32_t host_audio_played_bytes(int32_t ch) {
@@ -6354,6 +6364,27 @@ static void test_dsound() {
     uint32_t buf = rd32(sc(4));
     CHECK(buf != 0);
 
+    // The 3D listener comes from a primary buffer created with DSBCAPS_CTRL3D,
+    // and not from a secondary buffer.
+    {
+        static const uint8_t listener[16] = {0x84, 0xFA, 0x9A, 0x27, 0x81, 0x49, 0xCE, 0x11,
+                                             0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60};
+        uint32_t iid = sc(0x500);
+        for (int i = 0; i < 16; ++i)
+            wr8(iid + (uint32_t)i, listener[i]);
+        uint32_t pd = sc(0x520);
+        gm_zero(pd, DSBUFFERDESC_SIZE);
+        wr32(pd + DSBD_OFF_dwSize, DSBUFFERDESC_SIZE);
+        wr32(pd + DSBD_OFF_dwFlags, DSBCAPS_PRIMARYBUFFER | DSBCAPS_CTRL3D);
+        CHECK_EQ(call_method(ds, DS_CreateSoundBuffer, {pd, sc(0x540), 0}), DS_OK);
+        uint32_t primary = rd32(sc(0x540));
+        CHECK_EQ(call_method(primary, B_QueryInterface, {iid, sc(0x544)}), DS_OK);
+        CHECK(rd32(sc(0x544)) != 0);
+        CHECK_EQ(call_method(buf, B_QueryInterface, {iid, sc(0x548)}), (uint32_t)E_NOINTERFACE);
+        call_method(rd32(sc(0x544)), S_Release, {});
+        call_method(primary, S_Release, {});
+    }
+
     // A buffer with no format is refused.
     wr32(bd + DSBD_OFF_lpwfxFormat, 0);
     hr = call_method(ds, DS_CreateSoundBuffer, {bd, sc(8), 0});
@@ -6598,6 +6629,239 @@ static void test_dinput() {
 
 // Miles Sound System: every import has the arity its decorated name states,
 // so a call through it leaves ESP where the caller expects.
+// Miles double buffering: the game fills two halves alternately; the first
+// starts a gapless stream, each later one is appended, and a half is offered
+// again only once the host has played past it.
+static void test_mss32_double_buffer() {
+    cpu_reset();
+    g_plays.clear();
+    g_queue_enabled = true;
+    uint32_t smp = call_shim(tramp("mss32.dll", "_AIL_allocate_sample_handle@4"), {0});
+    CHECK(smp != 0);
+    call_shim(tramp("mss32.dll", "_AIL_init_sample@4"), {smp});
+    call_shim(tramp("mss32.dll", "_AIL_set_sample_type@12"), {smp, 3, 0}); // 16-bit stereo
+    call_shim(tramp("mss32.dll", "_AIL_set_sample_playback_rate@8"), {smp, 22050});
+    uint32_t ready = tramp("mss32.dll", "_AIL_sample_buffer_ready@4"),
+             load = tramp("mss32.dll", "_AIL_load_sample_buffer@16");
+    uint32_t buf = sc(0x800);
+    for (uint32_t i = 0; i < 1024; ++i)
+        wr8(buf + i, uint8_t(i));
+    CHECK_EQ(call_shim(ready, {smp}), 0u);
+    call_shim(load, {smp, 0, buf, 1024});
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty()) {
+        CHECK_EQ(g_plays[0].rate, 22050);
+        CHECK_EQ(g_plays[0].channels, 2);
+        CHECK_EQ(g_plays[0].bits, 16);
+        CHECK_EQ(g_plays[0].loop, 0);
+    }
+    CHECK_EQ(call_shim(ready, {smp}), 1u);
+    call_shim(load, {smp, 1, buf, 1024});
+    CHECK_EQ(g_plays.size(), 1u); // appended, not restarted
+    CHECK_EQ(g_queues.size(), 1u);
+    CHECK_EQ(call_shim(ready, {smp}), 0xffffffffu); // both halves still queued
+    g_stream_played = 1024;                         // the host has played half 0
+    CHECK_EQ(call_shim(ready, {smp}), 0u);
+    call_shim(tramp("mss32.dll", "_AIL_end_sample@4"), {smp});
+    call_shim(tramp("mss32.dll", "_AIL_release_sample_handle@4"), {smp});
+    g_queue_enabled = false;
+}
+
+// A two-sequence XMIDI image as MIDIFORM writes one: FORM XDIR, then CAT XMID.
+static std::vector<uint8_t> xmidi_fixture() {
+    auto chunk = [](const char *id, std::vector<uint8_t> body) {
+        std::vector<uint8_t> out(id, id + 4);
+        uint32_t n = (uint32_t)body.size();
+        for (int i = 3; i >= 0; --i)
+            out.push_back((uint8_t)(n >> (i * 8)));
+        out.insert(out.end(), body.begin(), body.end());
+        if (n & 1)
+            out.push_back(0);
+        return out;
+    };
+    auto form = [&](const char *id, const char *type, std::vector<uint8_t> inner) {
+        std::vector<uint8_t> body(type, type + 4);
+        body.insert(body.end(), inner.begin(), inner.end());
+        return chunk(id, body);
+    };
+    auto cat = [](std::vector<uint8_t> a, const std::vector<uint8_t> &b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+    // Sequence 0: a program change and a 60-tick note at 0; a delay of
+    // 127 + 127 + 2 = 256 ticks; a 128-tick note (a two-byte VLQ duration);
+    // a FOR-loop controller, which is Miles's own and is dropped; 60 ticks
+    // on, a zero-length note; the end of track. TIMB is skipped.
+    std::vector<uint8_t> evnt0 = {0xc0, 5,  0x90, 60,   100,  60,   0x7f, 0x7f, 2,
+                                  0x90, 64, 80,   0x81, 0x00, 0xb0, 116,  1,    60,
+                                  0x90, 60, 100,  0,    0xff, 0x2f, 0};
+    // Sequence 1, channel 2: a sysex, then a note struck again on the tick
+    // the first one ends.
+    std::vector<uint8_t> evnt1 = {0xf0, 3,    0x7e, 0x7f, 0xf7, 0x91, 60,   100, 60,
+                                  60,   0x91, 60,   100,  10,   0xff, 0x2f, 0};
+    auto seq0 = form("FORM", "XMID", cat(chunk("TIMB", {2, 0, 5, 0, 0, 0}), chunk("EVNT", evnt0)));
+    auto seq1 = form("FORM", "XMID", chunk("EVNT", evnt1));
+    return cat(form("FORM", "XDIR", chunk("INFO", {2, 0})), form("CAT ", "XMID", cat(seq0, seq1)));
+}
+
+static void test_xmidi_parse() {
+    std::vector<uint8_t> image = xmidi_fixture();
+    image.push_back(0xee); // whatever follows the image in memory
+    CHECK_EQ(xmidi_image_bytes(image.data(), image.size()), image.size() - 1);
+    image.pop_back();
+    CHECK_EQ(xmidi_image_bytes(image.data(), image.size() - 1), 0u); // CAT runs past the end
+    CHECK_EQ(xmidi_sequence_count(image.data(), image.size()), 2u);
+
+    XmidiSequence seq;
+    CHECK(xmidi_parse(image.data(), image.size(), 0, seq));
+    struct Want {
+        uint32_t tick, message;
+    };
+    const Want want0[] = {{0, 0x05c0},     {0, 0x643c90}, {60, 0x3c80}, {256, 0x504090},
+                          {316, 0x643c90}, {316, 0x3c80}, {384, 0x4080}};
+    CHECK_EQ(seq.events.size(), std::size(want0));
+    for (size_t i = 0; i < std::min(seq.events.size(), std::size(want0)); ++i) {
+        CHECK_EQ(seq.events[i].tick, want0[i].tick);
+        CHECK_EQ(seq.events[i].message, want0[i].message);
+    }
+    CHECK_EQ(seq.ticks, 384u); // the last note-off, past the end of track at 316
+    CHECK_EQ(seq.channels, 1u);
+
+    CHECK(xmidi_parse(image.data(), image.size(), 1, seq));
+    const Want want1[] = {{0, 0}, {0, 0x643c91}, {60, 0x3c81}, {60, 0x643c91}, {70, 0x3c81}};
+    CHECK_EQ(seq.events.size(), std::size(want1));
+    for (size_t i = 0; i < std::min(seq.events.size(), std::size(want1)); ++i) {
+        CHECK_EQ(seq.events[i].tick, want1[i].tick);
+        CHECK_EQ(seq.events[i].message, want1[i].message);
+    }
+    if (!seq.events.empty())
+        CHECK(seq.events[0].sysex == std::vector<uint8_t>({0xf0, 0x7e, 0x7f, 0xf7}));
+    CHECK_EQ(seq.ticks, 70u);
+    CHECK_EQ(seq.channels, 2u);
+
+    CHECK(!xmidi_parse(image.data(), image.size(), 2, seq));
+    CHECK(seq.events.empty());
+    // A lone FORM XMID is sequence 0 of its own image.
+    const size_t lone = 22 + 12; // the XDIR form, then the CAT header
+    const size_t lone_bytes = 8 + (size_t)(image[lone + 4] << 24 | image[lone + 5] << 16 |
+                                           image[lone + 6] << 8 | image[lone + 7]);
+    CHECK_EQ(xmidi_sequence_count(image.data() + lone, lone_bytes), 1u);
+    CHECK(xmidi_parse(image.data() + lone, lone_bytes, 0, seq));
+    CHECK_EQ(seq.ticks, 384u);
+    // A data byte with its top bit set is a malformed EVNT, refused whole.
+    std::vector<uint8_t> broken = image;
+    broken[lone + 12 + 14 + 8 + 1] = 0x85; // the program change's program
+    CHECK(!xmidi_parse(broken.data() + lone, lone_bytes, 0, seq));
+    const uint8_t junk[16] = {'R', 'I', 'F', 'F'};
+    CHECK_EQ(xmidi_image_bytes(junk, sizeof junk), 0u);
+}
+
+// Miles sequences: a game-owned image is read in place, scheduled at 120 Hz on
+// the frame seam, paused and resumed, looped, and scaled by two volumes.
+static void test_mss32_sequences() {
+    cpu_reset();
+    auto f = [](const char *name, std::initializer_list<uint32_t> args) {
+        return call_shim(tramp("mss32.dll", name), args);
+    };
+    auto sent = [](uint32_t msg) {
+        return (uint32_t)std::count(g_midi_messages.begin(), g_midi_messages.end(), msg);
+    };
+    const uint32_t PLAYING = 4, DONE = 2, STOPPED = 8, FREE = 1;
+    std::vector<uint8_t> image = xmidi_fixture();
+    uint32_t img = sc(0x400);
+    memcpy(g_mem + img, image.data(), image.size());
+    host_set_time_source_pinned(1000, 250); // 30 ticks a step
+
+    uint32_t driver = sc(0x10);
+    wr32(driver, 0);
+    g_midi_available = true;
+    CHECK_EQ(f("_AIL_midiOutOpen@12", {driver, 0, 0xffffffffu}), 0u);
+    CHECK(rd32(driver) != 0);
+    uint32_t seq = f("_AIL_allocate_sequence_handle@4", {rd32(driver)});
+    CHECK(seq != 0);
+    CHECK_EQ(f("_AIL_init_sequence@12", {seq, img, 5}), 0u);     // no such sequence
+    CHECK_EQ(f("_AIL_init_sequence@12", {seq, img + 4, 0}), 0u); // not an image
+    CHECK_EQ(f("_AIL_init_sequence@12", {seq, img, 1}), 1u);
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), DONE);
+
+    // Start: channel 2's volume at the MIDI default, then the first note.
+    g_midi_messages.clear();
+    f("_AIL_start_sequence@4", {seq});
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), PLAYING);
+    CHECK_EQ(sent(0x6407b1), 1);
+    CHECK_EQ(sent(0x643c91), 1);
+    host_pinned_clock_advance(); // tick 30
+    mss32_frame_pump(&g_cpu);
+    CHECK_EQ(sent(0x3c81), 0);
+    host_pinned_clock_advance(); // tick 60: the note ends before it is struck again
+    mss32_frame_pump(&g_cpu);
+    CHECK_EQ(sent(0x3c81), 1);
+    CHECK_EQ(sent(0x643c91), 2);
+    CHECK(g_midi_messages.size() >= 2 && g_midi_messages.end()[-2] == 0x3c81u &&
+          g_midi_messages.back() == 0x643c91u);
+
+    // Master and sequence volume scale the channel's own; both are 0-127.
+    f("_AIL_set_XMIDI_master_volume@8", {rd32(driver), 64});
+    CHECK_EQ(f("_AIL_XMIDI_master_volume@4", {rd32(driver)}), 64u);
+    CHECK_EQ(sent(0x3207b1), 1); // 100 * 64 / 127
+    f("_AIL_set_sequence_volume@12", {seq, 0, 0});
+    CHECK_EQ(sent(0x0007b1), 1);
+    f("_AIL_set_XMIDI_master_volume@8", {rd32(driver), 127});
+    f("_AIL_set_sequence_volume@12", {seq, 127, 0});
+
+    // Stop pauses and releases the held note; the clock does not run on.
+    f("_AIL_stop_sequence@4", {seq});
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), STOPPED);
+    CHECK_EQ(sent(0x3c81), 2);
+    host_pinned_clock_advance();
+    host_pinned_clock_advance();
+    mss32_frame_pump(&g_cpu);
+    CHECK_EQ(sent(0x3c81), 2);
+    f("_AIL_resume_sequence@4", {seq});
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), PLAYING);
+    host_pinned_clock_advance(); // tick 90: past the end at 70
+    mss32_frame_pump(&g_cpu);
+    CHECK_EQ(sent(0x3c81), 2); // its note-off was already sent by the stop
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), DONE);
+
+    // Loop count 0 repeats from the top; 2 plays twice in all.
+    g_midi_messages.clear();
+    f("_AIL_start_sequence@4", {seq});
+    f("_AIL_set_sequence_loop_count@8", {seq, 0});
+    for (int i = 0; i < 12; ++i) {
+        host_pinned_clock_advance();
+        mss32_frame_pump(&g_cpu);
+    }
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), PLAYING);
+    CHECK(sent(0x643c91) >= 8); // 360 ticks: five passes of 70, two notes each
+    f("_AIL_set_sequence_loop_count@8", {seq, 2});
+    for (int i = 0; i < 12; ++i) {
+        host_pinned_clock_advance();
+        mss32_frame_pump(&g_cpu);
+    }
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), DONE);
+    CHECK_EQ(sent(0x643c91), sent(0x3c81)); // nothing left sounding
+
+    // Double tempo plays the 70 ticks in two steps of 60.
+    f("_AIL_set_sequence_loop_count@8", {seq, 1});
+    f("_AIL_start_sequence@4", {seq});
+    f("_AIL_set_sequence_tempo@12", {seq, 200, 0});
+    host_pinned_clock_advance();
+    host_pinned_clock_advance();
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), DONE);
+
+    // End stops it where it is; release frees the handle.
+    f("_AIL_start_sequence@4", {seq});
+    f("_AIL_end_sequence@4", {seq});
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), DONE);
+    CHECK_EQ(sent(0x643c91), sent(0x3c81));
+    f("_AIL_release_sequence_handle@4", {seq});
+    CHECK_EQ(f("_AIL_sequence_status@4", {seq}), FREE);
+    f("_AIL_shutdown@0", {});
+    host_clear_time_source();
+    g_midi_available = false;
+}
+
 static void test_mss32_arities() {
     cpu_reset();
     struct {
@@ -6613,6 +6877,11 @@ static void test_mss32_arities() {
         {"_AIL_allocate_sample_handle@4", 1},
         {"_AIL_release_sample_handle@4", 1},
         {"_AIL_init_sample@4", 1},
+        {"_AIL_set_sample_playback_rate@8", 2},
+        {"_AIL_minimum_sample_buffer_size@12", 3},
+        {"_AIL_set_sample_type@12", 3},
+        {"_AIL_load_sample_buffer@16", 4},
+        {"_AIL_sample_buffer_ready@4", 1},
         {"_AIL_set_sample_file@12", 3},
         {"_AIL_start_sample@4", 1},
         {"_AIL_end_sample@4", 1},
@@ -6645,6 +6914,20 @@ static void test_mss32_arities() {
         {"_AIL_set_3D_position@16", 4},
         {"_AIL_set_3D_orientation@28", 7},
         {"_AIL_3D_update_position@8", 2},
+        {"_AIL_midiOutOpen@12", 3},
+        {"_AIL_set_XMIDI_master_volume@8", 2},
+        {"_AIL_XMIDI_master_volume@4", 1},
+        {"_AIL_allocate_sequence_handle@4", 1},
+        {"_AIL_release_sequence_handle@4", 1},
+        {"_AIL_init_sequence@12", 3},
+        {"_AIL_start_sequence@4", 1},
+        {"_AIL_stop_sequence@4", 1},
+        {"_AIL_resume_sequence@4", 1},
+        {"_AIL_end_sequence@4", 1},
+        {"_AIL_sequence_status@4", 1},
+        {"_AIL_set_sequence_loop_count@8", 2},
+        {"_AIL_set_sequence_tempo@12", 3},
+        {"_AIL_set_sequence_volume@12", 3},
     };
     for (auto &e : expected) {
         uint32_t t = tramp("mss32.dll", e.name);
@@ -6655,6 +6938,12 @@ static void test_mss32_arities() {
     CHECK_EQ(imports_argc(TRAMP_BASE + 1), 0u);
     CHECK_EQ(imports_argc(TRAMP_BASE + imports_count() * TRAMP_STRIDE), 0u);
     CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_startup@0"), {}), 1u);
+    // 22050 Hz 16-bit stereo: 1/16 s is 5512 bytes, rounded up to 5632.
+    CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_minimum_sample_buffer_size@12"), {0, 22050, 3}),
+             5632u);
+    CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_minimum_sample_buffer_size@12"), {0, 11025, 0}) %
+                 256,
+             0u);
     CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_enumerate_3D_providers@12"), {0, 0, 0}), 0u);
     CHECK_EQ(call_shim(tramp("mss32.dll", "_AIL_open_3D_provider@4"), {0}), 1u);
     uint32_t sample = call_shim(tramp("mss32.dll", "_AIL_allocate_sample_handle@4"), {0});
@@ -6681,6 +6970,92 @@ static uint32_t build_test_wave() {
     for (uint32_t i = 0; i < 8; ++i)
         wr8(wav + 44 + i, (uint8_t)(0x80 + i));
     return wav;
+}
+
+// waveOut's looping headers, PlaySoundA from memory, and DirectSoundEnumerateA.
+static uint32_t g_ds_devices = 0, g_ds_guid = 1;
+static std::string g_ds_name;
+static void test_waveout_loops_and_play_sound() {
+    cpu_reset();
+    auto wave = [](const char *n, std::initializer_list<uint32_t> a) {
+        return call_shim(tramp("WINMM.dll", n), a);
+    };
+    uint32_t wav = build_test_wave(), fmt = wav + 20, hdr = sc(0x400);
+    g_queue_enabled = true;
+    g_test_audio_pos = 0;
+    g_stream_base = g_stream_played = 0;
+    g_plays.clear();
+    CHECK_EQ(wave("waveOutOpen", {sc(0), UINT32_MAX, fmt, 0, 0, 0}), 0u);
+    uint32_t h = rd32(sc(0));
+    auto header = [&](uint32_t loops) {
+        gm_zero(hdr, 32);
+        wr32(hdr, wav + 44);
+        wr32(hdr + 4, 8);
+        CHECK_EQ(wave("waveOutPrepareHeader", {h, hdr, 32}), 0u);
+        wr32(hdr + 16, rd32(hdr + 16) | 0xc); // WHDR_BEGINLOOP | WHDR_ENDLOOP
+        wr32(hdr + 20, loops);
+    };
+    // A counted loop is one buffer holding that many copies.
+    header(3);
+    CHECK_EQ(wave("waveOutWrite", {h, hdr, 32}), 0u);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty()) {
+        CHECK_EQ(g_plays.back().bytes, 24u);
+        CHECK_EQ(g_plays.back().loop, 0);
+    }
+    CHECK_EQ(wave("waveOutReset", {h}), 0u);
+    CHECK_EQ(wave("waveOutUnprepareHeader", {h, hdr, 32}), 0u);
+    // dwLoops 0xffffffff plays until reset: the host loops it, and the header
+    // stays in the queue.
+    g_plays.clear();
+    header(0xffffffffu);
+    CHECK_EQ(wave("waveOutWrite", {h, hdr, 32}), 0u);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty())
+        CHECK_EQ(g_plays.back().loop, 1);
+    CHECK(rd32(hdr + 16) & 0x10); // WHDR_INQUEUE
+    // A ring shorter than one 512-byte block: a sample the guest rewrites
+    // still reaches the host.
+    g_ring_writes.clear();
+    wr8(wav + 44 + 7, 0x11);
+    waveout_frame_pump(&g_cpu);
+    CHECK_EQ(g_ring_writes.size(), 1u);
+    if (!g_ring_writes.empty())
+        CHECK(g_ring_writes[0].first == 0 && g_ring_writes[0].second == 8);
+    CHECK_EQ(wave("waveOutReset", {h}), 0u);
+    CHECK_EQ(rd32(hdr + 16) & 0x10, 0u);
+    CHECK_EQ(wave("waveOutUnprepareHeader", {h, hdr, 32}), 0u);
+    CHECK_EQ(wave("waveOutClose", {h}), 0u);
+
+    // PlaySoundA from memory (SND_MEMORY | SND_ASYNC) plays the WAV's PCM; a
+    // NULL name stops it.
+    g_plays.clear();
+    g_stops.clear();
+    CHECK_EQ(wave("PlaySoundA", {wav, 0, 0x5}), 1u);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty()) {
+        CHECK_EQ(g_plays.back().rate, 22050);
+        CHECK_EQ(g_plays.back().bits, 8);
+        CHECK_EQ(g_plays.back().bytes, 8u);
+    }
+    CHECK_EQ(wave("PlaySoundA", {0, 0, 0}), 1u);
+    CHECK(!g_stops.empty());
+
+    // DirectSoundEnumerateA: one device, the primary one, NULL GUID.
+    static uint32_t cb = imports_alloc_trampoline(
+        "TEST", "DSEnumCallback",
+        [](X86 *c) {
+            ++g_ds_devices;
+            g_ds_guid = arg(c, 0);
+            g_ds_name = gm_str(arg(c, 1));
+            set_eax(c, 1);
+        },
+        4);
+    g_ds_devices = 0;
+    CHECK_EQ(call_shim(tramp("DSOUND.dll", "DirectSoundEnumerateA"), {cb, 0}), 0u);
+    CHECK_EQ(g_ds_devices, 1u);
+    CHECK_EQ(g_ds_guid, 0u);
+    CHECK(g_ds_name == "Primary Sound Driver");
 }
 
 // FMOD's exported suffixes are the stdcall stack contract, independent of
@@ -7899,11 +8274,30 @@ static void test_qmixer() {
     uint32_t pump = tramp("QMIXER.dll", "QSWaveMixPump");
     CHECK_EQ(call_shim(pump, {}), 0u);
 
+    // IsChannelDone is FALSE while the channel plays, TRUE once it stopped.
+    uint32_t done = tramp("QMIXER.dll", "QSWaveMixIsChannelDone");
+    CHECK_EQ(call_shim(done, {hmix, 3}), 0u);
     uint32_t stop = tramp("QMIXER.dll", "QSWaveMixStopChannel");
     CHECK_EQ(call_shim(stop, {hmix, 3, 0}), 0u);
+    CHECK_EQ(call_shim(done, {hmix, 3}), 1u);
 
     uint32_t freew = tramp("QMIXER.dll", "QSWaveMixFreeWave");
     CHECK_EQ(call_shim(freew, {hmix, hwave}), 0u);
+
+    // The older OpenWave, resident form (WMIX_RESIDENT): the same record as
+    // OpenWaveEx's, over a wave the game holds, plays the same PCM.
+    uint32_t open_old = tramp("QMIXER.dll", "QSWaveMixOpenWave");
+    uint32_t resident = call_shim(open_old, {hmix, owd, 0, 8});
+    CHECK(resident != 0);
+    g_plays.clear();
+    CHECK_EQ(call_shim(play, {hmix, 3, 0x20, resident, 0, 0}), 0u);
+    CHECK_EQ(g_plays.size(), 1u);
+    if (!g_plays.empty())
+        CHECK_EQ(g_plays[0].bytes, data_bytes);
+    CHECK_EQ(call_shim(stop, {hmix, 3, 0}), 0u);
+    CHECK_EQ(call_shim(freew, {hmix, resident}), 0u);
+    // Resources and MMIO memory files are not read: no wave.
+    CHECK_EQ(call_shim(open_old, {hmix, owd, 0, 2}), 0u);
 
     uint32_t close = tramp("QMIXER.dll", "QSWaveMixCloseSession");
     CHECK_EQ(call_shim(close, {hmix}), 0u);
@@ -13003,6 +13397,8 @@ int main() {
         {"FMOD streams", test_fmod_stream},
         {"Soundlib MIDI", test_soundlib_stub},
         {"Miles arities", test_mss32_arities},
+        {"XMIDI parse", test_xmidi_parse},
+        {"Miles sequences", test_mss32_sequences},
         {"RIFF WAVE", test_riff_parse},
         {"Miles samples", test_mss32_sample},
         {"Legacy audio", test_legacy_audio},
@@ -13024,6 +13420,8 @@ int main() {
         {"SetRenderTarget self", test_setrendertarget_same_surface},
         {"FindDevice, literal", test_find_device_literal},
         {"viewport record", test_viewport_record},
+        {"Miles double buffering", test_mss32_double_buffer},
+        {"waveOut loops, PlaySound", test_waveout_loops_and_play_sound},
         {"GetDeviceData stride", test_device_data_stride16},
         {"GetClipStatus canary", test_clipstatus_canary},
         {"overflow rejection", test_overflow_rejection},

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Audio for late-1990s games: Miles' playback rate on a playing sample and
+  double-buffered samples (`AIL_set_sample_type`, `AIL_load_sample_buffer`,
+  `AIL_sample_buffer_ready`); CD music read from WAV as well as Ogg; QMixer's
+  older `QSWaveMixOpenWave` (resident record or .wav file) and
+  `QSWaveMixIsChannelDone`; DirectSound's 3D listener from a `DSBCAPS_CTRL3D`
+  primary buffer and `DirectSoundEnumerateA`; `waveOut` headers that loop
+  (a counted loop ends, `0xffffffff` plays until reset as a ring the guest
+  may keep rewriting), `CALLBACK_FUNCTION` waves hearing `WOM_DONE`,
+  `waveOutGetVolume` and `waveOutGetDevCapsA`; and `sndPlaySoundA`/
+  `PlaySoundA` from a .wav file or memory.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh

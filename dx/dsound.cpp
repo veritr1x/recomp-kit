@@ -14,6 +14,7 @@
 #include "dx.h"
 #include "host_api.h"
 #include "../runtime/imports_cs.h"
+#include "../runtime/guest.h"
 #include "../runtime/memory.h"
 #include "../runtime/win32.h"
 
@@ -1746,14 +1747,40 @@ static ComObj *dsound_create() {
     return com_new(K_DSOUND);
 }
 
+// DirectSoundEnumerateA(callback, context): one device, the primary one
+// (NULL GUID), as on a machine with a single sound card. The callback is
+// BOOL CALLBACK (GUID *, description, module, context).
+static void DirectSoundEnumerateA(X86 *c) {
+    static uint32_t description = 0, module = 0;
+    if (!description) {
+        static const char text[] = "Primary Sound Driver";
+        description = heap_alloc(sizeof text + 1, true);
+        if (description) {
+            memcpy(gm_ptr(description), text, sizeof text);
+            module = description + sizeof text; // an empty string
+        }
+    }
+    const uint32_t callback = arg(c, 0), context = arg(c, 1);
+    if (callback && description) {
+        const uint32_t args[4] = {0, description, module, context};
+        guest_call(c, callback, args, 4);
+    }
+    set_eax(c, 0); // DS_OK
+}
+
 const ImportShim g_dsound_exports[] = {
     {"DSOUND.dll", "ord1", 3, DirectSoundCreate},
     {"DSOUND.dll", "DirectSoundCreate", 3, DirectSoundCreate},
+    {"DSOUND.dll", "ord2", 2, DirectSoundEnumerateA},
+    {"DSOUND.dll", "DirectSoundEnumerateA", 2, DirectSoundEnumerateA},
 };
 
 // A DirectSound object also answers to IDirectSound3DListener, and a buffer to
 // IDirectSound3DBuffer and IDirectSoundNotify. Both are the same host object
-// seen through another interface, which the view table already handles.
+// seen through another interface, which the view table already handles. The
+// documented way to the listener is the primary buffer created with
+// DSBCAPS_CTRL3D (a game may ask only there), so that buffer answers too; the
+// listener is one global state whichever object it is reached through.
 ComObj *dsound_qi(ComObj *self, ComIface want) {
     if (want == IF_DS3DLISTENER)
         return self;
@@ -1763,6 +1790,11 @@ ComObj *dsbuffer_qi(ComObj *self, ComIface want) {
     if (want == IF_DS3DBUFFER || want == IF_DSNOTIFY)
         return self;
     return nullptr;
+}
+// Only the 3D primary buffer is also a listener.
+bool dsbuffer_view_allowed(const ComObj *self, ComIface want) {
+    return want != IF_DS3DLISTENER ||
+           (self->is_primary_buffer && (self->buf_flags & DSBCAPS_CTRL3D));
 }
 
 void dsbuffer_destroy(ComObj *b) {
@@ -1872,6 +1904,7 @@ void dsound_register() {
 
     com_bind(IF_DSOUND, K_DSOUND);
     com_bind(IF_DS3DLISTENER, K_DSOUND);
+    com_bind(IF_DS3DLISTENER, K_DSBUFFER);
     com_bind(IF_DSBUFFER, K_DSBUFFER);
     com_bind(IF_DS3DBUFFER, K_DSBUFFER);
     com_bind(IF_DSNOTIFY, K_DSBUFFER);
@@ -1885,6 +1918,7 @@ void dsound_register() {
     com_set_destructor(K_DSBUFFER, dsbuffer_destroy);
     com_set_qi_hook(K_DSOUND, dsound_qi);
     com_set_qi_hook(K_DSBUFFER, dsbuffer_qi);
+    com_set_view_filter(K_DSBUFFER, dsbuffer_view_allowed);
 
     com_register_class(CLSID_DirectSound_, "DirectSound", IF_DSOUND, dsound_create);
     com_define(IF_DSOUND8, "DSOUND.dll", "IDirectSound8", g_dsound8, std::size(g_dsound8));

@@ -31,6 +31,7 @@
 #include "dx.h"
 #include "ddraw.h"
 #include "host_api.h"
+#include "riff.h"
 #include "../runtime/memory.h"
 #include "../runtime/win32.h"
 #include "../platform/os.h"
@@ -1009,6 +1010,87 @@ void QSWaveMixOpenWaveEx(X86 *c) {
     set_eax(c, h);
 }
 
+// QSWaveMixOpenWave(hQMixer, szWaveFilename, hInst, dwFlags): the older form.
+// Two of its sources are implemented, the two a game was seen to use:
+//
+//  - WMIX_RESIDENT (8): szWaveFilename is the OpenWaveEx record (format, PCM,
+//    byte count) over a RIFF image the game already holds, filled from the
+//    image's fmt and data chunks.
+//  - WMIX_FILE / WMIX_FILESTREAM (1, 0x10): szWaveFilename is a .wav path
+//    (after the game checked the file exists). QMixer streams it from
+//    disk; here the whole file is read into guest memory, which the wave owns
+//    and FreeWave releases, and plays like any other wave.
+//
+// Resources (2) and MMIO memory files (4) fail closed: no game here uses them.
+const uint32_t WMIX_FILE = 0x01, WMIX_RESIDENT = 0x08, WMIX_FILESTREAM = 0x10;
+
+bool read_wave_file(uint32_t name, Wave *w) {
+    if (!name || !gm_valid(name, 1))
+        return false;
+    std::string guest = gm_str(name, 260);
+    std::string host = win32_host_path(guest, false);
+    FILE *f = host.empty() ? nullptr : fopen(host.c_str(), "rb");
+    if (!f) {
+        LOGW("qmixer: OpenWave cannot open %s", guest.c_str());
+        return false;
+    }
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint32_t block = size > 44 && size < (1l << 28) ? heap_alloc((uint32_t)size, false, 16) : 0;
+    bool ok = block && fread(gm_ptr(block), 1, (size_t)size, f) == (size_t)size;
+    fclose(f);
+    RiffWave rw;
+    if (!ok || !riff_parse_wave(block, (uint32_t)size, &rw) || !rw.channels || rw.channels > 2 ||
+        (rw.bits != 8 && rw.bits != 16) || !rw.rate) {
+        LOGW("qmixer: OpenWave %s is not a PCM wave this mixer plays", guest.c_str());
+        if (block)
+            heap_free(block);
+        return false;
+    }
+    w->pcm = rw.pcm;
+    w->bytes = rw.pcm_bytes;
+    w->rate = rw.rate;
+    w->channels = rw.channels;
+    w->bits = rw.bits;
+    w->buffer = block; // owned: FreeWave frees it
+    w->buffer_bytes = (uint32_t)size;
+    return true;
+}
+
+void QSWaveMixOpenWave(X86 *c) {
+    QTRACE("qmixer: QSWaveMixOpenWave(%08x, %08x, %08x, %08x)", arg(c, 0), arg(c, 1), arg(c, 2),
+           arg(c, 3));
+    Session *s = session_for(arg(c, 0));
+    uint32_t src = arg(c, 1), flags = arg(c, 3);
+    if (!s) {
+        ++counters().open_wave_no_session;
+        set_eax(c, 0);
+        return;
+    }
+    Wave w;
+    w.alive = true;
+    bool ok = false;
+    if (flags & WMIX_RESIDENT)
+        ok = read_wave_record(src, 0, &w);
+    else if (flags & (WMIX_FILE | WMIX_FILESTREAM))
+        ok = read_wave_file(src, &w);
+    else
+        log_once("qmixer.openwave", "qmixer: OpenWave source flags %08x are not implemented",
+                 flags);
+    if (!ok) {
+        set_eax(c, 0);
+        return;
+    }
+    ++counters().open_wave_static;
+    waves().push_back(w);
+    uint32_t h = WAVE_HANDLE_BASE + (uint32_t)waves().size() - 1;
+    waves().back().handle = h;
+    LOGV("qmixer: opened wave %08x: %u bytes, %u Hz, %u ch, %u bit", h, w.bytes, w.rate, w.channels,
+         w.bits);
+    set_eax(c, h);
+}
+
 void QSWaveMixFreeWave(X86 *c) {
     QTRACE("qmixer: QSWaveMixFreeWave(%08x, %08x, %08x, %08x, %08x, %08x)", arg(c, 0), arg(c, 1),
            arg(c, 2), arg(c, 3), arg(c, 4), arg(c, 5));
@@ -1202,6 +1284,21 @@ void QSWaveMixStopChannel(X86 *c) {
     }
     stop_channel(ch);
     set_eax(c, QS_OK);
+}
+
+// QSWaveMixIsChannelDone(hQMixer, iChannel): TRUE when nothing is playing or
+// queued on the channel. A game polls its channels with it to find a free one.
+void QSWaveMixIsChannelDone(X86 *c) {
+    Session *s = session_for(arg(c, 0));
+    Channel *ch = channel_for(arg(c, 1));
+    if (!s || !ch) {
+        set_eax(c, 1);
+        return;
+    }
+    if (ch->playing && !ch->stream_wave && ch->audio_channel >= 0 &&
+        !host_audio_is_playing(ch->audio_channel))
+        ch->playing = false;
+    set_eax(c, ch->playing ? 0 : 1);
 }
 
 void QSWaveMixPauseChannel(X86 *c) {
@@ -1518,6 +1615,8 @@ const ImportShim g_qmixer_shims[] = {
     {"QMIXER.dll", "QSWaveMixConfigureChannel", 5, QSWaveMixConfigureChannel},
     {"QMIXER.dll", "QSWaveMixEnableChannel", 4, QSWaveMixEnableChannel},
     {"QMIXER.dll", "QSWaveMixOpenWaveEx", 3, QSWaveMixOpenWaveEx},
+    {"QMIXER.dll", "QSWaveMixOpenWave", 4, QSWaveMixOpenWave},
+    {"QMIXER.dll", "QSWaveMixIsChannelDone", 2, QSWaveMixIsChannelDone},
     {"QMIXER.dll", "QSWaveMixFreeWave", 2, QSWaveMixFreeWave},
     {"QMIXER.dll", "QSWaveMixPlayEx", 6, QSWaveMixPlayEx},
     {"QMIXER.dll", "QSWaveMixCloseSession", 1, QSWaveMixCloseSession},

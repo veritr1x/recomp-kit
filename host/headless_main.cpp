@@ -35,6 +35,7 @@
 //   RECOMP_LOG, RECOMP_IMPORT_STATS  as documented in runtime/README.md
 #include "audio.h"
 #include "audio_capture.h"
+#include "midi.h"
 #include "../platform/os.h"
 #include "boot.h"
 #include "page_overlay.h"
@@ -640,6 +641,11 @@ int main(int argc, char **argv) {
     // The engine goes into manual rendering mode before the guest starts, so
     // no audio device is ever opened by this host.
     audio_offline_begin();
+    // The music's synth renders into the same offline mix, so a run measures
+    // MIDI music as well as sampled sound. Built before the guest runs, as the
+    // windowed host does.
+    if (g_audio_offline)
+        host_midi_startup(win32_midi_soundfont_path().c_str());
 
     boot_run();
 
