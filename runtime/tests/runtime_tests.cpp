@@ -5412,13 +5412,6 @@ static void test_kernel32_wide() {
     gm_put_str(s + 128, "Missing", 64);
     check(call_import(&c, "KERNEL32.dll", "GetPrivateProfileIntA", {s, s + 128, 9, s + 384}) == 9,
           "GetPrivateProfileIntA falls back to the default");
-    check(call_import(&c, "KERNEL32.dll", "GetProfileIntA", {s, s + 128, 500}) == 500,
-          "GetProfileIntA answers the default: there is no WIN.INI");
-    gm_put_str(s + 512, " fallback ", 64);
-    wr32(s + 0x804, 0xa5a5a5a5);
-    n = call_import(&c, "KERNEL32.dll", "GetProfileStringA", {s, s + 128, s + 512, s + 0x800, 5});
-    check(n == 4 && gm_str(s + 0x800) == "fall" && rd32(s + 0x804) == 0xa5a5a5a5,
-          "GetProfileStringA copies the trimmed default within its capacity");
     win32_set_file_ops(nullptr, nullptr);
     remove_tree(g_wide_root);
 

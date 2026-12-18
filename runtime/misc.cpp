@@ -1008,6 +1008,74 @@ void a_RegEnumValueW(X86 *c) {
         hr = reg_read_value(value->second, true, arg(c, 5), arg(c, 6), arg(c, 7));
     set_eax(c, hr);
 }
+// The ANSI enumerations: the same children and values, their names as
+// bytes. `have` counts characters with room for the terminator.
+uint32_t reg_write_name_a(const std::string &name, uint32_t out, uint32_t have, uint32_t len) {
+    const uint32_t need = uint32_t(name.size());
+    if (len)
+        wr32(len, need);
+    if (!out || have <= need)
+        return 234; // ERROR_MORE_DATA
+    if (!gm_valid(out, need + 1))
+        return 87;
+    gm_put_str(out, name.c_str(), need + 1);
+    return 0;
+}
+void reg_enum_key_a(X86 *c, uint32_t out, uint32_t have, uint32_t len) {
+    std::string path = key_path(arg(c, 0), "");
+    if (path.empty()) {
+        set_eax(c, 6);
+        return;
+    }
+    auto names = reg_children(path);
+    if (arg(c, 1) >= names.size()) {
+        set_eax(c, 259); // ERROR_NO_MORE_ITEMS
+        return;
+    }
+    set_eax(c, reg_write_name_a(names[arg(c, 1)], out, have, len));
+}
+// RegEnumKeyA(key, index, name, size): size is a value, not a pointer.
+void a_RegEnumKeyA(X86 *c) {
+    reg_enum_key_a(c, arg(c, 2), arg(c, 3), 0);
+}
+void a_RegEnumKeyExA(X86 *c) {
+    const uint32_t len = arg(c, 3);
+    if (!len || !gm_valid(len, 4)) {
+        set_eax(c, 87);
+        return;
+    }
+    reg_enum_key_a(c, arg(c, 2), rd32(len), len);
+    if (!c->r[R_EAX] && arg(c, 6) && gm_valid(arg(c, 6), 4)) {
+        if (arg(c, 5) && rd32(arg(c, 6)))
+            wr8(arg(c, 5), 0);
+        wr32(arg(c, 6), 0);
+    }
+    if (!c->r[R_EAX] && arg(c, 7) && gm_valid(arg(c, 7), 8))
+        wr64(arg(c, 7), 0);
+}
+void a_RegEnumValueA(X86 *c) {
+    std::string path = key_path(arg(c, 0), "");
+    if (path.empty()) {
+        set_eax(c, 6);
+        return;
+    }
+    auto it = regstore().find(path);
+    if (it == regstore().end() || arg(c, 1) >= it->second.size()) {
+        set_eax(c, 259);
+        return;
+    }
+    const uint32_t len = arg(c, 3);
+    if (!len || !gm_valid(len, 4)) {
+        set_eax(c, 87);
+        return;
+    }
+    auto value = it->second.begin();
+    std::advance(value, arg(c, 1));
+    uint32_t hr = reg_write_name_a(value->first, arg(c, 2), rd32(len), len);
+    if (!hr)
+        hr = reg_read_value(value->second, false, arg(c, 5), arg(c, 6), arg(c, 7));
+    set_eax(c, hr);
+}
 void a_RegQueryInfoKeyW(X86 *c) {
     std::string path = key_path(arg(c, 0), "");
     if (path.empty()) {
@@ -1926,6 +1994,26 @@ void m_midiOutLongMsg(X86 *c) {
 void m_mixerGetNumDevs(X86 *c) {
     set_eax(c, 0);
 }
+// Failures for calls whose zero would be success: GDI_ERROR, E_NOTIMPL,
+// DMLERR_SYS_ERROR, MMSYSERR_NOTSUPPORTED, MMIOERR_CHUNKNOTFOUND and -1.
+void m_gdi_error(X86 *c) {
+    set_eax(c, 0xffffffffu);
+}
+void m_e_notimpl(X86 *c) {
+    set_eax(c, 0x80004001u);
+}
+void m_dde_refused(X86 *c) {
+    set_eax(c, 0x400fu);
+}
+void m_mm_not_supported(X86 *c) {
+    set_eax(c, 8);
+}
+void m_mmio_chunk_not_found(X86 *c) {
+    set_eax(c, 265);
+}
+void m_minus_one(X86 *c) {
+    set_eax(c, 0xffffffffu);
+}
 void m_mixerNoDriver(X86 *c) {
     set_eax(c, 6); // MMSYSERR_NODRIVER
 }
@@ -2427,6 +2515,9 @@ const ImportShim g_misc_shims[] = {
     {"ADVAPI32.dll", "RegSetValueExW", 6, a_RegSetValueExW},
     {"ADVAPI32.dll", "RegEnumKeyExW", 8, a_RegEnumKeyExW},
     {"ADVAPI32.dll", "RegEnumValueW", 8, a_RegEnumValueW},
+    {"ADVAPI32.dll", "RegEnumKeyA", 4, a_RegEnumKeyA},
+    {"ADVAPI32.dll", "RegEnumKeyExA", 8, a_RegEnumKeyExA},
+    {"ADVAPI32.dll", "RegEnumValueA", 8, a_RegEnumValueA},
     {"ADVAPI32.dll", "RegQueryInfoKeyW", 12, a_RegQueryInfoKeyW},
     {"ADVAPI32.dll", "RegDeleteKeyW", 2, a_RegDeleteKeyW},
     {"ADVAPI32.dll", "RegDeleteValueW", 2, a_RegDeleteValueW},
@@ -2528,6 +2619,87 @@ const ImportShim g_misc_shims[] = {
     {"WINMM.dll", "auxGetDevCapsA", 3, nullptr},
     {"WINMM.dll", "auxGetVolume", 2, nullptr},
     {"WINMM.dll", "auxSetVolume", 2, nullptr},
+    // Text: ANSI_CHARSET (0) and no special language processing (0).
+    {"GDI32.dll", "GetTextCharset", 1, nullptr},
+    {"GDI32.dll", "GetFontLanguageInfo", 1, nullptr},
+    // The rest of what Director's Xtras import. Security descriptors, DDE,
+    // carets, printers, metafiles, OLE drag and drop and the Windows 9x
+    // 16-bit thunks (KERNEL32 ordinals 35-37) are not modelled. Where zero
+    // would read as success, the entry answers the call's own failure.
+    {"ADVAPI32.dll", "AccessCheck", 8, nullptr},
+    {"ADVAPI32.dll", "AddAccessAllowedAce", 4, nullptr},
+    {"ADVAPI32.dll", "AllocateAndInitializeSid", 11, nullptr},
+    {"ADVAPI32.dll", "FreeSid", 1, nullptr},
+    {"ADVAPI32.dll", "GetLengthSid", 1, nullptr},
+    {"ADVAPI32.dll", "ImpersonateSelf", 1, nullptr},
+    {"ADVAPI32.dll", "InitializeAcl", 3, nullptr},
+    {"ADVAPI32.dll", "InitializeSecurityDescriptor", 2, nullptr},
+    {"ADVAPI32.dll", "IsValidSecurityDescriptor", 1, nullptr},
+    {"ADVAPI32.dll", "OpenThreadToken", 4, nullptr},
+    {"ADVAPI32.dll", "RevertToSelf", 0, nullptr},
+    {"ADVAPI32.dll", "SetSecurityDescriptorDacl", 4, nullptr},
+    {"ADVAPI32.dll", "SetSecurityDescriptorGroup", 3, nullptr},
+    {"ADVAPI32.dll", "SetSecurityDescriptorOwner", 3, nullptr},
+    {"GDI32.dll", "CloseMetaFile", 1, nullptr},
+    {"GDI32.dll", "CopyMetaFileA", 2, nullptr},
+    {"GDI32.dll", "CreateMetaFileA", 1, nullptr},
+    {"GDI32.dll", "DeleteMetaFile", 1, nullptr},
+    {"GDI32.dll", "EnumMetaFile", 4, nullptr},
+    {"GDI32.dll", "GetMetaFileBitsEx", 3, nullptr},
+    {"GDI32.dll", "PlayMetaFile", 2, nullptr},
+    {"GDI32.dll", "PlayMetaFileRecord", 4, nullptr},
+    {"GDI32.dll", "SetMetaFileBitsEx", 2, nullptr},
+    {"GDI32.dll", "CreateScalableFontResourceA", 4, nullptr},
+    {"GDI32.dll", "GetOutlineTextMetricsA", 3, nullptr},
+    {"GDI32.dll", "GetGlyphOutlineA", 7, m_gdi_error},
+    {"GDI32.dll", "GetGlyphOutlineW", 7, m_gdi_error},
+    {"KERNEL32.dll", "DosDateTimeToFileTime", 3, nullptr},
+    {"KERNEL32.dll", "GetPrivateProfileSectionA", 4, nullptr},
+    {"KERNEL32.dll", "WritePrivateProfileSectionA", 3, nullptr},
+    {"KERNEL32.dll", "WriteProfileStringA", 3, nullptr},
+    {"KERNEL32.dll", "GetThreadSelectorEntry", 3, nullptr},
+    {"KERNEL32.dll", "MoveFileExA", 3, nullptr},
+    {"KERNEL32.dll", "OpenMutexA", 3, nullptr},
+    {"KERNEL32.dll", "ReadProcessMemory", 5, nullptr},
+    {"KERNEL32.dll", "ord35", 1, nullptr},
+    {"KERNEL32.dll", "ord36", 1, nullptr},
+    {"KERNEL32.dll", "ord37", 2, nullptr},
+    {"SHELL32.dll", "FindExecutableA", 3, nullptr},
+    {"USER32.dll", "CheckDlgButton", 3, nullptr},
+    {"USER32.dll", "CheckRadioButton", 4, nullptr},
+    {"USER32.dll", "CreateCaret", 4, nullptr},
+    {"USER32.dll", "DestroyCaret", 0, nullptr},
+    {"USER32.dll", "SetCaretPos", 2, nullptr},
+    {"USER32.dll", "GetCaretBlinkTime", 0, nullptr},
+    {"USER32.dll", "ScrollDC", 7, nullptr},
+    {"USER32.dll", "DdeInitializeA", 4, m_dde_refused},
+    {"USER32.dll", "DdeUninitialize", 1, nullptr},
+    {"USER32.dll", "DdeConnect", 4, nullptr},
+    {"USER32.dll", "DdeDisconnect", 1, nullptr},
+    {"USER32.dll", "DdeClientTransaction", 8, nullptr},
+    {"USER32.dll", "DdeCreateStringHandleA", 3, nullptr},
+    {"USER32.dll", "DdeFreeStringHandle", 2, nullptr},
+    {"USER32.dll", "DdeQueryConvInfo", 3, nullptr},
+    {"WINMM.dll", "midiOutGetVolume", 2, m_mm_not_supported},
+    {"WINMM.dll", "midiOutSetVolume", 2, m_mm_not_supported},
+    {"WINMM.dll", "mmioDescend", 4, m_mmio_chunk_not_found},
+    {"WINMM.dll", "mmioAscend", 3, m_mmio_chunk_not_found},
+    {"WINSPOOL.DRV", "DeviceCapabilitiesA", 5, m_minus_one},
+    {"WINSPOOL.DRV", "EnumJobsA", 8, nullptr},
+    {"WINSPOOL.DRV", "GetPrinterA", 5, nullptr},
+    {"WINSPOOL.DRV", "SetPrinterA", 4, nullptr},
+    {"comdlg32.dll", "PageSetupDlgA", 1, nullptr},
+    {"ole32.dll", "CoGetMalloc", 2, m_e_notimpl},
+    {"ole32.dll", "CoLockObjectExternal", 3, m_e_notimpl},
+    {"ole32.dll", "CoRegisterClassObject", 5, m_e_notimpl},
+    {"ole32.dll", "CoRevokeClassObject", 1, m_e_notimpl},
+    {"ole32.dll", "DoDragDrop", 4, m_e_notimpl},
+    {"ole32.dll", "OleGetClipboard", 1, m_e_notimpl},
+    {"ole32.dll", "OleSetClipboard", 1, m_e_notimpl},
+    {"ole32.dll", "RegisterDragDrop", 2, m_e_notimpl},
+    {"ole32.dll", "RevokeDragDrop", 1, m_e_notimpl},
+    {"ole32.dll", "ReleaseStgMedium", 1, nullptr},
+    {"ole32.dll", "StringFromGUID2", 3, nullptr},
     // DirectX and third-party DLLs are owned by later tasks; these entries only
     // record the callee's pop count so an early call cannot unbalance the stack.
     // Direct3D 9, D3DX 9 and DirectInput 8: a shader-era game's graphics and

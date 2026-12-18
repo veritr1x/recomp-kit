@@ -1102,6 +1102,57 @@ void k__lcreat(X86 *c) {
                                     {arg(c, 0), 0xc0000000u, 3, 0, 2 /* CREATE_ALWAYS */,
                                      arg(c, 1) ? arg(c, 1) : 0x80, 0})));
 }
+void k_GetFileAttributesA(X86 *c);
+// GetTempFileNameA(path, prefix, unique, out): <path>\<3 prefix chars><hex>.TMP.
+// With unique 0 the number is chosen and the file created, empty, so the
+// name is taken; a number already in use moves on to the next. Director's
+// Font Xtra writes each embedded font to such a file to load it.
+void k_GetTempFileNameA(X86 *c) {
+    static uint32_t next = 1;
+    const uint32_t out = arg(c, 3);
+    std::string dir = gm_str(arg(c, 0), 260), prefix = gm_str(arg(c, 1), 3);
+    if (!out || !gm_valid(out, 260) || dir.empty()) {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        set_eax(c, 0);
+        return;
+    }
+    if (dir.back() != '\\' && dir.back() != '/')
+        dir += '\\';
+    auto name = [&](uint32_t n) {
+        char hex[8];
+        snprintf(hex, sizeof hex, "%X", n & 0xffff);
+        return dir + prefix + hex + ".TMP";
+    };
+    const uint32_t unique = arg(c, 2) & 0xffff;
+    if (unique) {
+        if (name(unique).size() >= 260) {
+            set_last_error(206); // ERROR_FILENAME_EXCED_RANGE
+            set_eax(c, 0);
+            return;
+        }
+        gm_put_str(out, name(unique).c_str(), 260);
+        set_eax(c, unique);
+        return;
+    }
+    for (uint32_t tries = 0; tries < 0xffff; ++tries, next = next % 0xffff + 1) {
+        const std::string path = name(next);
+        if (path.size() >= 260)
+            break;
+        gm_put_str(out, path.c_str(), 260);
+        if (file_call(c, k_GetFileAttributesA, {out}) != 0xffffffffu)
+            continue; // taken
+        const uint32_t h =
+            file_call(c, k_CreateFileA, {out, 0xc0000000u, 0, 0, 1 /* CREATE_NEW */, 0x80, 0});
+        if (h == 0xffffffffu)
+            break;
+        file_call(c, k_CloseHandle, {h});
+        set_eax(c, next);
+        next = next % 0xffff + 1;
+        return;
+    }
+    wr8(out, 0);
+    set_eax(c, 0);
+}
 static void l_read_write(X86 *c, void (*fn)(X86 *)) {
     uint32_t done = heap_alloc(4, true);
     uint32_t ok = file_call(c, fn, {hfile_handle(arg(c, 0)), arg(c, 1), arg(c, 2), done, 0});
@@ -6093,6 +6144,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "_lread", 3, k__lread},
     {"KERNEL32.dll", "_lwrite", 3, k__lwrite},
     // The "huge" forms take a 32-bit count too; in Win32 they are the same calls.
+    {"KERNEL32.dll", "GetTempFileNameA", 4, k_GetTempFileNameA},
     {"KERNEL32.dll", "_hread", 3, k__lread},
     {"KERNEL32.dll", "_hwrite", 3, k__lwrite},
     {"KERNEL32.dll", "_llseek", 3, k__llseek},
