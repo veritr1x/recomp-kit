@@ -87,6 +87,8 @@ enum ComIface : uint16_t {
     IF_MEDIASEEKING,     // IMediaSeeking
     IF_BASICAUDIO,       // IBasicAudio
     IF_MEDIAPOSITION,    // IMediaPosition
+    IF_VIDEOWINDOW,      // IVideoWindow: a film graph's picture window
+    IF_BASICVIDEO,       // IBasicVideo: a film graph's picture size
     IF_ENUMFILTERS,      // IEnumFilters over the graph's (empty) filter list
     IF_DDMEDIASTREAM,    // IDirectDrawMediaStream: a multimedia stream's video
     IF_DDSTREAMSAMPLE,   // IDirectDrawStreamSample: one frame in a DirectDraw surface

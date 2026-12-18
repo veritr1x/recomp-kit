@@ -150,6 +150,9 @@ void fmod_frame_pump(X86 *c);
 void soundlib_frame_pump(X86 *c);
 // Keeps a DirectShow graph's audio channel fed and posts its completion.
 void dshow_frame_pump(X86 *c);
+// True while a film a filter graph plays (CLSID_FilterGraph, RenderFile) is
+// on screen; mf_owns_the_screen includes it.
+bool dshow_film_owns_screen();
 // Advances a playing media session: decodes to the wall clock, presents the
 // video frame that is due, tops the audio stream up, and hands the player the
 // events it armed for with BeginGetEvent.

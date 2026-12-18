@@ -47,6 +47,7 @@
 #include "mf_media.h"
 #include "mp3_source.h"
 #include "../runtime/memory.h"
+#include "../runtime/display_seam.h"
 #include "../runtime/win32.h"
 
 #include <stdio.h>
@@ -143,6 +144,12 @@ const uint8_t IID_IMediaPosition_[16] =
     IID_BYTES(0x56a868b2, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 const uint8_t IID_IBasicAudio_[16] =
     IID_BYTES(0x56a868b3, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
+const uint8_t IID_IVideoWindow_[16] =
+    IID_BYTES(0x56a868b4, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
+const uint8_t IID_IBasicVideo_[16] =
+    IID_BYTES(0x56a868b5, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
+const uint8_t CLSID_FilterGraph_[16] =
+    IID_BYTES(0xe436ebb3, 0x524f, 0x11ce, 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 const uint8_t IID_IMediaEvent_[16] =
     IID_BYTES(0x56a868b6, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 const uint8_t IID_IMediaEventEx_[16] =
@@ -1741,6 +1748,427 @@ DX_STUB(DISP_GetTypeInfo, E_NOTIMPL)
 DX_STUB(DISP_GetIDsOfNames, E_NOTIMPL)
 DX_STUB(DISP_Invoke, E_NOTIMPL)
 
+// ===========================================================================
+// A film played by a filter graph of its own: CoCreateInstance(CLSID_
+// FilterGraph), IGraphBuilder::RenderFile, then IMediaControl::Run with the
+// picture in an IVideoWindow over the game's window and EC_COMPLETE posted
+// to the window IMediaEventEx::SetNotifyWindow named. The file is decoded
+// with FFmpeg (mf_media.h): frames go to the screen through
+// host_display_present_window, paced by the wall clock, the soundtrack to one
+// host channel. The graph's other views (IMediaSeeking, IBasicAudio) answer
+// as a stream graph's do.
+// ===========================================================================
+struct GraphFilm {
+    std::unique_ptr<mf::Media> media;
+    bool loaded = false, running = false, paused = false, done = false;
+    double position = 0, clock0 = 0;
+    mf::VideoFrame cur, next;
+    bool have_cur = false, have_next = false;
+    int32_t channel = -1;
+    bool audio_started = false;
+    std::deque<uint32_t> events;
+    uint32_t event = 0; // GetEventHandle's manual-reset event
+    uint32_t notify_hwnd = 0, notify_msg = 0, notify_param = 0;
+    int32_t rect[4] = {0, 0, 0, 0}; // SetWindowPosition, in display pixels
+    uint32_t window_props[48] = {0};
+    std::vector<uint32_t> screen;
+};
+std::map<uint32_t, std::unique_ptr<GraphFilm>> &graph_films() {
+    static auto *m = new std::map<uint32_t, std::unique_ptr<GraphFilm>>();
+    return *m;
+}
+GraphFilm *gfilm_of(X86 *c) {
+    ComObj *g = com_this_arg(c);
+    if (!g || g->kind != K_GRAPH)
+        return nullptr;
+    auto it = graph_films().find(g->id);
+    return it == graph_films().end() ? nullptr : it->second.get();
+}
+double gfilm_now() {
+    using clock = std::chrono::steady_clock;
+    static const clock::time_point t0 = clock::now();
+    return std::chrono::duration<double>(clock::now() - t0).count();
+}
+void gfilm_audio_stop(GraphFilm &f) {
+    if (f.channel >= 0) {
+        host_audio_stop(f.channel);
+        dx_free_audio_channel(f.channel);
+        f.channel = -1;
+    }
+    f.audio_started = false;
+}
+void gfilm_feed_audio(GraphFilm &f) {
+    if (!f.media || !f.media->has_audio())
+        return;
+    const uint32_t ahead = (uint32_t)f.media->audio_rate() * f.media->audio_channels();
+    if (f.audio_started && host_audio_queued_bytes(f.channel) >= ahead)
+        return;
+    std::vector<int16_t> pcm = f.media->take_audio();
+    if (pcm.empty())
+        return;
+    if (!f.audio_started) {
+        if (f.channel < 0)
+            f.channel = dx_alloc_audio_channel();
+        if (f.channel < 0)
+            return;
+        HostAudioPlay p{};
+        p.channel = f.channel;
+        p.pcm = pcm.data();
+        p.bytes = (uint32_t)pcm.size() * 2;
+        p.sample_rate = f.media->audio_rate();
+        p.channels = f.media->audio_channels();
+        p.bits = 16;
+        host_audio_play(&p);
+        f.audio_started = host_audio_stream(f.channel) >= 0;
+    } else {
+        host_audio_queue(f.channel, pcm.data(), (uint32_t)pcm.size() * 2);
+    }
+}
+// The frame on a black display-sized screen, where SetWindowPosition put the
+// video window (centred at its own size when it was never placed).
+void gfilm_present(GraphFilm &f, const mf::VideoFrame &v) {
+    uint32_t mw = 0, mh = 0, bpp = 0;
+    win32_display_mode(&mw, &mh, &bpp);
+    if (!mw || !mh) {
+        mw = (uint32_t)v.width;
+        mh = (uint32_t)v.height;
+    }
+    int x = f.rect[0], y = f.rect[1], w = f.rect[2], h = f.rect[3];
+    if (w <= 0 || h <= 0) {
+        w = v.width;
+        h = v.height;
+        x = ((int)mw - w) / 2;
+        y = ((int)mh - h) / 2;
+    }
+    f.screen.assign((size_t)mw * mh, 0xff000000u);
+    for (int dy = 0; dy < h; ++dy) {
+        const int oy = y + dy;
+        if (oy < 0 || oy >= (int)mh)
+            continue;
+        const uint32_t *row = v.argb.data() + (size_t)(dy * v.height / h) * v.width;
+        for (int dx = 0; dx < w; ++dx) {
+            const int ox = x + dx;
+            if (ox >= 0 && ox < (int)mw)
+                f.screen[(size_t)oy * mw + ox] = 0xff000000u | row[dx * v.width / w];
+        }
+    }
+    host_display_present_window(f.screen.data(), (int)mw, (int)mh);
+}
+void gfilm_post(GraphFilm &f, uint32_t code) {
+    f.events.push_back(code);
+    if (f.event)
+        win32_signal_event(f.event, false);
+    if (f.notify_hwnd && f.notify_msg)
+        host_post_message(f.notify_hwnd, f.notify_msg, 0, f.notify_param);
+}
+// Shows the newest frame that is due, keeps the soundtrack fed, and posts
+// EC_COMPLETE once both have run out.
+void gfilm_advance(GraphFilm &f) {
+    if (!f.running)
+        return;
+    if (!f.media) { // undecodable: over before it starts
+        f.running = false;
+        f.done = true;
+        gfilm_post(f, EC_COMPLETE);
+        return;
+    }
+    const double t = f.position + (gfilm_now() - f.clock0);
+    bool show = false;
+    if (f.have_next && f.next.pts <= t) {
+        f.cur = std::move(f.next);
+        f.have_next = false;
+        f.have_cur = show = true;
+    }
+    while (!f.have_next && !f.done) {
+        mf::VideoFrame v;
+        if (!f.media->next_video(&v)) {
+            f.done = true;
+            break;
+        }
+        if (v.pts <= t) {
+            f.cur = std::move(v);
+            f.have_cur = show = true;
+        } else {
+            f.next = std::move(v);
+            f.have_next = true;
+        }
+    }
+    gfilm_feed_audio(f);
+    if (show && f.have_cur)
+        gfilm_present(f, f.cur);
+    if (f.done && !f.have_next && (!f.audio_started || !host_audio_queued_bytes(f.channel))) {
+        f.running = false;
+        gfilm_audio_stop(f);
+        gfilm_post(f, EC_COMPLETE);
+    }
+}
+
+ComObj *filmgraph_create() {
+    ComObj *g = com_new(K_GRAPH);
+    if (g)
+        graph_films()[g->id] = std::make_unique<GraphFilm>();
+    return g;
+}
+void filmgraph_destroy(ComObj *g) {
+    auto it = graph_films().find(g->id);
+    if (it == graph_films().end())
+        return;
+    gfilm_audio_stop(*it->second);
+    graph_films().erase(it);
+}
+
+// RenderFile(lpwstrFile, lpwstrPlayList)
+void gfilm_RenderFile(X86 *c, GraphFilm &f) {
+    const std::string guest = read_wide(arg(c, 1));
+    const std::string host = win32_host_path_op(guest, WIN32_FILE_READ);
+    if (host.empty()) {
+        LOGW("dshow: RenderFile %s: not found", guest.c_str());
+        com_ret(c, 0x80070002u); // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+        return;
+    }
+    gfilm_audio_stop(f);
+    f.media = std::make_unique<mf::Media>();
+    if (!f.media->open(host) || (!f.media->has_video() && !f.media->has_audio())) {
+        // A build without a decoder plays the film as already over, so a
+        // game that waits for EC_COMPLETE moves on.
+        LOGW("dshow: cannot decode %s; it will end at once", guest.c_str());
+        f.media.reset();
+    }
+    f.loaded = true;
+    f.done = f.have_cur = f.have_next = f.running = f.paused = false;
+    f.position = 0;
+    f.events.clear();
+    if (f.media)
+        LOGV("dshow: film %s, %dx%d", guest.c_str(), f.media->width(), f.media->height());
+    com_ret(c, S_OK);
+}
+void gfilm_Run(X86 *c, GraphFilm &f) {
+    if (!f.loaded) {
+        com_ret(c, 0x80040209u);
+        return;
+    }
+    if (!f.running && !f.done) {
+        f.running = true;
+        f.paused = false;
+        f.clock0 = gfilm_now();
+    }
+    com_ret(c, S_OK);
+}
+void gfilm_halt(GraphFilm &f, bool paused) {
+    if (f.running)
+        f.position += gfilm_now() - f.clock0;
+    f.running = false;
+    f.paused = paused;
+    gfilm_audio_stop(f);
+}
+
+// --- IVideoWindow: the picture's window is the screen. Properties are kept
+// and read back; the position places the picture.
+GraphFilm *video_film(X86 *c) {
+    return gfilm_of(c);
+}
+template <int Slot> void VW_put(X86 *c) {
+    if (GraphFilm *f = video_film(c)) {
+        f->window_props[Slot] = arg(c, 1);
+        if (Slot >= 14 && Slot <= 21) { // Left, Width, Top, Height setters
+            static const int idx[] = {0, 2, 1, 3};
+            f->rect[idx[(Slot - 14) / 2]] = (int32_t)arg(c, 1);
+        }
+    }
+    com_ret(c, S_OK);
+}
+template <int Slot> void VW_get(X86 *c) {
+    uint32_t out = arg(c, 1);
+    if (!out || !gm_valid(out, 4)) {
+        com_ret(c, E_POINTER);
+        return;
+    }
+    GraphFilm *f = video_film(c);
+    uint32_t v = f ? f->window_props[Slot - 1] : 0;
+    if (f && Slot >= 15 && Slot <= 22) {
+        static const int idx[] = {0, 2, 1, 3};
+        v = (uint32_t)f->rect[idx[(Slot - 15) / 2]];
+    }
+    wr32(out, v);
+    com_ret(c, S_OK);
+}
+void VW_SetWindowPosition(X86 *c) {
+    if (GraphFilm *f = video_film(c))
+        for (int i = 0; i < 4; ++i)
+            f->rect[i] = (int32_t)arg(c, 1 + i);
+    com_ret(c, S_OK);
+}
+void VW_GetWindowPosition(X86 *c) {
+    GraphFilm *f = video_film(c);
+    for (int i = 0; i < 4; ++i) {
+        uint32_t out = arg(c, 1 + i);
+        if (out && gm_valid(out, 4))
+            wr32(out, f ? (uint32_t)f->rect[i] : 0);
+    }
+    com_ret(c, S_OK);
+}
+void VW_IdealSize(X86 *c) {
+    GraphFilm *f = video_film(c);
+    uint32_t w = arg(c, 1), h = arg(c, 2);
+    if (w && gm_valid(w, 4))
+        wr32(w, f && f->media ? (uint32_t)f->media->width() : 0);
+    if (h && gm_valid(h, 4))
+        wr32(h, f && f->media ? (uint32_t)f->media->height() : 0);
+    com_ret(c, S_OK);
+}
+DX_STUB(VW_NotifyOwnerMessage, S_OK)
+DX_STUB(VW_SetWindowForeground, S_OK)
+DX_STUB(VW_HideCursor, S_OK)
+const ComMethod g_videowindow[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"GetTypeInfoCount", 2, DISP_GetTypeInfoCount},
+    {"GetTypeInfo", 4, DISP_GetTypeInfo},
+    {"GetIDsOfNames", 6, DISP_GetIDsOfNames},
+    {"Invoke", 9, DISP_Invoke},
+    {"put_Caption", 2, VW_put<0>},
+    {"get_Caption", 2, VW_get<1>},
+    {"put_WindowStyle", 2, VW_put<2>},
+    {"get_WindowStyle", 2, VW_get<3>},
+    {"put_WindowStyleEx", 2, VW_put<4>},
+    {"get_WindowStyleEx", 2, VW_get<5>},
+    {"put_AutoShow", 2, VW_put<6>},
+    {"get_AutoShow", 2, VW_get<7>},
+    {"put_WindowState", 2, VW_put<8>},
+    {"get_WindowState", 2, VW_get<9>},
+    {"put_BackgroundPalette", 2, VW_put<10>},
+    {"get_BackgroundPalette", 2, VW_get<11>},
+    {"put_Visible", 2, VW_put<12>},
+    {"get_Visible", 2, VW_get<13>},
+    {"put_Left", 2, VW_put<14>},
+    {"get_Left", 2, VW_get<15>},
+    {"put_Width", 2, VW_put<16>},
+    {"get_Width", 2, VW_get<17>},
+    {"put_Top", 2, VW_put<18>},
+    {"get_Top", 2, VW_get<19>},
+    {"put_Height", 2, VW_put<20>},
+    {"get_Height", 2, VW_get<21>},
+    {"put_Owner", 2, VW_put<22>},
+    {"get_Owner", 2, VW_get<23>},
+    {"put_MessageDrain", 2, VW_put<24>},
+    {"get_MessageDrain", 2, VW_get<25>},
+    {"get_BorderColor", 2, VW_get<27>},
+    {"put_BorderColor", 2, VW_put<26>},
+    {"get_FullScreenMode", 2, VW_get<29>},
+    {"put_FullScreenMode", 2, VW_put<28>},
+    {"SetWindowForeground", 2, VW_SetWindowForeground},
+    {"NotifyOwnerMessage", 5, VW_NotifyOwnerMessage},
+    {"SetWindowPosition", 5, VW_SetWindowPosition},
+    {"GetWindowPosition", 5, VW_GetWindowPosition},
+    {"GetMinIdealImageSize", 3, VW_IdealSize},
+    {"GetMaxIdealImageSize", 3, VW_IdealSize},
+    {"GetRestorePosition", 5, VW_GetWindowPosition},
+    {"HideCursor", 2, VW_HideCursor},
+    {"IsCursorHidden", 2, VW_get<31>},
+};
+
+// --- IBasicVideo: the film's size; source and destination rectangles are
+// the whole picture and the window.
+void BV_dim(X86 *c, bool height) {
+    GraphFilm *f = gfilm_of(c);
+    uint32_t out = arg(c, 1);
+    if (!out || !gm_valid(out, 4)) {
+        com_ret(c, E_POINTER);
+        return;
+    }
+    wr32(out, f && f->media ? (uint32_t)(height ? f->media->height() : f->media->width()) : 0);
+    com_ret(c, f && f->media ? S_OK : 0x80040209u);
+}
+void BV_get_VideoWidth(X86 *c) {
+    BV_dim(c, false);
+}
+void BV_get_VideoHeight(X86 *c) {
+    BV_dim(c, true);
+}
+void BV_get_zero(X86 *c) {
+    uint32_t out = arg(c, 1);
+    if (out && gm_valid(out, 4))
+        wr32(out, 0);
+    com_ret(c, S_OK);
+}
+void BV_get_AvgTimePerFrame(X86 *c) {
+    uint32_t out = arg(c, 1);
+    if (out && gm_valid(out, 8)) {
+        double v = 1.0 / 25.0;
+        memcpy(gm_ptr(out), &v, 8);
+    }
+    com_ret(c, S_OK);
+}
+void BV_GetVideoSize(X86 *c) {
+    GraphFilm *f = gfilm_of(c);
+    uint32_t w = arg(c, 1), h = arg(c, 2);
+    if (!w || !h || !gm_valid(w, 4) || !gm_valid(h, 4)) {
+        com_ret(c, E_POINTER);
+        return;
+    }
+    wr32(w, f && f->media ? (uint32_t)f->media->width() : 0);
+    wr32(h, f && f->media ? (uint32_t)f->media->height() : 0);
+    com_ret(c, f && f->media ? S_OK : 0x80040209u);
+}
+void BV_GetPosition(X86 *c) {
+    GraphFilm *f = gfilm_of(c);
+    const uint32_t v[4] = {0, 0, f && f->media ? (uint32_t)f->media->width() : 0,
+                           f && f->media ? (uint32_t)f->media->height() : 0};
+    for (int i = 0; i < 4; ++i) {
+        uint32_t out = arg(c, 1 + i);
+        if (out && gm_valid(out, 4))
+            wr32(out, v[i]);
+    }
+    com_ret(c, S_OK);
+}
+DX_STUB(BV_put, S_OK)
+DX_STUB(BV_set4, S_OK)
+DX_STUB(BV_none, S_OK)
+DX_STUB(BV_GetVideoPaletteEntries, 0x80040260u)
+DX_STUB(BV_GetCurrentImage, E_NOTIMPL)
+const ComMethod g_basicvideo[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"GetTypeInfoCount", 2, DISP_GetTypeInfoCount},
+    {"GetTypeInfo", 4, DISP_GetTypeInfo},
+    {"GetIDsOfNames", 6, DISP_GetIDsOfNames},
+    {"Invoke", 9, DISP_Invoke},
+    {"get_AvgTimePerFrame", 2, BV_get_AvgTimePerFrame},
+    {"get_BitRate", 2, BV_get_zero},
+    {"get_BitErrorRate", 2, BV_get_zero},
+    {"get_VideoWidth", 2, BV_get_VideoWidth},
+    {"get_VideoHeight", 2, BV_get_VideoHeight},
+    {"put_SourceLeft", 2, BV_put},
+    {"get_SourceLeft", 2, BV_get_zero},
+    {"put_SourceWidth", 2, BV_put},
+    {"get_SourceWidth", 2, BV_get_VideoWidth},
+    {"put_SourceTop", 2, BV_put},
+    {"get_SourceTop", 2, BV_get_zero},
+    {"put_SourceHeight", 2, BV_put},
+    {"get_SourceHeight", 2, BV_get_VideoHeight},
+    {"put_DestinationLeft", 2, BV_put},
+    {"get_DestinationLeft", 2, BV_get_zero},
+    {"put_DestinationWidth", 2, BV_put},
+    {"get_DestinationWidth", 2, BV_get_VideoWidth},
+    {"put_DestinationTop", 2, BV_put},
+    {"get_DestinationTop", 2, BV_get_zero},
+    {"put_DestinationHeight", 2, BV_put},
+    {"get_DestinationHeight", 2, BV_get_VideoHeight},
+    {"SetSourcePosition", 5, BV_set4},
+    {"GetSourcePosition", 5, BV_GetPosition},
+    {"SetDefaultSourcePosition", 1, BV_none},
+    {"SetDestinationPosition", 5, BV_set4},
+    {"GetDestinationPosition", 5, BV_GetPosition},
+    {"SetDefaultDestinationPosition", 1, BV_none},
+    {"GetVideoSize", 3, BV_GetVideoSize},
+    {"GetVideoPaletteEntries", 5, BV_GetVideoPaletteEntries},
+    {"GetCurrentImage", 3, BV_GetCurrentImage},
+    {"IsUsingDefaultSource", 1, BV_none},
+    {"IsUsingDefaultDestination", 1, BV_none},
+};
+
 // --- IEnumFilters: the graph has no filters, and an enumerator that fetches
 // nothing is how a graph says so. A game that lists the filters for its log
 // walks an empty list rather than reporting a failed enumeration.
@@ -1831,7 +2259,13 @@ DX_STUB(GB_Disconnect, E_NOTIMPL)
 DX_STUB(GB_SetDefaultSyncSource, S_OK)
 DX_STUB(GB_Connect, E_NOTIMPL)
 DX_STUB(GB_Render, E_NOTIMPL)
-DX_STUB(GB_RenderFile, E_NOTIMPL)
+void GB_RenderFile(X86 *c) {
+    if (GraphFilm *f = gfilm_of(c)) {
+        gfilm_RenderFile(c, *f);
+        return;
+    }
+    com_ret(c, E_NOTIMPL);
+}
 DX_STUB(GB_AddSourceFilter, E_NOTIMPL)
 DX_STUB(GB_SetLogFile, S_OK)
 DX_STUB(GB_Abort, S_OK)
@@ -1860,6 +2294,10 @@ const ComMethod g_graph[] = {
 
 // --- IMediaControl
 void MC_Run(X86 *c) {
+    if (GraphFilm *f = gfilm_of(c)) {
+        gfilm_Run(c, *f);
+        return;
+    }
     GraphThis t = graph_this(c);
     if (!t.s) {
         com_ret(c, E_FAIL);
@@ -1879,6 +2317,11 @@ void MC_Run(X86 *c) {
 // Pause and Stop both silence the channel and keep the position, which is
 // what a later Run continues from; DirectShow's Stop keeps it too.
 void MC_Pause(X86 *c) {
+    if (GraphFilm *f = gfilm_of(c)) {
+        gfilm_halt(*f, true);
+        com_ret(c, S_OK);
+        return;
+    }
     GraphThis t = graph_this(c);
     if (!t.s) {
         com_ret(c, E_FAIL);
@@ -1890,6 +2333,11 @@ void MC_Pause(X86 *c) {
 }
 
 void MC_Stop(X86 *c) {
+    if (GraphFilm *f = gfilm_of(c)) {
+        gfilm_halt(*f, false);
+        com_ret(c, S_OK);
+        return;
+    }
     GraphThis t = graph_this(c);
     if (!t.s) {
         com_ret(c, E_FAIL);
@@ -1902,8 +2350,17 @@ void MC_Stop(X86 *c) {
 
 // GetState(msTimeout, pfs)
 void MC_GetState(X86 *c) {
-    GraphThis t = graph_this(c);
     uint32_t out = arg(c, 2);
+    if (GraphFilm *f = gfilm_of(c)) {
+        if (!out || !gm_valid(out, 4)) {
+            com_ret(c, E_POINTER);
+            return;
+        }
+        wr32(out, f->running ? State_Running : f->paused ? State_Paused : State_Stopped);
+        com_ret(c, S_OK);
+        return;
+    }
+    GraphThis t = graph_this(c);
     if (!t.s) {
         com_ret(c, E_FAIL);
         return;
@@ -1943,8 +2400,19 @@ const ComMethod g_mediacontrol[] = {
 // --- IMediaEventEx. The completion event is a manual-reset event that stays
 // set while the queue holds anything, as the real graph's does.
 void ME_GetEventHandle(X86 *c) {
-    GraphThis t = graph_this(c);
     uint32_t out = arg(c, 1);
+    if (GraphFilm *f = gfilm_of(c)) {
+        if (!out || !gm_valid(out, 4)) {
+            com_ret(c, E_POINTER);
+            return;
+        }
+        if (!f->event)
+            f->event = win32_create_event(true, !f->events.empty());
+        wr32(out, f->event);
+        com_ret(c, S_OK);
+        return;
+    }
+    GraphThis t = graph_this(c);
     if (!t.s) {
         com_ret(c, E_FAIL);
         return;
@@ -1963,8 +2431,26 @@ void ME_GetEventHandle(X86 *c) {
 // E_ABORT when there is none. The timeout is not waited: the pump that would
 // produce an event runs on the frame, not here.
 void ME_GetEvent(X86 *c) {
-    GraphThis t = graph_this(c);
     uint32_t code = arg(c, 1), p1 = arg(c, 2), p2 = arg(c, 3);
+    if (GraphFilm *f = gfilm_of(c)) {
+        if (f->events.empty()) {
+            com_ret(c, E_ABORT);
+            return;
+        }
+        uint32_t ev = f->events.front();
+        f->events.pop_front();
+        if (code && gm_valid(code, 4))
+            wr32(code, ev);
+        if (p1 && gm_valid(p1, 4))
+            wr32(p1, 0);
+        if (p2 && gm_valid(p2, 4))
+            wr32(p2, 0);
+        if (f->events.empty() && f->event)
+            win32_reset_event(f->event);
+        com_ret(c, S_OK);
+        return;
+    }
+    GraphThis t = graph_this(c);
     if (!t.s) {
         com_ret(c, E_FAIL);
         return;
@@ -1989,8 +2475,15 @@ void ME_GetEvent(X86 *c) {
 // WaitForCompletion(msTimeout, pEvCode): answers from what has happened;
 // nothing blocks here.
 void ME_WaitForCompletion(X86 *c) {
-    GraphThis t = graph_this(c);
     uint32_t out = arg(c, 2);
+    if (GraphFilm *f = gfilm_of(c)) {
+        bool done = f->loaded && f->done && !f->running;
+        if (out && gm_valid(out, 4))
+            wr32(out, done ? EC_COMPLETE : 0);
+        com_ret(c, done ? S_OK : E_ABORT);
+        return;
+    }
+    GraphThis t = graph_this(c);
     if (!t.s) {
         com_ret(c, E_FAIL);
         return;
@@ -2004,7 +2497,16 @@ void ME_WaitForCompletion(X86 *c) {
 DX_STUB(ME_CancelDefaultHandling, S_OK)
 DX_STUB(ME_RestoreDefaultHandling, S_OK)
 DX_STUB(ME_FreeEventParams, S_OK)
-DX_STUB(ME_SetNotifyWindow, S_OK)
+// SetNotifyWindow(hwnd, lMsg, lInstanceData): a film graph posts lMsg to
+// hwnd, with lInstanceData, whenever it queues an event.
+void ME_SetNotifyWindow(X86 *c) {
+    if (GraphFilm *f = gfilm_of(c)) {
+        f->notify_hwnd = arg(c, 1);
+        f->notify_msg = arg(c, 2);
+        f->notify_param = arg(c, 3);
+    }
+    com_ret(c, S_OK);
+}
 
 void ME_SetNotifyFlags(X86 *c) {
     GraphThis t = graph_this(c);
@@ -2475,6 +2977,19 @@ ComObj *audiodata_create() {
 void dshow_frame_pump(X86 *) {
     for (auto &entry : sources())
         pump(entry.second);
+    for (auto &entry : graph_films())
+        gfilm_advance(*entry.second);
+}
+
+// True while a film graph is on screen: from its first frame until it ends or
+// stops, the screen is the film's, as a real video window over the game's.
+bool dshow_film_owns_screen() {
+    for (auto &entry : graph_films()) {
+        const GraphFilm &f = *entry.second;
+        if (f.running && f.have_cur && f.media && f.media->has_video())
+            return true;
+    }
+    return false;
 }
 
 void dshow_register() {
@@ -2503,6 +3018,15 @@ void dshow_register() {
                std::size(g_mediaposition));
     com_define(IF_ENUMFILTERS, "QUARTZ.dll", "IEnumFilters", g_enumfilters,
                std::size(g_enumfilters));
+    com_define(IF_VIDEOWINDOW, "QUARTZ.dll", "IVideoWindow", g_videowindow,
+               std::size(g_videowindow));
+    com_define(IF_BASICVIDEO, "QUARTZ.dll", "IBasicVideo", g_basicvideo, std::size(g_basicvideo));
+    com_bind(IF_VIDEOWINDOW, K_GRAPH);
+    com_bind(IF_BASICVIDEO, K_GRAPH);
+    com_register_iid(IF_VIDEOWINDOW, IID_IVideoWindow_);
+    com_register_iid(IF_BASICVIDEO, IID_IBasicVideo_);
+    com_set_destructor(K_GRAPH, filmgraph_destroy);
+    com_register_class(CLSID_FilterGraph_, "FilterGraph", IF_GRAPH, filmgraph_create);
     com_define(IF_DDMEDIASTREAM, "AMSTREAM.dll", "IDirectDrawMediaStream", g_ddmediastream,
                std::size(g_ddmediastream));
     com_define(IF_DDSTREAMSAMPLE, "AMSTREAM.dll", "IDirectDrawStreamSample", g_ddstreamsample,
@@ -2555,4 +3079,5 @@ void dshow_reset() {
     // The guest heap the rings and events lived in is gone with mem_init;
     // the host channels are released by the audio reset.
     sources().clear();
+    graph_films().clear();
 }
