@@ -3418,11 +3418,12 @@ class Translator(object):
         ranged = None if byte_offset else self.index_range(fn, i, op.index)
         if ranged is not None:
             lo, hi, holes = ranged
+            tables = self.function_table_bases(fn) if holes else ()
             targets = []
             for k in range(lo, hi + 1):
                 t = self.image.rd32(dword_base + 4 * k)
-                if holes and not (t is not None and (self.is_block_entry(fn, t)
-                                                     or self.plausible_code(t))):
+                if holes and (t in tables or not (t is not None and (self.is_block_entry(fn, t)
+                                                                     or self.plausible_code(t)))):
                     # A masked index the guards never produce: the slot
                     # holds whatever the compiler put there, usually code.
                     self.stats["_jmp_table_holes"] += 1
@@ -3454,6 +3455,22 @@ class Translator(object):
         if targets:
             self.table_ranges.add((dword_base, dword_base + 4 * len(targets)))
         return targets or None
+
+    def function_table_bases(self, fn):
+        """The displacements of every table-shaped jump in `fn`.
+
+        A hole in a masked table holds whatever the assembler put there. In
+        the Windows 2000/XP msvcrt.dll (its memcpy rearranged by Microsoft's
+        basic-block tools) slot 0 of CopyUnAlignVec holds the address of the
+        next table, TrailUpVec, which sits in .text and disassembles, so it
+        passed as code and was translated as a function of table bytes. An
+        address another jump in the same function indexes is table storage,
+        never a case."""
+        bases = set()
+        for ins in fn.insns:
+            if self.is_table_site(ins):
+                bases.add(parse_operand(ins.ops[0]).disp)
+        return bases
 
     #: Guards that branch TO a jump when the index is in range: `JC` after
     #: `CMP idx,N` leaves 0..N-1 at the target, after `SUB idx,N` -N..-1.
