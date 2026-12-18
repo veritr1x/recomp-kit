@@ -257,6 +257,18 @@ def test_discovered_reaches_the_translator(tmp_path, monkeypatch):
     assert calls[0][calls[0].index("--discovered") + 1] == str(tmp_path / "discovery.txt")
 
 
+def test_discovered_reaches_each_auxiliary_module(tmp_path, monkeypatch):
+    """A run records the code it missed in the EXE and its DLLs alike; the
+    module translations pick their own addresses out of the same file."""
+    calls = []
+    monkeypatch.setattr(build.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    (tmp_path / "stage").mkdir()
+    build.run_translator(tmp_path / "stage", tmp_path, tmp_path / "build", aux_modules=("dirapi",),
+                         discovered=tmp_path / "discovery.txt")
+    assert len(calls) == 2
+    assert calls[1][calls[1].index("--discovered") + 1] == str(tmp_path / "discovery.txt")
+
+
 def test_no_table_gap_flag_by_default(tmp_path, monkeypatch):
     calls = []
     monkeypatch.setattr(build.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
