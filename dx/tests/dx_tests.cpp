@@ -2065,6 +2065,25 @@ static int coverage_sum(const HostBlitRecord *r) {
     return n;
 }
 
+// Blt with DDBLT_ROP and no source: BLACKNESS and WHITENESS fill (Gruntz
+// clears its surfaces this way); any other raster operation needs a source.
+static void test_blt_rop_fill() {
+    uint32_t sp = make_offscreen_for_test(8, 8, 8);
+    CHECK(sp != 0);
+    ComObj *o = rec_obj(sp);
+    fill_for_test(sp, 5);
+    uint32_t fx = sc(0xc80);
+    gm_zero(fx, DDBLTFX_SIZE);
+    wr32(fx + DDBLTFX_OFF_dwROP, ROP_BLACKNESS);
+    CHECK_EQ(call_method(sp, S_Blt, {0, 0, 0, DDBLT_ROP | DDBLT_WAIT, fx}), DD_OK);
+    CHECK_EQ(rd8(o->pixels + 3 * o->pitch + 3), 0u);
+    wr32(fx + DDBLTFX_OFF_dwROP, ROP_WHITENESS);
+    CHECK_EQ(call_method(sp, S_Blt, {0, 0, 0, DDBLT_ROP | DDBLT_WAIT, fx}), DD_OK);
+    CHECK_EQ(rd8(o->pixels + 7 * o->pitch + 7), 0xffu);
+    wr32(fx + DDBLTFX_OFF_dwROP, 0x00CC0020u); // SRCCOPY
+    CHECK_EQ(call_method(sp, S_Blt, {0, 0, 0, DDBLT_ROP | DDBLT_WAIT, fx}), DDERR_INVALIDPARAMS);
+}
+
 static void test_record_basic_and_coverage() {
     rec_reset();
     uint32_t rt = make_render_target_for_test(640, 480, 8);
@@ -13396,6 +13415,7 @@ int main() {
         {"fullscreen swap chain sets the desktop mode",
          test_fullscreen_swapchain_sets_the_desktop_mode},
         {"display ABI", test_display_abi},
+        {"Blt ROP fill", test_blt_rop_fill},
         {"record and coverage", test_record_basic_and_coverage},
         {"keyed blit coverage", test_keyed_blit_coverage_and_key_values},
         {"fill, upload, flags", test_fill_upload_and_flags},

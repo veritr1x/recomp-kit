@@ -2840,12 +2840,18 @@ void Surface_Blt(X86 *c) {
     }
 
     bool have_fx = fx && gm_valid(fx, DDBLTFX_SIZE);
-    if (flags & DDBLT_COLORFILL) {
+    // A raster operation with no source fills: BLACKNESS clears to zero and
+    // WHITENESS sets every bit (Gruntz clears its surfaces with BLACKNESS).
+    const uint32_t rop = have_fx && (flags & DDBLT_ROP) ? rd32(fx + DDBLTFX_OFF_dwROP) : 0;
+    const bool rop_fill = !src && (rop == ROP_BLACKNESS || rop == ROP_WHITENESS);
+    if ((flags & DDBLT_COLORFILL) || rop_fill) {
         if (!clip_blit(dst, d, sr, false)) {
             com_ret(c, DD_OK); // entirely outside: nothing to fill
             return;
         }
-        uint32_t value = have_fx ? rd32(fx + DDBLTFX_OFF_dwFillColor) : 0;
+        uint32_t value = rop_fill  ? (rop == ROP_WHITENESS ? 0xffffffffu : 0)
+                         : have_fx ? rd32(fx + DDBLTFX_OFF_dwFillColor)
+                                   : 0;
         uint8_t *cov = record_blit(dst, d, nullptr, sr, BlitKeys{}, true, value);
         ddraw_before_write(dst);
         blit(dst, d, nullptr, sr, BlitKeys{}, true, value, cov);
@@ -2930,7 +2936,7 @@ void Surface_Blt(X86 *c) {
         blit(dst, d, src, sr, keys, false, 0, cov);
         apply_last_blit(dst);
     }
-    if (flags & DDBLT_ROP)
+    if ((flags & DDBLT_ROP) && !rop_fill)
         log_once("ddraw.rop", "ddraw: Blt DDBLT_ROP is ignored");
     const uint32_t before = ddraw_surface_revision(dst->id);
     surface_pixels_changed(dst);
