@@ -140,6 +140,15 @@ std::string key_of(const char *dll, const char *name) {
     return k;
 }
 
+// Visual C++ 6 programs import the system CRT, msvcrt.dll. Its exports that
+// the runtime serves have the same names, calling conventions and data
+// layouts (FILE, _iob, argv, the exit tables) as msvcr80.dll's, so a name
+// msvcrt.dll does not register itself is looked up as msvcr80.dll's: one CRT
+// state (the command line, errno, the heap) whichever name the import used.
+const char *crt_alias_dll(const char *dll) {
+    return dll && os_strcasecmp(dll, "msvcrt.dll") == 0 ? "msvcr80.dll" : nullptr;
+}
+
 // x86 stdcall exports may carry their stack byte count in _name@bytes.
 // Only use this ABI evidence when no explicit signature was registered;
 // fastcall (@name@bytes), C++ mangling and malformed suffixes remain unknown.
@@ -285,6 +294,8 @@ uint32_t imports_alloc_trampoline(const char *dll, const char *name, void (*fn)(
     t.argc = argc_stdcall;
 
     auto ri = registry().find(k);
+    if (ri == registry().end() && crt_alias_dll(dll))
+        ri = registry().find(key_of(crt_alias_dll(dll), name));
     if (ri != registry().end()) {
         if (!t.fn)
             t.fn = ri->second.fn;
@@ -295,7 +306,7 @@ uint32_t imports_alloc_trampoline(const char *dll, const char *name, void (*fn)(
         t.argc = decorated_stdcall_args(name);
     if (!t.fn) {
         ImportShim fallback{};
-        if (crt_import_fallback(dll, name, &fallback)) {
+        if (crt_import_fallback(crt_alias_dll(dll) ? crt_alias_dll(dll) : dll, name, &fallback)) {
             t.fn = fallback.fn;
             t.argc = fallback.argc_stdcall;
         }
@@ -346,6 +357,8 @@ static void register_default_data_imports() {
 uint32_t imports_alloc_data(const char *dll, const char *name) {
     register_default_data_imports();
     auto it = data_imports().find(key_of(dll, name));
+    if (it == data_imports().end() && crt_alias_dll(dll))
+        return imports_alloc_data(crt_alias_dll(dll), name);
     if (it == data_imports().end())
         return 0;
     DataImport &d = it->second;
@@ -388,6 +401,8 @@ uint32_t imports_resolve(const char *dll, const char *name) {
     if (a)
         return a;
     auto ri = registry().find(key_of(dll, name));
+    if (ri == registry().end() && crt_alias_dll(dll))
+        ri = registry().find(key_of(crt_alias_dll(dll), name));
     if (ri == registry().end()) {
         // Optional GetProcAddress probes still report absent exports. The
         // loader's required IAT imports receive named CRT traps at allocation.
@@ -405,7 +420,7 @@ bool imports_serves_module(const char *dll) {
     std::string prefix = key_of(dll, nullptr);
     auto it = registry().lower_bound(prefix);
     return (it != registry().end() && it->first.compare(0, prefix.size(), prefix) == 0) ||
-           crt_import_fallback(dll, nullptr, nullptr);
+           crt_import_fallback(crt_alias_dll(dll) ? crt_alias_dll(dll) : dll, nullptr, nullptr);
 }
 
 const char *imports_describe(uint32_t target) {

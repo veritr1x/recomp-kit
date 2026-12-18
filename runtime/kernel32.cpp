@@ -1444,6 +1444,57 @@ void k_SetCurrentDirectoryA(X86 *c) {
     set_eax(c, 1);
 }
 
+// The CRT's directory calls (cdecl), served over the same current directory
+// and path rules as their KERNEL32 counterparts. Visual C++ 6 programs import
+// them from msvcrt.dll.
+void crt_getcwd(X86 *c) {
+    uint32_t buf = arg(c, 0), size = arg(c, 1);
+    const uint32_t need = (uint32_t)g_cur_dir.size() + 1;
+    if (!buf) {
+        // A null buffer asks for one at least `size` bytes long.
+        buf = heap_alloc(size > need ? size : need, true);
+        size = size > need ? size : need;
+    }
+    if (!buf || size < need) {
+        crt::set_errno(c, 34); // ERANGE
+        set_eax(c, 0);
+        return;
+    }
+    gm_put_str(buf, g_cur_dir.c_str(), size);
+    set_eax(c, buf);
+}
+void crt_chdir(X86 *c) {
+    if (file_call(c, k_SetCurrentDirectoryA, {arg(c, 0)}))
+        set_eax(c, 0);
+    else {
+        crt::set_errno(c, crt::ENOENT_);
+        set_eax(c, UINT32_MAX);
+    }
+}
+void crt_mkdir(X86 *c) {
+    if (file_call(c, k_CreateDirectoryA, {arg(c, 0), 0}))
+        set_eax(c, 0);
+    else {
+        // EEXIST when the directory is already there, else ENOENT.
+        const bool exists = file_call(c, k_GetFileAttributesA, {arg(c, 0)}) != 0xffffffffu;
+        crt::set_errno(c, exists ? 17 : crt::ENOENT_);
+        set_eax(c, UINT32_MAX);
+    }
+}
+// _access(path, mode): 0 if the path exists and, for mode 2 (write), is not
+// read-only.
+void crt_access(X86 *c) {
+    const uint32_t attrs = file_call(c, k_GetFileAttributesA, {arg(c, 0)});
+    if (attrs == 0xffffffffu) {
+        crt::set_errno(c, crt::ENOENT_);
+        set_eax(c, UINT32_MAX);
+    } else if ((arg(c, 1) & 2) && (attrs & 1)) {
+        crt::set_errno(c, crt::EACCES_);
+        set_eax(c, UINT32_MAX);
+    } else
+        set_eax(c, 0);
+}
+
 // Both encodings expose the same guest path, never a host filesystem path.
 std::string module_file_name(uint32_t hmod) {
     std::string path = g_guest_exe_dir + "\\" RECOMP_EXECUTABLE;
@@ -6290,6 +6341,10 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "_llseek", 3, k__llseek},
     {"KERNEL32.dll", "_lclose", 1, k__lclose},
     {"KERNEL32.dll", "FlushFileBuffers", 1, k_FlushFileBuffers},
+    {"msvcr80.dll", "_getcwd", ARGC_CDECL, crt_getcwd},
+    {"msvcr80.dll", "_chdir", ARGC_CDECL, crt_chdir},
+    {"msvcr80.dll", "_mkdir", ARGC_CDECL, crt_mkdir},
+    {"msvcr80.dll", "_access", ARGC_CDECL, crt_access},
     {"KERNEL32.dll", "SetEndOfFile", 1, k_SetEndOfFile},
     {"KERNEL32.dll", "GetFileType", 1, k_GetFileType},
     {"KERNEL32.dll", "GetFileAttributesA", 1, k_GetFileAttributesA},
