@@ -2,6 +2,7 @@
 #include "imports.h"
 #include "user32_internal.h"
 #include "win32.h"
+#include "guest.h"
 #include "../platform/os.h"
 #include <algorithm>
 #include <cstring>
@@ -34,6 +35,61 @@ void buffered_paint_unavailable(X86 *c) {
 // so each one is here. DrawThemeParentBackground is the one that does work.
 void e_handle(X86 *c) {
     set_eax(c, 0x80070006u); // E_HANDLE
+}
+// The common file dialogs, without a dialog: a game gets one file per
+// extension in its own folder (SAVE.<ext> from lpstrDefExt or the first filter
+// pattern), so Save writes that file and Open reads it back if it is there.
+// Writes under the guest root go to the profile, never into the installation.
+std::string dialog_file(uint32_t ofn) {
+    std::string ext = rd32(ofn + 60) ? gm_str(rd32(ofn + 60), 8) : "";
+    if (ext.empty() && rd32(ofn + 12)) {
+        std::string pattern =
+            gm_str(rd32(ofn + 12) + uint32_t(gm_str(rd32(ofn + 12), 256).size()) + 1, 64);
+        size_t dot = pattern.rfind('.');
+        if (dot != std::string::npos && pattern.find_first_of("*?", dot) == std::string::npos)
+            ext = pattern.substr(dot + 1);
+    }
+    std::string root = RECOMP_GUEST_ROOT;
+    if (!root.empty() && root.back() != '\\')
+        root += '\\';
+    return root + "SAVE" + (ext.empty() ? "" : "." + ext);
+}
+void file_dialog(X86 *c, bool save) {
+    uint32_t ofn = arg(c, 0);
+    if (!ofn || !gm_valid(ofn, 64) || !rd32(ofn + 28) || !rd32(ofn + 32)) {
+        set_eax(c, 0);
+        return;
+    }
+    std::string path = dialog_file(ofn);
+    OsStat st{};
+    std::string host = win32_host_path(path);
+    if (!save && (host.empty() || os_stat(host.c_str(), &st) != 0)) {
+        LOGW("%s: no saved file %s yet; cancelled", save ? "GetSaveFileNameA" : "GetOpenFileNameA",
+             path.c_str());
+        set_eax(c, 0); // as if the player cancelled
+        return;
+    }
+    uint32_t buf = rd32(ofn + 28), max = rd32(ofn + 32);
+    if (path.size() + 1 > max) {
+        set_eax(c, 0);
+        return;
+    }
+    for (size_t i = 0; i <= path.size(); ++i)
+        wr8(buf + uint32_t(i), i < path.size() ? uint8_t(path[i]) : 0);
+    size_t name = path.rfind('\\') + 1, dot = path.rfind('.');
+    wr16(ofn + 56, uint16_t(name));
+    wr16(ofn + 58, uint16_t(dot == std::string::npos || dot < name ? path.size() : dot + 1));
+    if (uint32_t title = rd32(ofn + 36); title && rd32(ofn + 40) > path.size() - name)
+        for (size_t i = name; i <= path.size(); ++i)
+            wr8(title + uint32_t(i - name), i < path.size() ? uint8_t(path[i]) : 0);
+    LOGW("%s: %s", save ? "GetSaveFileNameA" : "GetOpenFileNameA", path.c_str());
+    set_eax(c, 1);
+}
+void open_file_name(X86 *c) {
+    file_dialog(c, false);
+}
+void save_file_name(X86 *c) {
+    file_dialog(c, true);
 }
 void theme_app_properties(X86 *c) {
     set_eax(c, 7); // STAP_ALLOW_NONCLIENT | STAP_ALLOW_CONTROLS | STAP_ALLOW_WEBCONTENT
@@ -281,6 +337,8 @@ const ImportShim shims[] = {
     {"msvcrt.dll", "memcpy", ARGC_CDECL, crt_memcpy},
     {"msvcrt.dll", "memset", ARGC_CDECL, crt_memset},
     {"SHFOLDER.dll", "SHGetFolderPathW", 5, folder_path},
+    {"comdlg32.dll", "GetOpenFileNameA", 1, open_file_name},
+    {"comdlg32.dll", "GetSaveFileNameA", 1, save_file_name},
     {"SHELL32.dll", "Shell_NotifyIconW", 2, yes},
     {"SHELL32.dll", "SHAppBarMessage", 2, zero},
     {"SHELL32.dll", "ShellExecuteW", 6, zero},

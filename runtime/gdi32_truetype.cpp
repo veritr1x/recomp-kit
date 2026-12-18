@@ -37,6 +37,7 @@ struct TrueTypeFace {
     std::shared_ptr<std::vector<uint8_t>> data;
     stbtt_fontinfo info{};
     std::string family; // lower case
+    std::string name;   // as the font spells it
 };
 namespace {
 std::vector<std::unique_ptr<TrueTypeFace>> &faces() {
@@ -59,13 +60,20 @@ std::string family_of(const stbtt_fontinfo &info) {
         std::string name;
         for (int i = 0; i + 1 < length; i += 2) {
             uint16_t unit = uint16_t((uint8_t(utf16[i]) << 8) | uint8_t(utf16[i + 1]));
+            if (!unit)
+                break; // a terminator inside the record ends the name
             name.push_back(unit < 128 ? char(unit) : '?');
         }
-        return lower_ascii(name);
+        // A family name may carry a terminator or trailing spaces (Director's
+        // Font Xtra writes "MetaPlusBook-Roman *" and a NUL); GDI matches
+        // names without them.
+        while (!name.empty() && name.back() == ' ')
+            name.pop_back();
+        return name;
     }
     if (const char *roman = stbtt_GetFontNameString(&info, &length, STBTT_PLATFORM_ID_MAC,
                                                     STBTT_MAC_EID_ROMAN, STBTT_MAC_LANG_ENGLISH, 1))
-        return lower_ascii(std::string(roman, size_t(length)));
+        return std::string(roman, size_t(length));
     return {};
 }
 } // namespace
@@ -84,7 +92,8 @@ uint32_t truetype_add_memory(const uint8_t *data, size_t size) {
         face->data = copy;
         if (!stbtt_InitFont(&face->info, copy->data(), offset))
             continue;
-        face->family = family_of(face->info);
+        face->name = family_of(face->info);
+        face->family = lower_ascii(face->name);
         if (face->family.empty())
             continue;
         faces().push_back(std::move(face));
@@ -93,8 +102,20 @@ uint32_t truetype_add_memory(const uint8_t *data, size_t size) {
     return added;
 }
 
+std::vector<std::string> truetype_families() {
+    std::vector<std::string> out, seen;
+    for (const auto &face : faces())
+        if (std::find(seen.begin(), seen.end(), face->family) == seen.end()) {
+            seen.push_back(face->family);
+            out.push_back(face->name);
+        }
+    return out;
+}
+
 const TrueTypeFace *truetype_find(const std::string &family) {
-    const std::string key = lower_ascii(family);
+    std::string key = lower_ascii(family);
+    while (!key.empty() && key.back() == ' ')
+        key.pop_back();
     for (auto it = faces().rbegin(); it != faces().rend(); ++it) // the latest registration wins
         if ((*it)->family == key)
             return it->get();
@@ -109,7 +130,8 @@ std::unique_ptr<TrueTypeFace> bundled_face(const unsigned char *data, size_t siz
     const int offset = stbtt_GetFontOffsetForIndex(data, 0);
     if (offset < 0 || size_t(offset) >= size || !stbtt_InitFont(&face->info, data, offset))
         return nullptr;
-    face->family = family_of(face->info);
+    face->name = family_of(face->info);
+    face->family = lower_ascii(face->name);
     return face;
 }
 } // namespace

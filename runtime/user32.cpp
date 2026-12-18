@@ -4,6 +4,7 @@
 // Windows are bookkeeping only: no pixels are produced here. The host layer
 // (Task 7) pushes real events in with host_post_message() and the guest pulls
 // them out through PeekMessageA/GetMessageA exactly as it would on Win32.
+#include "codepage.h"
 #include "user32_internal.h"
 #include "gdi_image.h"
 #include "win32.h"
@@ -43,6 +44,13 @@ uint32_t g_main_hwnd = 0;
 uint32_t g_cursor = 0;
 int32_t g_cursor_x = 0, g_cursor_y = 0;
 int32_t g_cursor_show = 0;
+// Changes whenever the guest's pointer does (host_cursor_generation).
+uint32_t g_cursor_generation = 1;
+// CreateCursor's hotspots, by cursor handle.
+std::map<uint32_t, std::pair<int32_t, int32_t>> &cursor_hotspots() {
+    static std::map<uint32_t, std::pair<int32_t, int32_t>> m;
+    return m;
+}
 int32_t g_clip[4] = {0, 0, 0, 0};
 bool g_clipped = false;
 bool (*g_message_waiter)() = nullptr;
@@ -189,7 +197,19 @@ void host_set_cursor_pos(int32_t x, int32_t y) {
 }
 void host_set_client_cursor_pos(uint32_t hwnd, int32_t x, int32_t y) {
     int32_t origin_x = 0, origin_y = 0;
+    // As host_post_client_mouse_message: a first window that is not the
+    // picture the host shows (never shown, or with no area, like a Director
+    // projector's 10x10 single-instance helper at -10000,-10000) leaves the
+    // point a screen one. Offsetting by it put the cursor ten thousand pixels
+    // away after every motion, until the next mouse message put it back, so
+    // a rollover test in between saw nothing under the mouse.
+    const Window *w = find_window(hwnd);
+    if (!w || !w->shown || w->w <= 0 || w->h <= 0) {
+        host_set_cursor_pos(x, y);
+        return;
+    }
     client_origin(hwnd, &origin_x, &origin_y);
+    origin_y -= menu_bar_height(w); // as host_post_client_mouse_message
     host_set_cursor_pos(int32_t(uint32_t(x) + uint32_t(origin_x)),
                         int32_t(uint32_t(y) + uint32_t(origin_y)));
 }
@@ -208,6 +228,29 @@ bool host_window_visible(uint32_t hwnd) {
 }
 bool host_cursor_visible() {
     return g_cursor_show >= 0;
+}
+uint32_t host_cursor_generation() {
+    return g_cursor_generation;
+}
+uint32_t host_cursor_handle() {
+    return g_cursor;
+}
+// LoadCursor of a system id hands out 0x2a000 + (id & 0xfff) (u_LoadCursorA).
+uint32_t host_cursor_system_id(uint32_t cursor) {
+    return cursor >= 0x2a000u && cursor < 0x2b000u ? 0x7000u + (cursor & 0xfffu) : 0;
+}
+bool host_cursor_image(uint32_t cursor, std::vector<uint32_t> *argb, int32_t *width,
+                       int32_t *height, int32_t *hot_x, int32_t *hot_y) {
+    GdiImage image;
+    if (!cursor || !gdi_read_icon(cursor, &image) || image.pixels.empty())
+        return false;
+    *argb = std::move(image.pixels);
+    *width = image.width;
+    *height = image.height;
+    auto it = cursor_hotspots().find(cursor);
+    *hot_x = it == cursor_hotspots().end() ? 0 : it->second.first;
+    *hot_y = it == cursor_hotspots().end() ? 0 : it->second.second;
+    return true;
 }
 bool host_cursor_clip(int32_t *out) {
     if (!g_clipped)
@@ -290,7 +333,7 @@ namespace {
 void create_window_body(X86 *c, bool wide) {
     uint32_t exstyle = arg(c, 0);
     std::string cls = class_key(arg(c, 1), wide);
-    std::string title = wide ? gm_wstr(arg(c, 2)) : gm_str(arg(c, 2));
+    std::string title = wide ? gm_wstr(arg(c, 2)) : cp1252_to_utf8(gm_str(arg(c, 2)));
     uint32_t style = arg(c, 3);
     int32_t x = (int32_t)arg(c, 4), y = (int32_t)arg(c, 5);
     int32_t w = (int32_t)arg(c, 6), h = (int32_t)arg(c, 7);
@@ -331,6 +374,9 @@ void create_window_body(X86 *c, bool wide) {
     win.parent = style & 0x40000000u ? arg(c, 8) : 0;
     win.owner = win.parent ? 0 : arg(c, 8);
     win.menu = win.parent ? 0 : arg(c, 9);
+    // A top-level window created without a menu gets its class's, as on Windows.
+    if (!win.parent && !win.menu && (ci->second.menu_id || !ci->second.menu.empty()))
+        win.menu = load_menu_resource(ci->second.menu_id, ci->second.menu);
     win.id = win.parent ? arg(c, 9) : 0;
     win.enabled = !(style & 0x08000000u);
     win.thread = guest_current_thread_id();
@@ -362,8 +408,13 @@ void create_window_body(X86 *c, bool wide) {
     // -1 from WM_CREATE does the same.
     // A procedure that does not handle WM_NCCREATE passes it to DefWindowProc,
     // which answers TRUE, so only an explicit FALSE cancels creation.
-    uint32_t nc = host_dispatch_to_wndproc(c, hwnd, 0x0081 /* WM_NCCREATE */, 0, cs);
-    bool cancelled = (win.wndproc != 0 && nc == 0);
+    bool cancelled = cs && user32::cbt_create_refused(c, hwnd, cs);
+    // A hook may have replaced the procedure (MFC subclasses here).
+    const Window *made = find_window(hwnd);
+    if (!cancelled) {
+        uint32_t nc = host_dispatch_to_wndproc(c, hwnd, 0x0081 /* WM_NCCREATE */, 0, cs);
+        cancelled = (made && made->wndproc != 0 && nc == 0);
+    }
     if (!cancelled) {
         uint32_t cr = host_dispatch_to_wndproc(c, hwnd, 0x0001 /* WM_CREATE */, 0, cs);
         cancelled = (cr == 0xffffffffu);
@@ -420,6 +471,7 @@ static void became_visible(Window *w, bool to_top) {
     if (to_top)
         reorder_window(w->hwnd, 0);
     w->update_pending = true;
+    w->erase_pending = true;
     if (!w->shown) {
         w->shown = true;
         post_geometry(w->hwnd, w, false, true);
@@ -454,9 +506,13 @@ void u_ShowWindow(X86 *c) {
         w->style &= ~0x20000000u;
     } else if (cmd == 1 || cmd == 9)
         w->style &= ~0x21000000u;
-    set_eax(c, was ? 1 : 0);
+    const uint32_t hwnd = w->hwnd;
+    const bool activates = cmd != 4 && cmd != 7 && cmd != 8; // SW_*NOACTIVATE, SW_SHOWNA
     if (!was && w->visible)
-        became_visible(w, cmd != 4 && cmd != 7 && cmd != 8); // SW_*NOACTIVATE keeps stacking
+        became_visible(w, activates);
+    if (was != (cmd != 0))
+        user32::window_visibility_changed(c, hwnd, cmd != 0, activates && cmd != 6);
+    set_eax(c, was ? 1 : 0);
 }
 
 // UpdateWindow sends WM_PAINT directly to the window procedure, synchronously,
@@ -647,11 +703,15 @@ void u_SetRect(X86 *c) {
 // A null hwnd invalidates every window, which is what Windows does.
 void u_InvalidateRect(X86 *c) {
     uint32_t hwnd = arg(c, 0);
+    const bool erase = arg(c, 2) != 0;
     if (!hwnd) {
-        for (auto &kv : windows())
+        for (auto &kv : windows()) {
             kv.second.update_pending = true;
+            kv.second.erase_pending |= erase;
+        }
     } else if (Window *w = find_window(hwnd)) {
         w->update_pending = true;
+        w->erase_pending |= erase;
     }
     set_eax(c, 1);
 }
@@ -779,11 +839,12 @@ void u_GetWindowLongA(X86 *c) {
 void u_SetWindowTextA(X86 *c) {
     Window *w = find_window(arg(c, 0));
     if (w)
-        w->title_utf8 = gm_str(arg(c, 1));
+        w->title_utf8 = cp1252_to_utf8(gm_str(arg(c, 1)));
     set_eax(c, 1);
 }
 
 void u_SetDlgItemTextA(X86 *c) {
+    dialog_set_text(arg(c, 0), arg(c, 1), cp1252_to_utf8(gm_str(arg(c, 2), 4096)));
     set_eax(c, 1);
 }
 
@@ -1093,7 +1154,7 @@ void def_window_proc(X86 *c, bool wide) {
     switch (msg) {
     case 0x000c: // WM_SETTEXT
         if (w)
-            w->title_utf8 = wide ? gm_wstr(arg(c, 3)) : gm_str(arg(c, 3));
+            w->title_utf8 = wide ? gm_wstr(arg(c, 3)) : cp1252_to_utf8(gm_str(arg(c, 3)));
         set_eax(c, w ? 1 : 0);
         return;
     case 0x000d: // WM_GETTEXT
@@ -1105,6 +1166,11 @@ void def_window_proc(X86 *c, bool wide) {
     case 0x000f: // DefWindowProc validates an otherwise unhandled paint.
         if (w)
             w->update_pending = false;
+        set_eax(c, 0);
+        return;
+    case 0x0006: // WM_ACTIVATE: an activated window that is not minimized takes the keyboard.
+        if (w && (arg(c, 2) & 0xffff) && !(arg(c, 2) >> 16))
+            focus_window(c, hwnd);
         set_eax(c, 0);
         return;
     case 0x0021: // WM_MOUSEACTIVATE: children ask their parent first.
@@ -1127,9 +1193,20 @@ void def_window_proc(X86 *c, bool wide) {
         return;
     }
     case 0x0081: // WM_NCCREATE: TRUE, or creation is cancelled
-    case 0x0014: // WM_ERASEBKGND: the background counts as erased
         set_eax(c, 1);
         return;
+    case 0x0014: { // WM_ERASEBKGND: the class background brush, if it has one
+        auto it = w ? classes().find(w->cls) : classes().end();
+        uint32_t pixel;
+        if (it == classes().end() || !it->second.hbrush ||
+            !any_brush_color(it->second.hbrush, &pixel)) {
+            set_eax(c, 0);
+            return;
+        }
+        gdi::fill(arg(c, 2), {0, 0, w->w, w->h}, pixel);
+        set_eax(c, 1);
+        return;
+    }
     case 0x0010: // WM_CLOSE -> DestroyWindow
         destroy_window(c, hwnd);
         host_post_message(0, 0x0012 /* WM_QUIT */, 0, 0);
@@ -1163,6 +1240,14 @@ void u_BeginPaint(X86 *c) {
     uint32_t hwnd = arg(c, 0), ps = arg(c, 1);
     uint32_t hdc = gdi_window_dc(hwnd);
     Window *w = find_window(hwnd);
+    bool erased = true;
+    if (w && w->erase_pending) {
+        // The window erases its own background, or leaves it to WM_PAINT by
+        // answering 0 (fErase).
+        w->erase_pending = false;
+        erased = host_dispatch_to_wndproc(c, hwnd, 0x0014 /* WM_ERASEBKGND */, hdc, 0) != 0;
+        w = find_window(hwnd);
+    }
     if (w)
         w->update_pending = false; // BeginPaint validates the region
     if (recomp_env("TRACE_GDI"))
@@ -1170,7 +1255,7 @@ void u_BeginPaint(X86 *c) {
     if (ps) {
         memset(g_mem + ps, 0, 64);
         wr32(ps + 0, hdc);                         // hdc
-        wr32(ps + 4, 0);                           // fErase
+        wr32(ps + 4, erased ? 0 : 1);              // fErase
         wr32(ps + 8, 0);                           // rcPaint.left
         wr32(ps + 12, 0);                          // rcPaint.top
         wr32(ps + 16, (uint32_t)(w ? w->w : 640)); // rcPaint.right
@@ -1215,9 +1300,12 @@ void u_GetSystemMetrics(X86 *c) {
     case 15:
         v = 19;
         break;
+    case 23: // SM_SWAPBUTTON: the buttons are not swapped. Director's
+             // `the mouseDown` asks it, then polls the right button if set.
+        v = 0;
+        break;
     case 19:
     case 22:
-    case 23:
     case 41:
     case 42:
     case 44:
@@ -1358,6 +1446,37 @@ void u_GetUpdateRect(X86 *c) {
 void u_LoadCursorFromFileW(X86 *c) {
     set_eax(c, arg(c, 0) && gm_valid(arg(c, 0), 2) ? g_next_icon++ : 0);
 }
+// CreateCursor(instance, hot x, hot y, width, height, AND plane, XOR plane):
+// Director builds its pointers this way (the hand over a hotspot is a
+// "cursor of sprite" made from two bitmap members). The planes are 1 bit a
+// pixel, rows padded to 16 bits: AND 1 / XOR 0 is transparent, AND 0 the
+// XOR bit's black or white, and AND 1 / XOR 1 (screen inversion) is drawn
+// black. The image and hotspot are kept for the host, which shows them as
+// the system pointer (host_cursor_image).
+void u_CreateCursor(X86 *c) {
+    const int32_t w = int32_t(arg(c, 3)), h = int32_t(arg(c, 4));
+    const uint32_t and_plane = arg(c, 5), xor_plane = arg(c, 6);
+    const uint32_t stride = uint32_t((w + 15) / 16 * 2);
+    if (!and_plane || !xor_plane || w <= 0 || h <= 0 || w > 256 || h > 256 ||
+        !gm_valid(and_plane, stride * uint32_t(h)) || !gm_valid(xor_plane, stride * uint32_t(h))) {
+        set_eax(c, 0);
+        return;
+    }
+    GdiImage image;
+    image.width = w;
+    image.height = h;
+    image.pixels.resize(size_t(w) * size_t(h));
+    for (int32_t y = 0; y < h; ++y)
+        for (int32_t x = 0; x < w; ++x) {
+            const uint32_t at = uint32_t(y) * stride + uint32_t(x / 8), bit = 0x80u >> (x % 8);
+            const bool a = rd8(and_plane + at) & bit, b = rd8(xor_plane + at) & bit;
+            image.pixels[size_t(y) * w + x] = a && !b ? 0 : !a && b ? 0xffffffffu : 0xff000000u;
+        }
+    const uint32_t cursor = gdi_create_icon(image);
+    if (cursor)
+        cursor_hotspots()[cursor] = {int32_t(arg(c, 1)), int32_t(arg(c, 2))};
+    set_eax(c, cursor);
+}
 void u_CreateIconIndirect(X86 *c) {
     uint32_t info = arg(c, 0);
     GdiImage image, mask;
@@ -1384,6 +1503,8 @@ void u_LoadIconA(X86 *c) {
 void u_SetCursor(X86 *c) {
     uint32_t prev = g_cursor;
     g_cursor = arg(c, 0);
+    if (g_cursor != prev)
+        ++g_cursor_generation;
     set_eax(c, prev);
 }
 void u_SetCursorPos(X86 *c) {
@@ -1420,6 +1541,7 @@ void u_GetKeyState(X86 *c) {
 }
 void u_ShowCursor(X86 *c) {
     g_cursor_show += arg(c, 0) ? 1 : -1;
+    ++g_cursor_generation;
     set_eax(c, (uint32_t)g_cursor_show);
 }
 
@@ -1509,9 +1631,16 @@ uint32_t message_box_default(uint32_t type) {
 }
 
 void u_MessageBoxA(X86 *c) {
-    uint32_t answer = message_box_default(arg(c, 3));
-    LOGW("MessageBoxA: [%s] %s -> default button %u", gm_str(arg(c, 2), 256).c_str(),
-         gm_str(arg(c, 1), 1024).c_str(), answer);
+    std::string title = cp1252_to_utf8(gm_str(arg(c, 2), 256)),
+                text = cp1252_to_utf8(gm_str(arg(c, 1), 1024));
+    uint32_t answer = message_box_modal(c, title, text, arg(c, 3));
+    if (answer) {
+        LOGW("MessageBoxA: [%s] %s -> %u", title.c_str(), text.c_str(), answer);
+        set_eax(c, answer);
+        return;
+    }
+    answer = message_box_default(arg(c, 3));
+    LOGW("MessageBoxA: [%s] %s -> default button %u", title.c_str(), text.c_str(), answer);
     set_eax(c, answer);
 }
 
@@ -1844,6 +1973,7 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "GetScrollBarInfo", 3, nullptr},
     {"USER32.dll", "LoadCursorFromFileA", 1, u_LoadCursorFromFileW},
     {"USER32.dll", "LoadCursorFromFileW", 1, u_LoadCursorFromFileW},
+    {"USER32.dll", "CreateCursor", 7, u_CreateCursor},
     {"USER32.dll", "CreateIconIndirect", 1, u_CreateIconIndirect},
     {"USER32.dll", "ScreenToClient", 2, u_ScreenToClient},
     {"USER32.dll", "OpenIcon", 1, u_OpenIcon},

@@ -1,4 +1,5 @@
-// TrueType fonts a program registers from memory (AddFontMemResourceEx),
+// TrueType fonts a program registers (AddFontMemResourceEx, or a .ttf through
+// CreateScalableFontResource and AddFontResource),
 // rasterized with stb_truetype. The kit carries one family of its own, Open
 // Sans, which stands in for the sans-serif faces every Windows installation
 // has (truetype_windows_substitute). Any other face the program did not supply
@@ -19,8 +20,11 @@ struct TrueTypeGlyph {
 };
 // Registers every font in `data` and returns how many could be read.
 uint32_t truetype_add_memory(const uint8_t *data, size_t size);
-// The registered face with this family name, compared without case, or null.
+// The registered face with this family name, compared without case or
+// trailing spaces, or null.
 const TrueTypeFace *truetype_find(const std::string &family);
+// The registered families as the fonts spell them, each once.
+std::vector<std::string> truetype_families();
 // The bundled face that stands in for this Windows face, or null when the name
 // is not one of Windows' sans-serif interface faces. A weight of 600 or more
 // takes the semibold. Only for a family truetype_find does not know: what a

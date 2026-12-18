@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+#include <string>
 #include <vector>
 static int g_checks = 0, g_failures = 0;
 static bool check(bool ok, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
@@ -197,6 +198,11 @@ static void test_model() {
     uint32_t screen_h = call_import(&c, "USER32.dll", "GetSystemMetrics", {1});
     check(screen_w == 800 && screen_h == 600,
           "the smoke drawable selects the virtual screen before a DirectDraw mode");
+    // A program that reads SM_SWAPBUTTON polls the other button for the
+    // primary one: Director's `the mouseDown` never saw a held left button.
+    check(call_import(&c, "USER32.dll", "GetSystemMetrics", {23}) == 0,
+          "SM_SWAPBUTTON: the mouse buttons are not swapped");
+    check(call_import(&c, "USER32.dll", "GetSystemMetrics", {19}) == 1, "SM_MOUSEPRESENT");
     gdi_present_windows(true);
     check(presented_w == 800 && presented_h == 600 && presented_w == int(screen_w) &&
               presented_h == int(screen_h),
@@ -529,6 +535,14 @@ static void test_text() {
     check(call_import(&c, "GDI32.dll", "GetObjectW", {font, 92, s + 128}) == 92 &&
               rd32(s + 128) == uint32_t(-32) && rd32(s + 144) == 700,
           "font height and weight round trip");
+    gm_put_str(s + 512, "Turkeys", 32);
+    uint32_t font_a = call_import(&c, "GDI32.dll", "CreateFontA",
+                                  {uint32_t(-20), 0, 0, 0, 400, 1, 0, 0, 0, 0, 0, 0, 0, s + 512});
+    check(font_a != 0 && call_import(&c, "GDI32.dll", "GetObjectW", {font_a, 92, s + 128}) == 92 &&
+              rd32(s + 128) == uint32_t(-20) && rd32(s + 144) == 400 && rd8(s + 148) == 1 &&
+              gm_wstr(s + 156) == "Turkeys",
+          "CreateFontA packs its arguments like LOGFONTA");
+    call_import(&c, "GDI32.dll", "DeleteObject", {font_a});
     gm_put_wstr(s + 256, "AB", 4);
     check(call_import(&c, "GDI32.dll", "GetTextExtentPointW", {dc, s + 256, 2, s + 300}) == 1 &&
               rd32(s + 300) == 32 && rd32(s + 304) == 32,
@@ -1226,6 +1240,224 @@ static void test_memory_truetype_font() {
 // more. At a 100-pixel em (2048 units) Open Sans 'i' is 518 units, 25 px, and
 // 'W' 1896, 93; the semibold's are 571 and 1937, 28 and 95. A fixed-pitch or
 // unknown face keeps the 8x16 cells, six times over at this height.
+// EnumFontFamiliesA's callback, as guest code: records each family's face,
+// full name and font type, and stops after the stop'th family when set.
+static std::vector<std::string> g_families;
+static std::vector<uint32_t> g_family_types;
+static uint32_t g_family_stop = 0;
+static void family_callback(X86 *c) {
+    const uint32_t esp = c->r[R_ESP], elf = rd32(esp + 4), tm = rd32(esp + 8);
+    g_families.push_back(gm_str(elf + 28) + "|" + gm_str(elf + 60));
+    g_family_types.push_back(rd32(esp + 12) | uint32_t(rd8(tm + 51)) << 8);
+    c->r[R_EAX] = g_family_stop && g_families.size() >= g_family_stop ? 0 : rd32(esp + 16);
+    c->eip = rd32(esp);
+    c->r[R_ESP] = esp + 20;
+    recomp_return(c);
+}
+static void test_enum_font_families_a() {
+    X86 c;
+    loader_init_context(&c);
+    static const uint32_t addresses[] = {0x00380000};
+    static void (*const functions[])(X86 *) = {family_callback};
+    static RecompHookFn hooks[1]{};
+    static uint8_t hooked[1]{};
+    static const RecompModule module = {"gdi-test", 0x00380000, 0x00380010, addresses,
+                                        1,          functions,  hooks,      hooked,
+                                        nullptr,    0,          nullptr};
+    recomp_module_register(&module);
+    uint32_t s = 0x00340000;
+    uint32_t hwnd = make_test_window(&c, s, 64, 64);
+    uint32_t dc = call_import(&c, "USER32.dll", "GetDC", {hwnd});
+    uint32_t n = call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {dc, 0, 0x00380000, 7});
+    check(n == 7 && g_families.size() == 8 && g_families[0] == "Arial|Arial" &&
+              g_families[7] == "RecompTest|RecompTest",
+          "EnumFontFamiliesA lists every family, ENUMLOGFONTA's full name included, then "
+          "the ones the program registered (%zu)",
+          g_families.size());
+    check(!g_family_types.empty() && g_family_types[0] == (4u | 0x27u << 8),
+          "Arial is TrueType, variable pitch, Swiss (%08x)",
+          g_family_types.empty() ? 0 : g_family_types[0]);
+    g_families.clear();
+    gm_put_str(s + 0x200, "courier new", 32);
+    call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {dc, s + 0x200, 0x00380000, 1});
+    check(g_families.size() == 1 && g_families[0] == "Courier New|Courier New",
+          "a named family is matched without case");
+    g_families.clear();
+    gm_put_str(s + 0x200, "Wingdings 9", 32);
+    check(call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {dc, s + 0x200, 0x00380000, 1}) == 1 &&
+              g_families.empty(),
+          "a family Windows lacks is not enumerated");
+    g_family_stop = 2;
+    check(call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {dc, 0, 0x00380000, 1}) == 0 &&
+              g_families.size() == 2,
+          "a callback returning zero stops the enumeration");
+    g_family_stop = 0;
+    g_families.clear();
+    call_import(&c, "USER32.dll", "ReleaseDC", {hwnd, dc});
+}
+// A TrueType file installed the Windows 3.1 way, as Director's Font Xtra
+// installs a cast's embedded fonts: CreateScalableFontResource writes a .FOT
+// naming the .TTF, AddFontResource of the .FOT registers it, and from then on
+// EnumFontFamilies finds it - with the null DC Director's text Xtra asks with
+// - and a DC draws with it. The test font is renamed "RecompFile" with a NUL
+// inside its name record, as the Font Xtra's fonts carry one.
+static void test_font_resource_file() {
+    X86 c;
+    loader_init_context(&c);
+    std::vector<uint8_t> ttf(kTestFontTtf, kTestFontTtf + sizeof kTestFontTtf);
+    const uint8_t from[] = {0, 'R', 0, 'e', 0, 'c', 0, 'o', 0, 'm',
+                            0, 'p', 0, 'T', 0, 'e', 0, 's', 0, 't'};
+    const uint8_t to[] = {0, 'R', 0, 'e', 0, 'c', 0, 'o', 0, 'm',
+                          0, 'p', 0, 'F', 0, 'i', 0, 'l', 0, 0};
+    size_t renamed = 0;
+    for (size_t i = 0; i + sizeof from <= ttf.size(); ++i)
+        if (!memcmp(&ttf[i], from, sizeof from)) {
+            memcpy(&ttf[i], to, sizeof to);
+            ++renamed;
+        }
+    check(renamed > 0, "the test font's name is in its name table");
+    char dir[512];
+    snprintf(dir, sizeof dir, "%s/recomp-fontfile-XXXXXX", os_temp_dir());
+    check(os_mkdtemp(dir) == 0, "a scratch directory");
+    win32_init(dir);
+    {
+        FILE *f = fopen((std::string(dir) + "/AAX1.TMP").c_str(), "wb");
+        check(f && fwrite(ttf.data(), 1, ttf.size(), f) == ttf.size(), "the .TTF is written");
+        if (f)
+            fclose(f);
+    }
+    const uint32_t s = 0x00339000;
+    gm_put_str(s, "RecompFil", 32);
+    g_families.clear();
+    call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {0, s, 0x00380000, 0x10});
+    check(g_families.empty(), "before it is installed, the font is not there");
+    gm_put_str(s + 0x40, "AAX1.FOT", 32);
+    gm_put_str(s + 0x80, "AAX1.TMP", 32);
+    check(call_import(&c, "GDI32.dll", "CreateScalableFontResourceA", {0, s + 0x40, s + 0x80, 0}) ==
+              1,
+          "CreateScalableFontResourceA takes a .TTF that is there");
+    gm_put_str(s + 0xc0, "GONE.TMP", 32);
+    check(call_import(&c, "GDI32.dll", "CreateScalableFontResourceA", {0, s + 0x40, s + 0xc0, 0}) ==
+              0,
+          "and refuses one that is not");
+    check(call_import(&c, "GDI32.dll", "AddFontResourceA", {s + 0x40}) == 1,
+          "AddFontResourceA of the .FOT installs one font");
+    check(call_import(&c, "GDI32.dll", "AddFontResourceA", {s + 0x40}) == 1,
+          "and the same font again is the font already there");
+    g_families.clear();
+    check(call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {0, s, 0x00380000, 0x10}) == 0x10 &&
+              g_families.size() == 1 && g_families[0] == "RecompFil|RecompFil",
+          "EnumFontFamiliesA with a null DC finds it by its name, up to the NUL (%zu)",
+          g_families.size());
+    uint32_t hwnd = make_test_window(&c, s + 0x1000, 256, 128);
+    uint32_t dc = call_import(&c, "USER32.dll", "GetDC", {hwnd});
+    memset(g_mem + s + 0x100, 0, 60);
+    wr32(s + 0x100, uint32_t(-100));
+    gm_put_str(s + 0x100 + 28, "RecompFil", 32);
+    uint32_t font = call_import(&c, "GDI32.dll", "CreateFontIndirectA", {s + 0x100});
+    call_import(&c, "GDI32.dll", "SelectObject", {dc, font});
+    gm_put_str(s + 0x200, "AB", 8);
+    call_import(&c, "GDI32.dll", "GetTextExtentPoint32A", {dc, s + 0x200, 2, s + 0x220});
+    check(rd32(s + 0x220) == 160, "a DC measures with it (%u, not 8x16 cells)", rd32(s + 0x220));
+    call_import(&c, "USER32.dll", "ReleaseDC", {hwnd, dc});
+    call_import(&c, "USER32.dll", "DestroyWindow", {hwnd});
+    remove((std::string(dir) + "/AAX1.TMP").c_str());
+    remove((std::string(dir) + "/AAX1.FOT").c_str());
+    os_rmdir(dir);
+}
+// The ANSI text measures, regions and DC queries Director's Xtras use.
+static void test_director_gdi_calls() {
+    X86 c;
+    loader_init_context(&c);
+    uint32_t s = 0x00360000;
+    uint32_t hwnd = make_test_window(&c, s, 64, 32);
+    uint32_t dc = call_import(&c, "USER32.dll", "GetDC", {hwnd});
+    check(call_import(&c, "USER32.dll", "WindowFromDC", {dc}) == hwnd,
+          "WindowFromDC names the window a DC was taken for");
+    uint32_t mem = call_import(&c, "GDI32.dll", "CreateCompatibleDC", {dc});
+    check(call_import(&c, "USER32.dll", "WindowFromDC", {mem}) == 0, "a memory DC has no window");
+    gm_put_str(s + 0x100, "abcd", 8);
+    call_import(&c, "GDI32.dll", "GetTextExtentPoint32A", {dc, s + 0x100, 4, s + 0x120});
+    const uint32_t width = rd32(s + 0x120);
+    check(width == 32 && rd32(s + 0x124) == 16, "GetTextExtentPoint32A measures the cells (%u)",
+          width);
+    check(call_import(&c, "GDI32.dll", "GetTextExtentExPointA",
+                      {dc, s + 0x100, 4, 20, s + 0x130, s + 0x140, s + 0x150}) == 1 &&
+              rd32(s + 0x130) == 2 && rd32(s + 0x140) == 8 && rd32(s + 0x14c) == 32 &&
+              rd32(s + 0x150) == 32,
+          "GetTextExtentExPointA: fit, prefix widths and extent");
+    check(call_import(&c, "GDI32.dll", "GetCharABCWidthsFloatA", {dc, 'a', 'b', s + 0x160}) == 1,
+          "GetCharABCWidthsFloatA");
+    float b;
+    memcpy(&b, g_mem + s + 0x164, 4);
+    check(b == 8.0f && rd32(s + 0x160) == 0, "ABC widths: no overhang, the advance between");
+    call_import(&c, "GDI32.dll", "SetBkColor", {dc, 0x00123456});
+    check(call_import(&c, "GDI32.dll", "GetBkColor", {dc}) == 0x00123456, "GetBkColor");
+    check(call_import(&c, "GDI32.dll", "GetMapMode", {dc}) == 1, "GetMapMode is MM_TEXT");
+    uint32_t region = call_import(&c, "GDI32.dll", "CreateRectRgn", {0, 0, 4, 4});
+    check(call_import(&c, "GDI32.dll", "OffsetRgn", {region, 10, 5}) == 2, "OffsetRgn");
+    call_import(&c, "GDI32.dll", "GetRgnBox", {region, s + 0x170});
+    check(rd32(s + 0x170) == 10 && rd32(s + 0x174) == 5 && rd32(s + 0x178) == 14 &&
+              rd32(s + 0x17c) == 9,
+          "the region moved");
+    uint32_t brush = call_import(&c, "GDI32.dll", "CreateSolidBrush", {0x000000ff});
+    check(call_import(&c, "GDI32.dll", "FillRgn", {dc, region, brush}) == 1 &&
+              call_import(&c, "GDI32.dll", "GetPixel", {dc, 12, 6}) == 0x000000ff &&
+              call_import(&c, "GDI32.dll", "GetPixel", {dc, 2, 2}) != 0x000000ff,
+          "FillRgn fills the region only");
+    memset(g_mem + s + 0x180, 0, 24);
+    wr32(s + 0x184, 8);
+    wr32(s + 0x188, 2);
+    wr32(s + 0x18c, 2);
+    wr16(s + 0x190, 1);
+    wr16(s + 0x192, 1);
+    uint32_t bitmap = call_import(&c, "GDI32.dll", "CreateBitmapIndirect", {s + 0x180});
+    check(bitmap != 0 && call_import(&c, "GDI32.dll", "GetObjectA", {bitmap, 24, s + 0x1a0}) &&
+              rd32(s + 0x1a4) == 8 && rd32(s + 0x1a8) == 2,
+          "CreateBitmapIndirect is CreateBitmap with the record's fields");
+    wr32(s + 0x200, 72);
+    check(call_import(&c, "USER32.dll", "GetMonitorInfoA", {1, s + 0x200}) == 1 &&
+              gm_str(s + 0x228) == "\\\\.\\DISPLAY1" && rd32(s + 0x224) == 1,
+          "GetMonitorInfoA fills MONITORINFOEXA");
+    call_import(&c, "GDI32.dll", "DeleteObject", {bitmap});
+    call_import(&c, "GDI32.dll", "DeleteObject", {brush});
+    call_import(&c, "GDI32.dll", "DeleteObject", {region});
+    call_import(&c, "GDI32.dll", "DeleteDC", {mem});
+    call_import(&c, "USER32.dll", "ReleaseDC", {hwnd, dc});
+}
+// CreateCursor's planes become an image the host can show, with its hotspot;
+// SetCursor and ShowCursor move the generation the host watches.
+static void test_create_cursor_image() {
+    X86 c;
+    loader_init_context(&c);
+    const uint32_t s = 0x00370000, and_plane = s, xor_plane = s + 0x40;
+    memset(g_mem + s, 0, 0x80);
+    // 16x2: row 0 pixels 0 transparent, 1 white, 2 black, 3 inverted.
+    wr8(and_plane, 0x90);                   // AND bits for pixels 0 and 3
+    wr8(xor_plane, 0x50);                   // XOR bits for pixels 1 and 3
+    memset(g_mem + and_plane + 1, 0xff, 3); // the rest of both rows transparent
+    wr8(and_plane, 0x9f);
+    uint32_t cursor =
+        call_import(&c, "USER32.dll", "CreateCursor", {0, 5, 1, 16, 2, and_plane, xor_plane});
+    std::vector<uint32_t> argb;
+    int32_t w = 0, h = 0, hx = 0, hy = 0;
+    check(cursor != 0 && host_cursor_image(cursor, &argb, &w, &h, &hx, &hy) && w == 16 && h == 2 &&
+              hx == 5 && hy == 1,
+          "CreateCursor keeps its image and hotspot");
+    check(argb.size() == 32 && argb[0] == 0 && argb[1] == 0xffffffffu && argb[2] == 0xff000000u &&
+              argb[3] == 0xff000000u && argb[4] == 0,
+          "transparent, white, black and inverted pixels");
+    const uint32_t before = host_cursor_generation();
+    call_import(&c, "USER32.dll", "SetCursor", {cursor});
+    check(host_cursor_generation() != before && host_cursor_handle() == cursor,
+          "SetCursor moves the generation");
+    const uint32_t hand = call_import(&c, "USER32.dll", "LoadCursorA", {0, 32649});
+    check(host_cursor_system_id(hand) == 32649 && !host_cursor_image(hand, &argb, &w, &h, &hx, &hy),
+          "a system cursor has its id and no image");
+    call_import(&c, "USER32.dll", "SetCursor", {0});
+    call_import(&c, "USER32.dll", "DestroyCursor", {cursor});
+    check(!host_cursor_image(cursor, &argb, &w, &h, &hx, &hy), "DestroyCursor drops the image");
+}
 static void test_windows_face_substitute() {
     X86 c;
     loader_init_context(&c);
@@ -1278,6 +1510,10 @@ int main(int argc, char **argv) {
         test_blit_into_moved_child_origin();
         test_memory_truetype_font();
         test_windows_face_substitute();
+        test_enum_font_families_a();
+        test_font_resource_file();
+        test_director_gdi_calls();
+        test_create_cursor_image();
         test_window_surface_and_blits(argc < 2 || strcmp(argv[1], "draw") != 0);
     }
     printf("%d checks, %d failures\n", g_checks, g_failures);
