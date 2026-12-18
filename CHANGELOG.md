@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Direct3D Retained Mode (DirectX 5's `d3drm.dll`, translated as an
+  auxiliary DLL: LEGO Island) draws: `IDirect3DViewport::TransformVertices`,
+  the D3DSTATUS clip union and intersection that PROCESSVERTICES leaves for
+  BRANCHFORWARD, version 1 transforms bound to their matrix handle so
+  `SetMatrix` moves them, `IDirect3DDevice::Pick` and `GetPickRecords`,
+  `SetBackgroundDepth` accepted, the light field d3drm reads at +0x14, and
+  the D3DNEXT_ constants (NEXT 1, HEAD 2, TAIL 4) for `NextLight` and
+  `NextViewport`. A version 1 viewport's 0..0 z range draws as 0..1.
+  `[direct3d] strict_point_lights` lights a point light that has a
+  direction by its position. The translator reads `XLATB`.
+
 - Direct3D 5 and DirectDraw for late-1990s games: execute buffers through the
   version 1 device a DX5 game reaches from its Device2, with device
   descriptions sized by version; `D3DVT_VERTEX` draws lit from the material,

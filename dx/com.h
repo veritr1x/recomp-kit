@@ -41,6 +41,12 @@ enum {
     COM_OFF_obj = 8,
     COM_OFF_iface = 12,
     COM_VIEW_SIZE = 16,
+    // Direct3D Retained Mode (d3drm.dll) reads one field of d3dim's own light
+    // object: the viewport the light is attached to, at +0x14, which it asks
+    // to DeleteLight before re-adding the light. A light's view is longer so
+    // that field exists, and AddLight/DeleteLight keep it current.
+    COM_OFF_light_viewport = 0x14,
+    COM_LIGHT_VIEW_SIZE = 0x20,
 };
 
 // Every interface the shims expose. The order is not significant except that
@@ -354,12 +360,21 @@ struct ComObj {
     uint32_t light_state[D3D_LIGHTSTATE_MAX] = {0};
     float transform[D3DTRANSFORMSTATE_MAX][16] = {{0}};
     bool transform_set[D3DTRANSFORMSTATE_MAX] = {false};
+    // The execute-buffer matrix handle each transform is bound to (0: none,
+    // or a version 2 SetTransform value). Version 1 binds the handle, not its
+    // contents: SetMatrix on a bound handle moves the transform with it.
+    uint32_t transform_handle[D3DTRANSFORMSTATE_MAX] = {0};
     std::vector<float>
         d3d_matrices; // execute-buffer matrix handles, 16 floats per handle (1-based)
 
     // --- K_VIEWPORT
     uint32_t vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0;
     float vp_minz = 0.0f, vp_maxz = 1.0f;
+    // The record's middle four values: D3DVIEWPORT's dvScaleX, dvScaleY,
+    // dvMaxX, dvMaxY, or D3DVIEWPORT2's dvClipX, dvClipY, dvClipWidth,
+    // dvClipHeight, whichever SetViewport(2) last stored (vp_v2).
+    float vp_mid[4] = {0, 0, 0, 0};
+    bool vp_v2 = false;
     uint32_t vp_background = 0; // material handle
     uint32_t vp_device = 0;
     std::vector<uint32_t> lights;

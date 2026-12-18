@@ -360,6 +360,13 @@ def load(game_dir):
     d3d = cfg.setdefault("direct3d", {})
     if not isinstance(d3d.setdefault("render_target_write_only", False), bool):
         raise ValueError("%s: [direct3d] render_target_write_only must be true or false" % source)
+    # Version 1-3 software lighting treats a point light that also carries a
+    # direction as directional (TOCA's menu lights sit far from the map, which
+    # strict point-light maths leaves black). A game whose point lights are
+    # meant as points (Retained Mode's, which always fill in a direction) sets
+    # this to light them by position.
+    if not isinstance(d3d.setdefault("strict_point_lights", False), bool):
+        raise ValueError("%s: [direct3d] strict_point_lights must be true or false" % source)
     # Whether CheckDeviceFormat offers the DXT (S3TC) texture formats. A game
     # that compresses its textures itself when they are offered (LEGO Racers 2,
     # through its statically linked D3DX) loads far faster without them.

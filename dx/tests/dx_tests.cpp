@@ -8632,6 +8632,232 @@ static void test_d3d5_execute_buffer() {
     call_method(d3d2, 2, {});
 }
 
+// What Direct3D Retained Mode (d3drm.dll, DirectX 5) asks of a version 1
+// device beyond drawing: TransformVertices through a D3DVIEWPORT, the clip
+// status PROCESSVERTICES leaves for BRANCHFORWARD, transforms bound to matrix
+// handles, Pick with records offset from the instructions, the D3DNEXT_
+// constants and the light field it reads at +0x14.
+static void test_d3d5_retained_mode_contract() {
+    cpu_reset();
+    g_draws.clear();
+    uint32_t target = make_render_target_for_test(640, 480, 16);
+    uint32_t dd = rec_dd(), iid = sc(0x40), out = sc(0x60);
+    const uint8_t iid_d3d2[16] = {0xC1, 0x1E, 0xAE, 0x6A, 0x2A, 0x66, 0xD0, 0x11,
+                                  0x88, 0x9D, 0x00, 0xAA, 0x00, 0xBB, 0xB7, 0x6A};
+    const uint8_t iid_d3d1[16] = {0x80, 0x00, 0xBA, 0x3B, 0x21, 0x24, 0xCF, 0x11,
+                                  0xA3, 0x1A, 0x00, 0xAA, 0x00, 0xB9, 0x33, 0x56};
+    const uint8_t iid_dev1[16] = {0x00, 0x88, 0x10, 0x64, 0x7D, 0x95, 0xD0, 0x11,
+                                  0x89, 0xAB, 0x00, 0xA0, 0xC9, 0x05, 0x41, 0x29};
+    const uint8_t hal[16] = {0xe0, 0x3d, 0xe6, 0x84, 0xaa, 0x46, 0xcf, 0x11,
+                             0x81, 0x6f, 0,    0,    0xc0, 0x20, 0x15, 0x6e};
+    memcpy(gm_ptr(iid), iid_d3d2, 16);
+    CHECK_EQ(call_method(dd, 0, {iid, out}), S_OK);
+    uint32_t d3d2 = rd32(out);
+    memcpy(gm_ptr(iid), iid_d3d1, 16);
+    CHECK_EQ(call_method(dd, 0, {iid, out}), S_OK);
+    uint32_t d3d1 = rd32(out);
+    memcpy(gm_ptr(iid), hal, 16);
+    CHECK_EQ(call_method(d3d2, 8, {iid, target, out}), D3D_OK_); // CreateDevice
+    uint32_t dev2 = rd32(out);
+    memcpy(gm_ptr(iid), iid_dev1, 16);
+    CHECK_EQ(call_method(dev2, 0, {iid, out}), S_OK);
+    uint32_t dev = rd32(out);
+    CHECK_EQ(call_method(d3d1, 7, {out, 0}), D3D_OK_); // CreateViewport
+    uint32_t vp = rd32(out);
+    CHECK_EQ(call_method(dev, 9, {vp}), D3D_OK_); // AddViewport
+
+    // A version 1 viewport as Retained Mode sets it: scale 320/240, clip
+    // volume +-1, and a z range of 0..0.
+    uint32_t vpdata = sc(0x100);
+    gm_zero(vpdata, 44);
+    wr32(vpdata, 44);
+    wr32(vpdata + 12, 640);
+    wr32(vpdata + 16, 480);
+    wrf32(vpdata + 20, 320.0f);
+    wrf32(vpdata + 24, 240.0f);
+    wrf32(vpdata + 28, 1.0f);
+    wrf32(vpdata + 32, 1.0f);
+    CHECK_EQ(call_method(vp, 5, {vpdata}), D3D_OK_); // SetViewport
+
+    // TransformVertices under identity transforms: one vertex on screen, one
+    // right of it, one behind the front plane.
+    uint32_t in = sc(0x400), tout = sc(0x500), hout = sc(0x600), td = sc(0x700), off = sc(0x780);
+    const float pts[3][3] = {{0.5f, 0.5f, 0.25f}, {2.0f, 0.0f, 0.5f}, {0.0f, 0.0f, -1.0f}};
+    for (uint32_t i = 0; i < 3; ++i)
+        for (uint32_t k = 0; k < 3; ++k)
+            wrf32(in + i * 32 + k * 4, pts[i][k]);
+    auto transform = [&](uint32_t first, uint32_t count) {
+        gm_zero(td, 0x34);
+        wr32(td, 0x34);
+        wr32(td + 4, in + first * 32);
+        wr32(td + 8, 32);
+        wr32(td + 12, tout);
+        wr32(td + 16, 32);
+        wr32(td + 20, hout);
+        wr32(off, 0xdeadbeef);
+        return call_method(vp, 6, {count, td, 1, off}); // D3DTRANSFORM_CLIPPED
+    };
+    CHECK_EQ(transform(0, 3), D3D_OK_);
+    CHECK(rdf32(tout) == 480.0f && rdf32(tout + 4) == 120.0f);
+    CHECK(rdf32(tout + 8) == 0.25f && rdf32(tout + 12) == 1.0f);
+    CHECK_EQ(rd32(hout), 0u);
+    CHECK_EQ(rd32(hout + 16), 2u);    // D3DCLIP_RIGHT
+    CHECK_EQ(rd32(hout + 32), 0x10u); // D3DCLIP_FRONT
+    CHECK_EQ(rd32(td + 0x1c), 0u);    // dwClipIntersection
+    CHECK_EQ(rd32(td + 0x20), 0x12u); // dwClipUnion
+    CHECK_EQ(rd32(off), 0u);
+    CHECK_EQ(transform(1, 1), D3D_OK_);
+    CHECK_EQ(rd32(off), 2u); // wholly right of the screen
+
+    // An execute buffer and its instruction writer.
+    uint32_t desc = sc(0x800);
+    gm_zero(desc, 20);
+    wr32(desc, 20);
+    wr32(desc + 4, 1); // D3DDEB_BUFSIZE
+    wr32(desc + 12, 1024);
+    CHECK_EQ(call_method(dev, 6, {desc, out, 0}), D3D_OK_); // CreateExecuteBuffer
+    uint32_t eb = rd32(out);
+    CHECK_EQ(call_method(eb, 4, {desc}), D3D_OK_); // Lock
+    uint32_t buf = rd32(desc + 16);
+    CHECK_EQ(call_method(eb, 5, {}), D3D_OK_); // Unlock
+    uint32_t ip = 0, triangle_at = 0;
+    auto ins = [&](uint8_t op, uint8_t size, uint16_t count) {
+        wr8(ip, op);
+        wr8(ip + 1, size);
+        wr16(ip + 2, count);
+        ip += 4;
+    };
+    uint32_t data = sc(0x900);
+    // Three D3DLVERTEX at x offset `dx`, then: SETSTATUS with every clip
+    // intersection bit, the given extra instructions, PROCESSVERTICES
+    // TRANSFORM, BRANCHFORWARD to the end while any intersection bit
+    // survives, one TRIANGLE, EXIT.
+    auto program = [&](float dx, auto before) {
+        const float tri[3][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.0f, 0.5f}};
+        for (uint32_t i = 0; i < 3; ++i) {
+            gm_zero(buf + i * 32, 32);
+            wrf32(buf + i * 32, tri[i][0] + dx);
+            wrf32(buf + i * 32 + 4, tri[i][1]);
+            wrf32(buf + i * 32 + 8, 0.5f);
+            wr32(buf + i * 32 + 16, 0xffffffff);
+        }
+        ip = buf + 96;
+        ins(14, 24, 1); // SETSTATUS
+        gm_zero(ip, 24);
+        wr32(ip + 4, 0x0003f000);
+        ip += 24;
+        before();
+        ins(9, 16, 1); // PROCESSVERTICES
+        wr32(ip, 1);   // D3DPROCESSVERTICES_TRANSFORM
+        wr16(ip + 4, 0);
+        wr16(ip + 6, 0);
+        wr32(ip + 8, 3);
+        wr32(ip + 12, 0);
+        ip += 16;
+        ins(12, 16, 1); // BRANCHFORWARD
+        wr32(ip, 0x3f000);
+        wr32(ip + 4, 0);
+        wr32(ip + 8, 1);
+        wr32(ip + 12, 0);
+        ip += 16;
+        ins(3, 8, 1); // TRIANGLE
+        triangle_at = ip;
+        wr16(ip, 0);
+        wr16(ip + 2, 1);
+        wr16(ip + 4, 2);
+        wr16(ip + 6, 0);
+        ip += 8;
+        ins(11, 0, 0); // EXIT
+        gm_zero(data, 48);
+        wr32(data, 48);
+        wr32(data + 8, 3);
+        wr32(data + 12, 96);
+        wr32(data + 16, ip - (buf + 96));
+        CHECK_EQ(call_method(eb, 6, {data}), D3D_OK_); // SetExecuteData
+    };
+    auto execute = [&] {
+        g_draws.clear();
+        CHECK_EQ(call_method(dev, 19, {}), D3D_OK_);
+        CHECK_EQ(call_method(dev, 8, {eb, vp, 1}), D3D_OK_);
+        CHECK_EQ(call_method(dev, 20, {}), D3D_OK_);
+    };
+    auto nothing = [] {};
+    program(0.0f, nothing);
+    execute();
+    CHECK_EQ(g_draws.size(), 1u);                  // on screen: the intersection bits are cleared
+    CHECK_EQ(call_method(eb, 7, {data}), D3D_OK_); // GetExecuteData
+    CHECK_EQ(rd32(data + 28) & 0x3f000u, 0u);
+    program(3.0f, nothing);
+    execute();
+    CHECK_EQ(g_draws.size(), 0u); // wholly right: branched past
+    CHECK_EQ(call_method(eb, 7, {data}), D3D_OK_);
+    CHECK_EQ(rd32(data + 28) & 0x3f000u, 0x2000u); // CLIPINTERSECTIONRIGHT
+
+    // Pick: the triangle covers (320, 300); the record names its D3DTRIANGLE
+    // by offset from the instructions.
+    program(0.0f, nothing);
+    uint32_t rect = sc(0xa00), count = sc(0xa10), recs = sc(0xa20);
+    wr32(rect, 320);
+    wr32(rect + 4, 300);
+    wr32(rect + 8, 321);
+    wr32(rect + 12, 301);
+    CHECK_EQ(call_method(dev, 12, {eb, vp, 0, rect}), D3D_OK_); // Pick
+    CHECK_EQ(call_method(dev, 13, {count, 0}), D3D_OK_);        // GetPickRecords
+    CHECK_EQ(rd32(count), 1u);
+    CHECK_EQ(call_method(dev, 13, {count, recs}), D3D_OK_);
+    CHECK_EQ(rd8(recs), 3u); // D3DOP_TRIANGLE
+    CHECK_EQ(rd32(recs + 4), triangle_at - (buf + 96));
+    CHECK(rdf32(recs + 8) == 0.5f);
+    wr32(rect, 10);
+    CHECK_EQ(call_method(dev, 12, {eb, vp, 0, rect}), D3D_OK_);
+    CHECK_EQ(call_method(dev, 13, {count, 0}), D3D_OK_);
+    CHECK_EQ(rd32(count), 0u);
+    CHECK(g_draws.empty()); // picking draws nothing
+
+    // A transform bound by STATETRANSFORM follows SetMatrix on its handle.
+    CHECK_EQ(call_method(dev, 15, {out}), D3D_OK_); // CreateMatrix
+    uint32_t mh = rd32(out), m = sc(0xb00);
+    for (uint32_t i = 0; i < 16; ++i)
+        wrf32(m + 4 * i, i % 5 == 0 ? 1.0f : 0.0f);
+    CHECK_EQ(call_method(dev, 16, {mh, m}), D3D_OK_); // SetMatrix: identity
+    program(0.0f, [&] {
+        ins(6, 8, 1); // STATETRANSFORM WORLD <- mh
+        wr32(ip, 1);
+        wr32(ip + 4, mh);
+        ip += 8;
+    });
+    execute();
+    wrf32(m + 48, 0.5f);                              // translate x by 0.5
+    CHECK_EQ(call_method(dev, 16, {mh, m}), D3D_OK_); // SetMatrix
+    wrf32(in + 64, 0.0f);
+    wrf32(in + 68, 0.0f);
+    wrf32(in + 72, 0.25f);
+    CHECK_EQ(transform(2, 1), D3D_OK_);
+    CHECK(rdf32(tout) == 480.0f);
+
+    // Lights: D3DNEXT_HEAD is 2, and the light's +0x14 names its viewport.
+    CHECK_EQ(call_method(d3d1, 5, {out, 0}), D3D_OK_); // CreateLight
+    uint32_t light = rd32(out);
+    CHECK_EQ(call_method(vp, 15, {0, out, 2}), DDERR_NOTFOUND); // NextLight HEAD, none yet
+    CHECK_EQ(call_method(vp, 13, {light}), D3D_OK_);            // AddLight
+    CHECK_EQ(rd32(light + 0x14), vp);
+    CHECK_EQ(call_method(vp, 15, {0, out, 2}), D3D_OK_);
+    CHECK_EQ(rd32(out), light);
+    call_method(rd32(out), 2, {});
+    CHECK_EQ(call_method(vp, 15, {light, out, 1}), DDERR_NOTFOUND); // NEXT after the last
+    CHECK_EQ(call_method(vp, 14, {light}), D3D_OK_);                // DeleteLight
+    CHECK_EQ(rd32(light + 0x14), 0u);
+
+    call_method(light, 2, {});
+    call_method(eb, 2, {});
+    call_method(vp, 2, {});
+    call_method(dev, 2, {});
+    call_method(dev2, 2, {});
+    call_method(target, 2, {});
+    call_method(d3d1, 2, {});
+    call_method(d3d2, 2, {});
+}
+
 // D3DDEVICEDESC is 172/204/252 bytes for DX3-5/DX5/DX6 callers. GetCaps and
 // FindDevice must write no more than the caller's version knows.
 static void test_device_desc_sizes() {
@@ -13580,6 +13806,7 @@ int main() {
         {"render target write-only", test_render_target_write_only},
         {"D3DVT_VERTEX lighting", test_d3d_vertex_lighting},
         {"Direct3D5 execute buffer", test_d3d5_execute_buffer},
+        {"Direct3D5 Retained Mode contract", test_d3d5_retained_mode_contract},
         {"device description sizes", test_device_desc_sizes},
         {"GetDeviceData stride", test_device_data_stride16},
         {"GetClipStatus canary", test_clipstatus_canary},
