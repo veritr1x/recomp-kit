@@ -529,6 +529,14 @@ static void test_text() {
     check(call_import(&c, "GDI32.dll", "GetObjectW", {font, 92, s + 128}) == 92 &&
               rd32(s + 128) == uint32_t(-32) && rd32(s + 144) == 700,
           "font height and weight round trip");
+    gm_put_str(s + 512, "Turkeys", 32);
+    uint32_t font_a = call_import(&c, "GDI32.dll", "CreateFontA",
+                                  {uint32_t(-20), 0, 0, 0, 400, 1, 0, 0, 0, 0, 0, 0, 0, s + 512});
+    check(font_a != 0 && call_import(&c, "GDI32.dll", "GetObjectW", {font_a, 92, s + 128}) == 92 &&
+              rd32(s + 128) == uint32_t(-20) && rd32(s + 144) == 400 && rd8(s + 148) == 1 &&
+              gm_wstr(s + 156) == "Turkeys",
+          "CreateFontA packs its arguments like LOGFONTA");
+    call_import(&c, "GDI32.dll", "DeleteObject", {font_a});
     gm_put_wstr(s + 256, "AB", 4);
     check(call_import(&c, "GDI32.dll", "GetTextExtentPointW", {dc, s + 256, 2, s + 300}) == 1 &&
               rd32(s + 300) == 32 && rd32(s + 304) == 32,

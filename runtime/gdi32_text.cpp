@@ -54,6 +54,24 @@ void create_font_a(X86 *c) {
     }
     set_eax(c, make_object(font));
 }
+// CreateFontA takes the LOGFONTA fields as fourteen arguments: five DWORDs,
+// eight BYTEs and the face name, packed here the way create_font_a does.
+void create_font_args_a(X86 *c) {
+    Object font;
+    font.kind = Object::Font;
+    for (int i = 0; i < 5; ++i) {
+        uint32_t v = arg(c, i);
+        memcpy(font.logfont.data() + i * 4, &v, 4);
+    }
+    for (int i = 0; i < 8; ++i)
+        font.logfont[20 + i] = uint8_t(arg(c, 5 + i));
+    uint32_t face = arg(c, 13);
+    for (uint32_t i = 0; face && i < 31 && gm_valid(face + i, 1) && g_mem[face + i]; ++i) {
+        uint16_t ch = g_mem[face + i];
+        memcpy(font.logfont.data() + 28 + i * 2, &ch, 2);
+    }
+    set_eax(c, make_object(font));
+}
 // TEXTMETRICW is 60 bytes on x86: eleven DWORDs, four UTF-16
 // characters, five BYTE fields and three bytes of trailing padding.
 void metrics(uint32_t out, int32_t scale, uint32_t weight) {
@@ -731,6 +749,7 @@ void register_text() {
     }
     static const ImportShim shims[] = {G("CreateFontIndirectW", 1, create_font),
                                        G("CreateFontIndirectA", 1, create_font_a),
+                                       G("CreateFontA", 14, create_font_args_a),
                                        G("EnumFontsA", 4, enumerate_a),
                                        G("EnumFontFamiliesA", 4, enumerate_families_a),
                                        G("SetTextJustification", 3, text_justification),
