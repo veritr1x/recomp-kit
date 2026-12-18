@@ -1131,6 +1131,28 @@ static inline void x86_popad(X86 *c) {
     c->r[R_EAX] = rd32(sp + 28);
     c->r[R_ESP] = sp + 32;
 }
+/* PUSHA/POPA with the operand-size prefix (66 60, 66 61): the same order on
+ * 16-bit words, 16 bytes in all; POPA writes only the low halves. */
+static inline void x86_pusha16(X86 *c) {
+    uint32_t sp = c->r[R_ESP];
+    c->r[R_ESP] -= 16;
+    wr16(sp - 2, (uint16_t)c->r[R_EAX]);
+    wr16(sp - 4, (uint16_t)c->r[R_ECX]);
+    wr16(sp - 6, (uint16_t)c->r[R_EDX]);
+    wr16(sp - 8, (uint16_t)c->r[R_EBX]);
+    wr16(sp - 10, (uint16_t)sp);
+    wr16(sp - 12, (uint16_t)c->r[R_EBP]);
+    wr16(sp - 14, (uint16_t)c->r[R_ESI]);
+    wr16(sp - 16, (uint16_t)c->r[R_EDI]);
+}
+static inline void x86_popa16(X86 *c) {
+    uint32_t sp = c->r[R_ESP];
+    const int regs[8] = {R_EDI, R_ESI, R_EBP, -1, R_EBX, R_EDX, R_ECX, R_EAX};
+    for (int i = 0; i < 8; i++)
+        if (regs[i] >= 0) /* skip the saved SP */
+            c->r[regs[i]] = (c->r[regs[i]] & 0xffff0000u) | rd16(sp + 2 * i);
+    c->r[R_ESP] = sp + 16;
+}
 
 /* ---------------------------------------------------------- string ops
  * DF selects the step direction.  The REP forms use ECX as the counter.

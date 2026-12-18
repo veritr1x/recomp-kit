@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Translator: `ENTER` (Borland C++'s frames), `PUSHA`/`POPA` with the
+  operand-size prefix, `POP` of a segment register (a 32-bit slot, nothing
+  loaded), `RDPMC`, `FEMMS` and 3DNow! `PREFETCH`. `RDTSC` runs at 1 GHz on
+  the microsecond clock: a game that timed it against
+  `QueryPerformanceCounter` over 100 us measured 133 MHz on the millisecond
+  counter and ran 7.5 times too fast.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh
