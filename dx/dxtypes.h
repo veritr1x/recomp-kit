@@ -241,6 +241,9 @@ static const uint32_t DDBLT_KEYDESTOVERRIDE = 0x00004000u;
 static const uint32_t DDBLT_KEYSRC = 0x00008000u;
 static const uint32_t DDBLT_KEYSRCOVERRIDE = 0x00010000u;
 static const uint32_t DDBLT_ROP = 0x00020000u;
+// The two raster operations that need no source: Blt fills with them.
+static const uint32_t ROP_BLACKNESS = 0x00000042u;
+static const uint32_t ROP_WHITENESS = 0x00FF0062u;
 static const uint32_t DDBLT_WAIT = 0x01000000u;
 static const uint32_t DDBLT_DEPTHFILL = 0x02000000u;
 
@@ -250,11 +253,13 @@ static const uint32_t DDBLTFAST_DESTCOLORKEY = 0x00000002u;
 static const uint32_t DDBLTFAST_WAIT = 0x00000010u;
 
 static const uint32_t DDFLIP_WAIT = 0x00000001u;
+static const uint32_t DDFLIP_NOVSYNC = 0x00000008u;
 
 // DDBLTFX, 100 bytes; only dwFillColor matters to a colour fill.
 // DDBLTFX is 100 bytes and ends with the two override colour keys.
 enum {
     DDBLTFX_SIZE = 100,
+    DDBLTFX_OFF_dwROP = 0x08,
     DDBLTFX_OFF_dwFillColor = 0x50,
     DDBLTFX_OFF_ddckDestColorkey = 0x54,
     DDBLTFX_OFF_ddckSrcColorkey = 0x5c

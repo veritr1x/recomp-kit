@@ -103,6 +103,10 @@ def render_header(cfg):
     lines.append("#define RECOMP_LAUNCHER_STEAM_IDS %s" % c_string_list(launcher["steam_ids"]))
     lines.append("#define RECOMP_LAUNCHER_MIN_FREE_MB %du" % launcher["min_free_mb"])
     lines.append("#define RECOMP_REQUIRED_DIRS %s" % c_string_list(cfg["setup"]["required_dirs"]))
+    lines.append("#define RECOMP_RT_WRITE_ONLY %d" % (1 if cfg["direct3d"]["render_target_write_only"] else 0))
+    wait = cfg["direct3d"]["flip_waits_for_refresh"]
+    lines.append("#define RECOMP_FLIP_WAITS_FOR_REFRESH %d" % (1 if wait else 0))
+    lines.append("#define RECOMP_FLIP_HZ %du" % (wait if type(wait) is int and not isinstance(wait, bool) else 0))
     lines.append("#define RECOMP_BUNDLE_EXCLUDE %s" % c_string_list(cfg["bundle"]["exclude"]))
     for key, value in sorted(cfg.get("hooks", {}).items()):
         macro = "RECOMP_HOOK_" + key.upper()

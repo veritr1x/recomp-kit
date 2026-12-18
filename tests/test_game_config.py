@@ -134,6 +134,21 @@ class LoadTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "cd_tracks"):
                     game_config.load(game)
 
+    def test_flip_waits_for_refresh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            stub = (ROOT / "games/stub/game.toml").read_text()
+            (game / "globals.toml").write_text("")
+            for value, waits, hz in (("false", 0, 0), ("true", 1, 0), ("60", 1, 60)):
+                (game / "game.toml").write_text(stub + "\n[direct3d]\nflip_waits_for_refresh = %s\n" % value)
+                header = gen_game_config.render_header(game_config.load(game))
+                self.assertIn("#define RECOMP_FLIP_WAITS_FOR_REFRESH %d" % waits, header)
+                self.assertIn("#define RECOMP_FLIP_HZ %du" % hz, header)
+            for bad in ("0", "-1", "2000", '"60"'):
+                (game / "game.toml").write_text(stub + "\n[direct3d]\nflip_waits_for_refresh = %s\n" % bad)
+                with self.assertRaisesRegex(ValueError, "flip_waits_for_refresh"):
+                    game_config.load(game)
+
     def test_windows_version_defaults_and_optional_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
@@ -465,6 +480,8 @@ class LoadTests(unittest.TestCase):
             self.assertIn("#define RECOMP_LAUNCHER_INSTALL_NAMES {0}", header)
             self.assertIn("#define RECOMP_LAUNCHER_MIN_FREE_MB 0u", header)
             self.assertIn("#define RECOMP_REQUIRED_DIRS {0}", header)
+            self.assertIn("#define RECOMP_RT_WRITE_ONLY 0", header)
+            self.assertIn("#define RECOMP_FLIP_WAITS_FOR_REFRESH 0", header)
             (game / "game.toml").write_text(
                 base.replace("[bundle]\nexclude = []", '[bundle]\nexclude = ["*.dll", "app"]')
                 + '\n[launcher]\ntitle = "Stub \\"Deluxe\\""\nstore = "https://example.test/stub"\n'

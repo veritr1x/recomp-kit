@@ -29,6 +29,7 @@ struct test_frame_builder {
     int revision_acquires = 0, revision_releases = 0;
     int palette_acquires = 0, palette_releases = 0;
     uint32_t record_reads = 0;
+    uint32_t last_draw_seq = 0; // host_frame_last_draw_seq
 
     test_frame_builder();
     ~test_frame_builder();
