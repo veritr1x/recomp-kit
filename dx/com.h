@@ -318,6 +318,9 @@ struct ComObj {
     // Once handed a writable Lock pointer, the guest may keep using it forever.
     bool retained_pointer = false;
     bool is_primary = false;
+    // A primary whose chain the guest has page-flipped. Its back buffers reach
+    // the screen only at the next Flip, so writing them changes no picture.
+    bool flipped = false;
     // True when the shim allocated `pixels` and must free them. False after
     // SetSurfaceDesc points the surface at a buffer the guest owns.
     bool owns_pixels = false;

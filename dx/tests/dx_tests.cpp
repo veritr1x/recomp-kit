@@ -2227,6 +2227,61 @@ static void test_revision_bumps_and_retained_lease() {
     host_revision_release(k);
 }
 
+// A page-flipping game's back buffer is shown by its next Flip, not by being
+// written. Gruntz clears the back buffer with a BLACKNESS blit, reads its
+// messages (the pump), then draws and flips; a pump that sealed at the clear
+// handed the presenter a frame holding only that clear, a black screen every
+// other frame. Until the chain has flipped, a back buffer still counts, so a
+// game that draws there and never flips keeps its pictures.
+static void test_flipped_back_buffer_waits_for_flip() {
+    rec_reset();
+    uint32_t primary = make_primary_chain_for_test();
+    uint32_t sp = make_offscreen_for_test(4, 4, 8);
+    CHECK(primary != 0 && sp != 0);
+    if (!primary || !sp)
+        return;
+    fill_for_test(sp, 7);
+    uint32_t caps = sc(0x1408);
+    wr32(caps, DDSCAPS_BACKBUFFER);
+    CHECK_EQ(call_method(primary, S_GetAttachedSurface, {caps, sc(0x140c)}), DD_OK);
+    uint32_t back = rd32(sc(0x140c));
+    CHECK(back != 0);
+    if (!back)
+        return;
+    reset_ddraw_for_test();
+
+    // Never flipped: the pump ends a frame drawn into the back buffer.
+    HostFrameHandle f0 = host_frame_current();
+    blt_for_test(back, sp, 0, 0, 4, 4, 0);
+    ddraw_pump_present();
+    CHECK_EQ(host_frame_current().id, f0.id + 1);
+
+    // Flipped: the clear and the draw wait for the Flip, whatever pumps between.
+    CHECK_EQ(call_method(primary, S_Flip, {0, DDFLIP_WAIT}), DD_OK);
+    HostFrameHandle f1 = host_frame_current();
+    uint32_t fx = sc(0xc80);
+    gm_zero(fx, DDBLTFX_SIZE);
+    wr32(fx + DDBLTFX_OFF_dwROP, ROP_BLACKNESS);
+    CHECK_EQ(call_method(back, S_Blt, {0, 0, 0, DDBLT_ROP | DDBLT_WAIT, fx}), DD_OK);
+    ddraw_pump_present();
+    CHECK_EQ(host_frame_current().id, f1.id);
+    lock_write_poke_for_test(back, 1, 1, 3);
+    ddraw_pump_present();
+    CHECK_EQ(host_frame_current().id, f1.id);
+    blt_for_test(back, sp, 0, 0, 4, 4, 0);
+    ddraw_pump_present();
+    CHECK_EQ(host_frame_current().id, f1.id);
+    CHECK_EQ(call_method(primary, S_Flip, {0, DDFLIP_WAIT}), DD_OK);
+    CHECK_EQ(host_frame_current().id, f1.id + 1);
+    CHECK_EQ(host_frame_record_count(f1), 3u); // the clear, the poke, the draw
+
+    // The primary itself is still on screen the moment it is written.
+    HostFrameHandle f2 = host_frame_current();
+    blt_for_test(primary, sp, 0, 0, 4, 4, 0);
+    ddraw_pump_present();
+    CHECK_EQ(host_frame_current().id, f2.id + 1);
+}
+
 static void test_seal_events() {
     rec_reset();
     uint32_t primary = make_primary_chain_for_test();
@@ -13421,6 +13476,7 @@ int main() {
         {"fill, upload, flags", test_fill_upload_and_flags},
         {"revisions and leases", test_revision_bumps_and_retained_lease},
         {"frame sealing", test_seal_events},
+        {"flipped back buffer waits for Flip", test_flipped_back_buffer_waits_for_flip},
         {"unchanged texture uploads", test_unchanged_texture_uploads},
         {"frame command pool", test_frame_command_pool},
         {"window present retires blits", test_window_present_retires_blits},
