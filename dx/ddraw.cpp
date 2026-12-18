@@ -70,6 +70,8 @@ static const uint8_t IID_IDirectDrawSurface3_[16] =
     IID_BYTES(0xDA044E00, 0x69B2, 0x11D0, 0xA1, 0xD5, 0x00, 0xAA, 0x00, 0xB8, 0xDF, 0xBB);
 static const uint8_t IID_IDirectDrawSurface4_[16] =
     IID_BYTES(0x0B2B8630, 0xAD35, 0x11D0, 0x8E, 0xA6, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x5B);
+static const uint8_t IID_IDirectDrawSurface7_[16] =
+    IID_BYTES(0x06675A80, 0x3B9B, 0x11D2, 0xB9, 0x2F, 0x00, 0x60, 0x97, 0x97, 0xEA, 0x5B);
 static const uint8_t IID_IDirectDrawPalette_[16] =
     IID_BYTES(0x6C14DB84, 0xA733, 0x11CE, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60);
 static const uint8_t IID_IDirectDrawClipper_[16] =
@@ -800,10 +802,23 @@ ComObj *surface_arg(X86 *c, int i) {
     return (s && s->kind == K_SURFACE) ? s : nullptr;
 }
 
-// Whether `this` is one of the DDSURFACEDESC2-era interfaces.
+// Whether `this` is one of the DDSURFACEDESC2-era interfaces: DirectX 6's
+// IDirectDraw4/IDirectDrawSurface4 or DirectX 7's IDirectDraw7/Surface7,
+// whose methods take the same records.
+bool iface_is_v2(ComIface f) {
+    return f == IF_DDSURFACE4 || f == IF_DIRECTDRAW4 || f == IF_DDSURFACE7 || f == IF_DIRECTDRAW7;
+}
 bool this_is_v2_iface(X86 *c) {
-    ComIface f = com_iface_of(arg(c, 0));
-    return f == IF_DDSURFACE4 || f == IF_DIRECTDRAW4;
+    return iface_is_v2(com_iface_of(arg(c, 0)));
+}
+// The surface interface a caller gets back: the one of its own DirectX
+// version (a DirectDraw7 hands out Surface7s, a DirectDraw4 Surface4s).
+ComIface surface_iface_for(ComIface caller) {
+    if (caller == IF_DIRECTDRAW7 || caller == IF_DDSURFACE7)
+        return IF_DDSURFACE7;
+    if (caller == IF_DIRECTDRAW4 || caller == IF_DDSURFACE4)
+        return IF_DDSURFACE4;
+    return IF_DDSURFACE;
 }
 
 } // namespace
@@ -3090,7 +3105,7 @@ void Surface_EnumAttachedSurfaces(X86 *c) {
         return;
     }
     bool v2 = this_is_v2_iface(c);
-    ComIface want = v2 ? IF_DDSURFACE4 : IF_DDSURFACE;
+    ComIface want = surface_iface_for(com_iface_of(arg(c, 0)));
     for (uint32_t id = s->back_obj; id;) {
         ComObj *b = com_get(id);
         if (!b)
@@ -3694,7 +3709,7 @@ void Surface_Unlock(X86 *c) {
     const int32_t *unlock_rect = nullptr;
     uint32_t unlock_ptr = 0;
     uint32_t a1 = arg(c, 1);
-    if (com_iface_of(arg(c, 0)) == IF_DDSURFACE4) {
+    if (iface_is_v2(com_iface_of(arg(c, 0)))) {
         if (a1 && gm_valid(a1, 16)) {
             for (int i = 0; i < 4; ++i)
                 ur[i] = (int32_t)rd32(a1 + (uint32_t)i * 4);
@@ -3888,6 +3903,45 @@ const ComMethod g_surface4[] = {
     {"GetUniquenessValue", 2, Surface_GetUniquenessValue},
     {"ChangeUniquenessValue", 1, Surface_ChangeUniquenessValue},
 };
+
+// IDirectDrawSurface7: Surface4's methods, then the texture manager's
+// priority and level-of-detail hints, which a renderer that keeps every
+// texture resident and draws the top level only has no use for.
+uint32_t g_surface_priority = 0;
+void Surface_SetPriority(X86 *c) {
+    g_surface_priority = arg(c, 1);
+    com_ret(c, DD_OK);
+}
+void Surface_GetPriority(X86 *c) {
+    uint32_t out = arg(c, 1);
+    if (!out || !gm_valid(out, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    wr32(out, g_surface_priority);
+    com_ret(c, DD_OK);
+}
+void Surface_SetLOD(X86 *c) {
+    com_ret(c, DD_OK);
+}
+void Surface_GetLOD(X86 *c) {
+    uint32_t out = arg(c, 1);
+    if (!out || !gm_valid(out, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    wr32(out, 0);
+    com_ret(c, DD_OK);
+}
+const auto g_surface7 = [] {
+    std::array<ComMethod, std::size(g_surface4) + 4> m{};
+    std::copy(std::begin(g_surface4), std::end(g_surface4), m.begin());
+    m[std::size(g_surface4) + 0] = {"SetPriority", 2, Surface_SetPriority};
+    m[std::size(g_surface4) + 1] = {"GetPriority", 2, Surface_GetPriority};
+    m[std::size(g_surface4) + 2] = {"SetLOD", 2, Surface_SetLOD};
+    m[std::size(g_surface4) + 3] = {"GetLOD", 2, Surface_GetLOD};
+    return m;
+}();
 
 // ===========================================================================
 // IDirectDrawPalette
@@ -4440,7 +4494,7 @@ void create_surface(X86 *c, bool v2_iface) {
         }
     }
     dd->surfaces.push_back(s->id);
-    ComIface want = v2_iface ? IF_DDSURFACE4 : IF_DDSURFACE;
+    ComIface want = v2_iface ? surface_iface_for(com_iface_of(arg(c, 0))) : IF_DDSURFACE;
     uint32_t view = com_view(s, want);
     if (!view) {
         com_release(s);
@@ -4482,7 +4536,7 @@ void create_surface_with_diagnostic(X86 *c, bool v2_iface) {
          "\"surface\":\"%s\",\"descriptor_readable\":%s,\"descriptor_flags\":%u,"
          "\"caps\":%u,\"requested_width\":%u,\"requested_height\":%u,"
          "\"requested_format\":%s,\"display_mode\":[%u,%u,%u]}",
-         v2_iface ? "IDirectDraw4" : "IDirectDraw", hr,
+         v2_iface ? "IDirectDraw4/7" : "IDirectDraw", hr,
          !readable || !(flags & DDSD_CAPS)
              ? "unknown"
              : ((caps & DDSCAPS_PRIMARYSURFACE) ? "primary" : "offscreen"),
@@ -4529,7 +4583,7 @@ void DD_DuplicateSurface(X86 *c) {
         memcpy(gm_ptr(s->pixels), gm_ptr(src->pixels),
                std::min(s->pixels_bytes, src->pixels_bytes));
     ComIface f = com_iface_of(arg(c, 0));
-    uint32_t view = com_view(s, f == IF_DIRECTDRAW4 ? IF_DDSURFACE4 : IF_DDSURFACE);
+    uint32_t view = com_view(s, surface_iface_for(f));
     if (!view) {
         com_release(s);
         com_ret(c, E_OUTOFMEMORY);
@@ -4550,7 +4604,7 @@ void DD_EnumDisplayModes(X86 *c) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
     }
-    bool v2 = com_iface_of(arg(c, 0)) == IF_DIRECTDRAW4;
+    bool v2 = iface_is_v2(com_iface_of(arg(c, 0)));
 
     // A caller may restrict the enumeration by width, height or bit depth.
     uint32_t want_flags = 0, want_w = 0, want_h = 0, want_bpp = 0;
@@ -4611,8 +4665,8 @@ void DD_EnumSurfaces(X86 *c) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
     }
-    bool v2 = com_iface_of(arg(c, 0)) == IF_DIRECTDRAW4;
-    ComIface want = v2 ? IF_DDSURFACE4 : IF_DDSURFACE;
+    bool v2 = this_is_v2_iface(c);
+    ComIface want = surface_iface_for(com_iface_of(arg(c, 0)));
     // DDENUMSURFACES_DOESEXIST (2) over the surfaces this device made is the
     // only mode with a defined answer here.
     for (uint32_t id : dd->surfaces) {
@@ -4661,7 +4715,7 @@ void DD_GetDisplayMode(X86 *c) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
     }
-    bool v2 = desc_is_v2(out, com_iface_of(arg(c, 0)) == IF_DIRECTDRAW4);
+    bool v2 = desc_is_v2(out, iface_is_v2(com_iface_of(arg(c, 0))));
     uint32_t size = v2 ? DDSD2_SIZE : DDSD_SIZE;
     if (!gm_valid(out, size)) {
         com_ret(c, DDERR_INVALIDPARAMS);
@@ -4938,13 +4992,38 @@ const ComMethod g_ddraw4[] = {
     {"GetDeviceIdentifier", 3, DD_GetDeviceIdentifier},
 };
 
+// IDirectDraw7: IDirectDraw4's methods with a DDDEVICEIDENTIFIER2 (four bytes
+// longer, dwWHQLLevel), then the mode test that only monitors without EDID
+// ever needed.
+void DD_GetDeviceIdentifier7(X86 *c) {
+    uint32_t out = arg(c, 1);
+    if (!out || !gm_valid(out, DDDEVID_SIZE + 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    wr32(out + DDDEVID_SIZE, 0); // dwWHQLLevel: not certified
+    DD_GetDeviceIdentifier(c);
+}
+DX_STUB(DD_StartModeTest, DDERR_UNSUPPORTED)
+DX_STUB(DD_EvaluateMode, DDERR_UNSUPPORTED)
+const auto g_ddraw7 = [] {
+    std::array<ComMethod, std::size(g_ddraw4) + 2> m{};
+    std::copy(std::begin(g_ddraw4), std::end(g_ddraw4), m.begin());
+    m[std::size(g_ddraw4) - 1] = {"GetDeviceIdentifier", 3, DD_GetDeviceIdentifier7};
+    m[std::size(g_ddraw4) + 0] = {"StartModeTest", 4, DD_StartModeTest};
+    m[std::size(g_ddraw4) + 1] = {"EvaluateMode", 3, DD_EvaluateMode};
+    return m;
+}();
+
 // ===========================================================================
 // DDRAW.dll exports
 // ===========================================================================
-void DirectDrawCreate(X86 *c) {
+// One DirectDraw object seen through `iface`: DirectDrawCreate's IDirectDraw
+// or DirectDrawCreateEx's IDirectDraw7.
+void create_ddraw(X86 *c, ComIface iface) {
     uint32_t guid = arg(c, 0);
     uint32_t out = arg(c, 1);
-    uint32_t outer = arg(c, 2);
+    uint32_t outer = iface == IF_DIRECTDRAW7 ? arg(c, 3) : arg(c, 2);
     if (!out || !gm_valid(out, 4)) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
@@ -4962,7 +5041,7 @@ void DirectDrawCreate(X86 *c) {
     dd->mode_w = 640;
     dd->mode_h = 480;
     dd->mode_bpp = 8;
-    uint32_t view = com_view(dd, IF_DIRECTDRAW);
+    uint32_t view = com_view(dd, iface);
     if (!view) {
         com_release(dd);
         com_ret(c, E_OUTOFMEMORY);
@@ -4971,13 +5050,18 @@ void DirectDrawCreate(X86 *c) {
     if (!g_primary_dd)
         g_primary_dd = dd->id;
     wr32(out, view);
-    LOGV("ddraw: DirectDrawCreate(guid=%08x) -> %08x", guid, view);
+    LOGV("ddraw: DirectDrawCreate%s(guid=%08x) -> %08x", iface == IF_DIRECTDRAW7 ? "Ex" : "", guid,
+         view);
     com_ret(c, DD_OK);
 }
 
-// The version 7 factory is discoverable so callers can take their legacy
-// DirectDrawCreate/QueryInterface fallback. Do not return an older vtable for
-// IID_IDirectDraw7: its callers would invoke incompatible method signatures.
+void DirectDrawCreate(X86 *c) {
+    create_ddraw(c, IF_DIRECTDRAW);
+}
+
+// DirectX 7's factory: the same DirectDraw object, seen as IDirectDraw7
+// (IDirectDraw4's methods plus two), whose surfaces are IDirectDrawSurface7s
+// and whose Direct3D is IDirect3D7 (d3d.cpp). Only IID_IDirectDraw7 is valid.
 void DirectDrawCreateEx(X86 *c) {
     const uint32_t out = arg(c, 1), iid = arg(c, 2), outer = arg(c, 3);
     if (!out || !gm_valid(out, 4)) {
@@ -4989,11 +5073,7 @@ void DirectDrawCreateEx(X86 *c) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
     }
-    if (outer) {
-        com_ret(c, CLASS_E_NOAGGREGATION);
-        return;
-    }
-    com_ret(c, DDERR_UNSUPPORTED);
+    create_ddraw(c, IF_DIRECTDRAW7);
 }
 
 void enumerate_devices(X86 *c, bool wide, bool extended) {
@@ -5097,6 +5177,9 @@ void ddraw_register() {
     com_define(IF_DIRECTDRAW, "DDRAW.dll", "IDirectDraw", g_ddraw1, std::size(g_ddraw1));
     com_define(IF_DIRECTDRAW2, "DDRAW.dll", "IDirectDraw2", g_ddraw2, std::size(g_ddraw2));
     com_define(IF_DIRECTDRAW4, "DDRAW.dll", "IDirectDraw4", g_ddraw4, std::size(g_ddraw4));
+    com_define(IF_DIRECTDRAW7, "DDRAW.dll", "IDirectDraw7", g_ddraw7.data(), g_ddraw7.size());
+    com_define(IF_DDSURFACE7, "DDRAW.dll", "IDirectDrawSurface7", g_surface7.data(),
+               g_surface7.size());
     com_define(IF_DDSURFACE, "DDRAW.dll", "IDirectDrawSurface", g_surface1, std::size(g_surface1));
     com_define(IF_DDSURFACE2, "DDRAW.dll", "IDirectDrawSurface2", g_surface2,
                std::size(g_surface2));
@@ -5112,6 +5195,8 @@ void ddraw_register() {
     com_bind(IF_DIRECTDRAW, K_DDRAW);
     com_bind(IF_DIRECTDRAW2, K_DDRAW);
     com_bind(IF_DIRECTDRAW4, K_DDRAW);
+    com_bind(IF_DIRECTDRAW7, K_DDRAW);
+    com_bind(IF_DDSURFACE7, K_SURFACE);
     com_bind(IF_DDSURFACE, K_SURFACE);
     com_bind(IF_DDSURFACE2, K_SURFACE);
     com_bind(IF_DDSURFACE3, K_SURFACE);
@@ -5123,6 +5208,8 @@ void ddraw_register() {
     com_register_iid(IF_DIRECTDRAW, IID_IDirectDraw_);
     com_register_iid(IF_DIRECTDRAW2, IID_IDirectDraw2_);
     com_register_iid(IF_DIRECTDRAW4, IID_IDirectDraw4_);
+    com_register_iid(IF_DIRECTDRAW7, IID_IDirectDraw7_);
+    com_register_iid(IF_DDSURFACE7, IID_IDirectDrawSurface7_);
     com_register_iid(IF_DDSURFACE, IID_IDirectDrawSurface_);
     com_register_iid(IF_DDSURFACE2, IID_IDirectDrawSurface2_);
     com_register_iid(IF_DDSURFACE3, IID_IDirectDrawSurface3_);

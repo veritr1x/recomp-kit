@@ -5440,8 +5440,9 @@ static void test_mouse_motion_survives_keyboard_poll() {
     dinput_reset();
 }
 
-// A caller can resolve the DirectX 7 factory, observe that version 7 is
-// unsupported, then create a legacy object and query its version 4 interface.
+// DirectDrawCreateEx hands out an IDirectDraw7 (and only for IID_IDirectDraw7)
+// whose Direct3D is IDirect3D7; DirectDrawCreate and QueryInterface still
+// reach the version 4 interface.
 static void test_directdraw_create_ex_fallback() {
     cpu_reset();
     const uint32_t create_ex = tramp("DDRAW.dll", "DirectDrawCreateEx");
@@ -5457,9 +5458,20 @@ static void test_directdraw_create_ex_fallback() {
     wr32(out, 0xdeadbeef);
     wr32(out + 4, 0xcafebabe);
     const uint32_t live = com_live_count();
-    CHECK_EQ(call_shim(create_ex, {0, out, iid, 0}), DDERR_UNSUPPORTED);
-    CHECK_EQ(rd32(out), 0);
+    CHECK_EQ(call_shim(create_ex, {0, out, iid, 0}), DD_OK);
+    const uint32_t view7 = rd32(out);
+    CHECK(view7 != 0);
     CHECK_EQ(rd32(out + 4), 0xcafebabe);
+    CHECK_EQ(com_live_count(), live + 1);
+    // IDirect3D7 is a view on the same object.
+    const uint8_t d3d7[16] = {0x77, 0x9E, 0x04, 0xF5, 0x61, 0x48, 0xD2, 0x11,
+                              0xA4, 0x07, 0x00, 0xA0, 0xC9, 0x06, 0x29, 0xA8};
+    const uint32_t iid3d = sc(0x80);
+    memcpy(gm_ptr(iid3d), d3d7, sizeof(d3d7));
+    CHECK_EQ(call_method(view7, DD_QueryInterface, {iid3d, out + 8}), S_OK);
+    CHECK(rd32(out + 8) != 0);
+    CHECK_EQ(call_method(rd32(out + 8), DD_Release, {}), 1);
+    CHECK_EQ(call_method(view7, DD_Release, {}), 0);
     CHECK_EQ(com_live_count(), live);
     CHECK_EQ(call_shim(create_ex, {0, 0, iid, 0}), DDERR_INVALIDPARAMS);
     CHECK_EQ(call_shim(create_ex, {0, out, 0, 0}), DDERR_INVALIDPARAMS);

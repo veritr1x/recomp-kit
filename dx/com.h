@@ -50,10 +50,12 @@ enum ComIface : uint16_t {
     IF_DIRECTDRAW,
     IF_DIRECTDRAW2,
     IF_DIRECTDRAW4,
+    IF_DIRECTDRAW7,
     IF_DDSURFACE,
     IF_DDSURFACE2,
     IF_DDSURFACE3,
     IF_DDSURFACE4,
+    IF_DDSURFACE7,
     IF_DDPALETTE,
     IF_DDCLIPPER,
     IF_DDCOLORCONTROL,
@@ -68,6 +70,10 @@ enum ComIface : uint16_t {
     IF_D3DMATERIAL2,
     IF_D3DLIGHT,
     IF_D3DTEXTURE2,
+    // DirectX 7: Direct3D on the DirectDraw7 object, its device and vertex buffers.
+    IF_D3D7,
+    IF_D3DDEVICE7,
+    IF_D3DVERTEXBUFFER7,
     IF_DSOUND,
     IF_DSBUFFER,
     IF_DS3DBUFFER,
@@ -180,6 +186,7 @@ enum ComKind : uint16_t {
     K_VIEWPORT,
     K_MATERIAL,
     K_LIGHT,
+    K_D3DVB7, // a Direct3D 7 vertex buffer: guest memory in one FVF
     K_DSOUND,
     K_DSBUFFER,
     K_DINPUT,
@@ -360,6 +367,19 @@ struct ComObj {
     // --- K_MATERIAL / K_LIGHT: the guest's own record, kept verbatim.
     std::vector<uint8_t> blob;
     uint32_t handle = 0; // material handle the guest sees
+
+    // --- K_D3DDEVICE, version 7 only: the per-stage textures and states of
+    // stages 1..7 (stage 0 is bound_texture and texture_stage above), the
+    // device's material and its indexed lights (D3DLIGHT7 records).
+    uint32_t tex7[8] = {0};
+    uint32_t tss7[8][32] = {{0}};
+    std::vector<uint8_t> material7;
+    std::vector<std::vector<uint8_t>> lights7;
+    std::vector<uint8_t> lights7_on;
+    bool device7 = false;
+
+    // --- K_D3DVB7
+    uint32_t vb_fvf = 0, vb_count = 0, vb_mem = 0, vb_stride = 0, vb_locks = 0;
 
     // --- K_DSOUND
     uint32_t ds_coop = 0;
