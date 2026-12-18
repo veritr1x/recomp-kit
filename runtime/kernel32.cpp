@@ -699,6 +699,13 @@ void k_HeapSize(X86 *c) {
     uint32_t sz = heap_size(arg(c, 2));
     set_eax(c, sz);
 }
+// HeapValidate(heap, flags, block): the whole heap (a null block) is always
+// consistent here; a block is valid when it is one the heap handed out. The
+// CRT's _heapchk asks the former and reports _HEAPBADNODE on a zero.
+void k_HeapValidate(X86 *c) {
+    uint32_t block = arg(c, 2);
+    set_eax(c, !block || heap_owns(block) ? 1 : 0);
+}
 
 void k_GlobalAlloc(X86 *c) {
     uint32_t flags = arg(c, 0), size = arg(c, 1);
@@ -6113,6 +6120,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "HeapReAlloc", 4, k_HeapReAlloc},
     {"KERNEL32.dll", "HeapFree", 3, k_HeapFree},
     {"KERNEL32.dll", "HeapSize", 3, k_HeapSize},
+    {"KERNEL32.dll", "HeapValidate", 3, k_HeapValidate},
     {"KERNEL32.dll", "GlobalAlloc", 2, k_GlobalAlloc},
     {"KERNEL32.dll", "GlobalReAlloc", 3, k_GlobalReAlloc},
     {"KERNEL32.dll", "GlobalFree", 1, k_GlobalFree},
@@ -6242,7 +6250,6 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetDiskFreeSpaceExA", 4, nullptr},
     {"KERNEL32.dll", "GetLongPathNameA", 3, nullptr},
     {"KERNEL32.dll", "GetOverlappedResult", 4, nullptr},
-    {"KERNEL32.dll", "HeapValidate", 3, nullptr},
     {"KERNEL32.dll", "QueueUserAPC", 3, nullptr},
     {"KERNEL32.dll", "SetConsoleCtrlHandler", 2, nullptr},
     {"KERNEL32.dll", "TerminateThread", 2, nullptr},
