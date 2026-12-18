@@ -1352,6 +1352,39 @@ static void test_director_gdi_calls() {
     call_import(&c, "GDI32.dll", "DeleteDC", {mem});
     call_import(&c, "USER32.dll", "ReleaseDC", {hwnd, dc});
 }
+// CreateCursor's planes become an image the host can show, with its hotspot;
+// SetCursor and ShowCursor move the generation the host watches.
+static void test_create_cursor_image() {
+    X86 c;
+    loader_init_context(&c);
+    const uint32_t s = 0x00370000, and_plane = s, xor_plane = s + 0x40;
+    memset(g_mem + s, 0, 0x80);
+    // 16x2: row 0 pixels 0 transparent, 1 white, 2 black, 3 inverted.
+    wr8(and_plane, 0x90);                   // AND bits for pixels 0 and 3
+    wr8(xor_plane, 0x50);                   // XOR bits for pixels 1 and 3
+    memset(g_mem + and_plane + 1, 0xff, 3); // the rest of both rows transparent
+    wr8(and_plane, 0x9f);
+    uint32_t cursor =
+        call_import(&c, "USER32.dll", "CreateCursor", {0, 5, 1, 16, 2, and_plane, xor_plane});
+    std::vector<uint32_t> argb;
+    int32_t w = 0, h = 0, hx = 0, hy = 0;
+    check(cursor != 0 && host_cursor_image(cursor, &argb, &w, &h, &hx, &hy) && w == 16 && h == 2 &&
+              hx == 5 && hy == 1,
+          "CreateCursor keeps its image and hotspot");
+    check(argb.size() == 32 && argb[0] == 0 && argb[1] == 0xffffffffu && argb[2] == 0xff000000u &&
+              argb[3] == 0xff000000u && argb[4] == 0,
+          "transparent, white, black and inverted pixels");
+    const uint32_t before = host_cursor_generation();
+    call_import(&c, "USER32.dll", "SetCursor", {cursor});
+    check(host_cursor_generation() != before && host_cursor_handle() == cursor,
+          "SetCursor moves the generation");
+    const uint32_t hand = call_import(&c, "USER32.dll", "LoadCursorA", {0, 32649});
+    check(host_cursor_system_id(hand) == 32649 && !host_cursor_image(hand, &argb, &w, &h, &hx, &hy),
+          "a system cursor has its id and no image");
+    call_import(&c, "USER32.dll", "SetCursor", {0});
+    call_import(&c, "USER32.dll", "DestroyCursor", {cursor});
+    check(!host_cursor_image(cursor, &argb, &w, &h, &hx, &hy), "DestroyCursor drops the image");
+}
 static void test_windows_face_substitute() {
     X86 c;
     loader_init_context(&c);
@@ -1406,6 +1439,7 @@ int main(int argc, char **argv) {
         test_windows_face_substitute();
         test_enum_font_families_a();
         test_director_gdi_calls();
+        test_create_cursor_image();
         test_window_surface_and_blits(argc < 2 || strcmp(argv[1], "draw") != 0);
     }
     printf("%d checks, %d failures\n", g_checks, g_failures);

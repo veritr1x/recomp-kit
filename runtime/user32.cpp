@@ -44,6 +44,13 @@ uint32_t g_main_hwnd = 0;
 uint32_t g_cursor = 0;
 int32_t g_cursor_x = 0, g_cursor_y = 0;
 int32_t g_cursor_show = 0;
+// Changes whenever the guest's pointer does (host_cursor_generation).
+uint32_t g_cursor_generation = 1;
+// CreateCursor's hotspots, by cursor handle.
+std::map<uint32_t, std::pair<int32_t, int32_t>> &cursor_hotspots() {
+    static std::map<uint32_t, std::pair<int32_t, int32_t>> m;
+    return m;
+}
 int32_t g_clip[4] = {0, 0, 0, 0};
 bool g_clipped = false;
 bool (*g_message_waiter)() = nullptr;
@@ -221,6 +228,29 @@ bool host_window_visible(uint32_t hwnd) {
 }
 bool host_cursor_visible() {
     return g_cursor_show >= 0;
+}
+uint32_t host_cursor_generation() {
+    return g_cursor_generation;
+}
+uint32_t host_cursor_handle() {
+    return g_cursor;
+}
+// LoadCursor of a system id hands out 0x2a000 + (id & 0xfff) (u_LoadCursorA).
+uint32_t host_cursor_system_id(uint32_t cursor) {
+    return cursor >= 0x2a000u && cursor < 0x2b000u ? 0x7000u + (cursor & 0xfffu) : 0;
+}
+bool host_cursor_image(uint32_t cursor, std::vector<uint32_t> *argb, int32_t *width,
+                       int32_t *height, int32_t *hot_x, int32_t *hot_y) {
+    GdiImage image;
+    if (!cursor || !gdi_read_icon(cursor, &image) || image.pixels.empty())
+        return false;
+    *argb = std::move(image.pixels);
+    *width = image.width;
+    *height = image.height;
+    auto it = cursor_hotspots().find(cursor);
+    *hot_x = it == cursor_hotspots().end() ? 0 : it->second.first;
+    *hot_y = it == cursor_hotspots().end() ? 0 : it->second.second;
+    return true;
 }
 bool host_cursor_clip(int32_t *out) {
     if (!g_clipped)
@@ -1417,10 +1447,35 @@ void u_LoadCursorFromFileW(X86 *c) {
     set_eax(c, arg(c, 0) && gm_valid(arg(c, 0), 2) ? g_next_icon++ : 0);
 }
 // CreateCursor(instance, hot x, hot y, width, height, AND plane, XOR plane):
-// Director builds its own pointers this way. The host paints the pointer, so
-// the planes are not read; the handle only has to be distinct and non-zero.
+// Director builds its pointers this way (the hand over a hotspot is a
+// "cursor of sprite" made from two bitmap members). The planes are 1 bit a
+// pixel, rows padded to 16 bits: AND 1 / XOR 0 is transparent, AND 0 the
+// XOR bit's black or white, and AND 1 / XOR 1 (screen inversion) is drawn
+// black. The image and hotspot are kept for the host, which shows them as
+// the system pointer (host_cursor_image).
 void u_CreateCursor(X86 *c) {
-    set_eax(c, arg(c, 5) && arg(c, 6) ? g_next_icon++ : 0);
+    const int32_t w = int32_t(arg(c, 3)), h = int32_t(arg(c, 4));
+    const uint32_t and_plane = arg(c, 5), xor_plane = arg(c, 6);
+    const uint32_t stride = uint32_t((w + 15) / 16 * 2);
+    if (!and_plane || !xor_plane || w <= 0 || h <= 0 || w > 256 || h > 256 ||
+        !gm_valid(and_plane, stride * uint32_t(h)) || !gm_valid(xor_plane, stride * uint32_t(h))) {
+        set_eax(c, 0);
+        return;
+    }
+    GdiImage image;
+    image.width = w;
+    image.height = h;
+    image.pixels.resize(size_t(w) * size_t(h));
+    for (int32_t y = 0; y < h; ++y)
+        for (int32_t x = 0; x < w; ++x) {
+            const uint32_t at = uint32_t(y) * stride + uint32_t(x / 8), bit = 0x80u >> (x % 8);
+            const bool a = rd8(and_plane + at) & bit, b = rd8(xor_plane + at) & bit;
+            image.pixels[size_t(y) * w + x] = a && !b ? 0 : !a && b ? 0xffffffffu : 0xff000000u;
+        }
+    const uint32_t cursor = gdi_create_icon(image);
+    if (cursor)
+        cursor_hotspots()[cursor] = {int32_t(arg(c, 1)), int32_t(arg(c, 2))};
+    set_eax(c, cursor);
 }
 void u_CreateIconIndirect(X86 *c) {
     uint32_t info = arg(c, 0);
@@ -1448,6 +1503,8 @@ void u_LoadIconA(X86 *c) {
 void u_SetCursor(X86 *c) {
     uint32_t prev = g_cursor;
     g_cursor = arg(c, 0);
+    if (g_cursor != prev)
+        ++g_cursor_generation;
     set_eax(c, prev);
 }
 void u_SetCursorPos(X86 *c) {
@@ -1484,6 +1541,7 @@ void u_GetKeyState(X86 *c) {
 }
 void u_ShowCursor(X86 *c) {
     g_cursor_show += arg(c, 0) ? 1 : -1;
+    ++g_cursor_generation;
     set_eax(c, (uint32_t)g_cursor_show);
 }
 

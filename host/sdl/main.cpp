@@ -408,6 +408,69 @@ void apply_pointer_capture(bool want) {
         update_platform_pointer_capture();
 }
 
+// The guest's own pointer as the system pointer: the cursors a program builds
+// (a Director movie's hand over each hotspot, CreateCursor) and the system
+// ones it loads (IDC_ARROW, IDC_HAND, IDC_WAIT, ...). A game that draws its
+// own pointer has the system one hidden by capture and is not affected. A
+// cursor of none leaves the arrow: many games clear it while drawing their own.
+SDL_Cursor *g_guest_cursor = nullptr;
+uint32_t g_guest_cursor_generation = 0;
+SDL_SystemCursor system_cursor_for(uint32_t id) {
+    switch (id) {
+    case 32513:
+        return SDL_SYSTEM_CURSOR_TEXT; // IDC_IBEAM
+    case 32514:
+        return SDL_SYSTEM_CURSOR_WAIT; // IDC_WAIT
+    case 32515:
+        return SDL_SYSTEM_CURSOR_CROSSHAIR; // IDC_CROSS
+    case 32642:
+        return SDL_SYSTEM_CURSOR_NWSE_RESIZE; // IDC_SIZENWSE
+    case 32643:
+        return SDL_SYSTEM_CURSOR_NESW_RESIZE; // IDC_SIZENESW
+    case 32644:
+        return SDL_SYSTEM_CURSOR_EW_RESIZE; // IDC_SIZEWE
+    case 32645:
+        return SDL_SYSTEM_CURSOR_NS_RESIZE; // IDC_SIZENS
+    case 32646:
+        return SDL_SYSTEM_CURSOR_MOVE; // IDC_SIZEALL
+    case 32648:
+        return SDL_SYSTEM_CURSOR_NOT_ALLOWED; // IDC_NO
+    case 32649:
+        return SDL_SYSTEM_CURSOR_POINTER; // IDC_HAND
+    case 32650:
+        return SDL_SYSTEM_CURSOR_PROGRESS; // IDC_APPSTARTING
+    default:
+        return SDL_SYSTEM_CURSOR_DEFAULT;
+    }
+}
+void update_guest_cursor() {
+    const uint32_t generation = host_cursor_generation();
+    if (generation == g_guest_cursor_generation)
+        return;
+    g_guest_cursor_generation = generation;
+    const uint32_t handle = host_cursor_handle();
+    SDL_Cursor *next = nullptr;
+    std::vector<uint32_t> argb;
+    int32_t w = 0, h = 0, hot_x = 0, hot_y = 0;
+    if (host_cursor_image(handle, &argb, &w, &h, &hot_x, &hot_y)) {
+        // GdiImage pixels are 0xAARRGGBB words: ARGB8888 on this machine.
+        if (SDL_Surface *surface =
+                SDL_CreateSurfaceFrom(w, h, SDL_PIXELFORMAT_ARGB8888, argb.data(), w * 4)) {
+            next = SDL_CreateColorCursor(surface, std::clamp(hot_x, 0, w - 1),
+                                         std::clamp(hot_y, 0, h - 1));
+            SDL_DestroySurface(surface);
+        }
+    }
+    if (!next)
+        next = SDL_CreateSystemCursor(system_cursor_for(host_cursor_system_id(handle)));
+    if (!next)
+        return;
+    SDL_SetCursor(next);
+    if (g_guest_cursor)
+        SDL_DestroyCursor(g_guest_cursor);
+    g_guest_cursor = next;
+}
+
 bool window_minimized_or_hidden() {
     const SDL_WindowFlags flags = g_window ? SDL_GetWindowFlags(g_window) : 0;
     return (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) != 0;
@@ -1432,6 +1495,7 @@ void after_events() {
     if (host_pointer_captured() && !pointer_capture_wanted())
         apply_pointer_capture(false);
     update_platform_pointer_capture();
+    update_guest_cursor();
     // Fullscreen chrome can reroute or omit motion events at an edge.
     // Captured input owns the pointer: sample its current position even
     // without an event for our window, and deliver only changes.

@@ -538,6 +538,17 @@ uint32_t guest_current_thread_id();
 bool guest_thread_exists(uint32_t id);
 bool host_cursor_visible();
 bool host_cursor_clip(int32_t out[4]);
+// The guest's pointer, for a host that shows it as the system pointer. The
+// generation changes whenever SetCursor picks another cursor or ShowCursor
+// is called. A cursor the guest built (CreateCursor, CreateIconIndirect) has
+// an image: top-down 0xAARRGGBB pixels, alpha 0 transparent, and a hotspot.
+// A LoadCursor of a system id (IDC_ARROW 32512, IDC_HAND 32649, ...) has that
+// id instead; 0 is no cursor.
+uint32_t host_cursor_generation();
+uint32_t host_cursor_handle();
+uint32_t host_cursor_system_id(uint32_t cursor);
+bool host_cursor_image(uint32_t cursor, std::vector<uint32_t> *argb, int32_t *width,
+                       int32_t *height, int32_t *hot_x, int32_t *hot_y);
 
 // Calls the window's WNDPROC through recomp_call.
 uint32_t host_dispatch_to_wndproc(X86 *c, uint32_t hwnd, uint32_t msg, uint32_t wparam,
