@@ -48,6 +48,7 @@ def game_entry(cfg):
         "store": launcher["store"],
         "installNames": launcher["install_names"],
         "minFreeMb": launcher["min_free_mb"],
+        "quitCodes": launcher["quit_codes"],
     }
 
 

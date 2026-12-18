@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Browser: FFmpeg in the web build, so films and compressed audio play there;
+  WebGPU calls that return nothing are queued and sent to the main thread
+  together; a CPU write covering a whole rectangle is uploaded as one block
+  (a track change had taken up to 11 s), and import calls or 3D read-backs
+  over 250 ms are logged by name. Streaming: a progress bar for the
+  download, the background fill running beside the game's own reads,
+  `[web] on_demand` folders fetched only when the game opens them, an
+  installation staged as APFS clones on macOS, other games' caches kept,
+  and a site with a single game opening it at its root.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh

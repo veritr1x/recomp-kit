@@ -539,6 +539,23 @@ void apply_motion(int32_t x, int32_t y, double drawable_dx, double drawable_dy) 
 
 // Where the pointer is right now, in window points.
 bool pointer_in_window_points(double *px, double *py) {
+#ifdef __EMSCRIPTEN__
+    // A browser has no global pointer position: SDL's "global" one is the
+    // page's clientX/clientY, and the window position it reports is a centring
+    // on the screen that the page never had (360,148 on a 2080x1069 screen
+    // with a full-page canvas). Subtracting one from the other put every
+    // captured motion that far up and left of the pointer, while clicks took
+    // their own event position, so each click moved the game's cursor away
+    // from where the player had aimed it. The window-relative state is the
+    // canvas position the last pointer event gave.
+    if (!g_window)
+        return false;
+    float wx, wy;
+    SDL_GetMouseState(&wx, &wy);
+    *px = wx;
+    *py = wy;
+    return true;
+#else
     float gx, gy;
     SDL_GetGlobalMouseState(&gx, &gy);
     int wx, wy;
@@ -547,6 +564,7 @@ bool pointer_in_window_points(double *px, double *py) {
     *px = gx - wx;
     *py = gy - wy;
     return true;
+#endif
 }
 
 void sample_captured_pointer() {

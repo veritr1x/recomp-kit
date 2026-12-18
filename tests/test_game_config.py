@@ -453,6 +453,18 @@ class LoadTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gen_game_config.render_header(game_config.load(game))
 
+    def test_web_on_demand(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            (game / "globals.toml").write_text("")
+            stub = (ROOT / "games/stub/game.toml").read_text()
+            (game / "game.toml").write_text(stub + '\n[web]\non_demand = ["discs/one", "Video"]\n')
+            self.assertEqual(game_config.load(game)["web"]["on_demand"], ["discs/one", "Video"])
+            for bad in ('"Video"', '["/abs"]', '["a\\\\b"]', '["../up"]', '[""]'):
+                (game / "game.toml").write_text(stub + "\n[web]\non_demand = %s\n" % bad)
+                with self.assertRaisesRegex(ValueError, "on_demand"):
+                    game_config.load(game)
+
     def test_launcher_keys(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
@@ -468,8 +480,9 @@ class LoadTests(unittest.TestCase):
             (game / "game.toml").write_text(
                 base.replace("[bundle]\nexclude = []", '[bundle]\nexclude = ["*.dll", "app"]')
                 + '\n[launcher]\ntitle = "Stub \\"Deluxe\\""\nstore = "https://example.test/stub"\n'
-                  'install_names = ["Stub Game", "STUB"]\ngog_ids = ["123"]\nmin_free_mb = 50\n'
+                  'install_names = ["Stub Game", "STUB"]\ngog_ids = ["123"]\nmin_free_mb = 50\nquit_codes = [1]\n'
                   '\n[setup]\nrequired_dirs = ["data", "levels"]\n')
+            self.assertEqual(game_config.load(game)["launcher"]["quit_codes"], [1])
             header = gen_game_config.render_header(game_config.load(game))
             self.assertIn('#define RECOMP_LAUNCHER_TITLE "Stub \\"Deluxe\\""', header)
             self.assertIn('#define RECOMP_LAUNCHER_INSTALL_NAMES {"Stub Game", "STUB", 0}', header)
@@ -478,7 +491,8 @@ class LoadTests(unittest.TestCase):
             self.assertIn("#define RECOMP_LAUNCHER_MIN_FREE_MB 50u", header)
             self.assertIn('#define RECOMP_REQUIRED_DIRS {"data", "levels", 0}', header)
             self.assertIn('#define RECOMP_BUNDLE_EXCLUDE {"*.dll", "app", 0}', header)
-            for bad in ('min_free_mb = -1', 'gog_ids = "123"', 'title = 5'):
+            for bad in ('min_free_mb = -1', 'gog_ids = "123"', 'title = 5', 'quit_codes = 1',
+                        'quit_codes = ["1"]', 'quit_codes = [true]'):
                 (game / "game.toml").write_text(base + "\n[launcher]\n" + bad + "\n")
                 with self.assertRaises(ValueError):
                     game_config.load(game)

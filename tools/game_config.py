@@ -326,6 +326,13 @@ def load(game_dir):
         if len(set(free_run)) != len(free_run):
             raise ValueError("%s: [hooks] free_run must not name a function twice" % source)
     cfg.setdefault("bundle", {}).setdefault("exclude", [])
+    # Folders of a streamed install the browser fetches only when the game
+    # opens a file in them, and keeps; the background download skips them
+    # (a game with gigabytes of discs it reads one at a time).
+    on_demand = cfg.setdefault("web", {}).setdefault("on_demand", [])
+    if (not isinstance(on_demand, list) or not all(isinstance(d, str) and d for d in on_demand)
+            or any(d.startswith("/") or "\\" in d or ".." in d.split("/") for d in on_demand)):
+        raise ValueError("%s: [web] on_demand must be a list of folders inside the install" % source)
     touch = cfg.setdefault("touch", {})
     touch.setdefault("keypad", "auto")
     if touch["keypad"] not in ("auto", "hidden"):
@@ -354,6 +361,13 @@ def load(game_dir):
     min_free = launcher.setdefault("min_free_mb", 0)
     if not isinstance(min_free, int) or min_free < 0:
         raise ValueError("%s: [launcher] min_free_mb must be a non-negative integer" % source)
+    # quit_codes: exit codes besides 0 that mean the player quit from the
+    # game's own menu (Gruntz always exits with 1), so the browser player
+    # returns to the launcher instead of reporting a crash.
+    quit_codes = launcher.setdefault("quit_codes", [])
+    if not isinstance(quit_codes, list) or not all(isinstance(v, int) and not isinstance(v, bool)
+                                                   for v in quit_codes):
+        raise ValueError("%s: [launcher] quit_codes must be a list of integers" % source)
     setup_dirs = cfg.setdefault("setup", {}).setdefault("required_dirs", [])
     if not isinstance(setup_dirs, list):
         raise ValueError("%s: [setup] required_dirs must be a list" % source)
