@@ -2433,6 +2433,46 @@ const ImportShim g_misc_shims[] = {
     {"SHELL32.dll", "DragQueryFileA", 4, nullptr},
     {"SHELL32.dll", "DragFinish", 1, nullptr},
     {"SHELL32.dll", "ExtractIconA", 3, nullptr},
+    // Macromedia Director MX 2004's engine (Iml32.dll, Dirapi.dll) and the
+    // msvcrt.dll it ships import these beside what it draws with; Director
+    // reaches few of them, and the counts keep any call from unbalancing
+    // the stack. Zero is each one's failure or "none": no printer
+    // information context, no clip region, no console, no clipboard format.
+    {"GDI32.dll", "AnimatePalette", 4, nullptr},
+    {"GDI32.dll", "CreateDIBPatternBrushPt", 2, nullptr},
+    {"GDI32.dll", "CreateICA", 4, nullptr},
+    {"GDI32.dll", "GetClipRgn", 2, nullptr},
+    {"GDI32.dll", "GetCurrentObject", 2, nullptr},
+    {"IMM32.dll", "ImmNotifyIME", 4, nullptr},
+    {"IMM32.dll", "ImmSetCandidateWindow", 2, nullptr},
+    {"USER32.dll", "RegisterClipboardFormatA", 1, nullptr},
+    {"USER32.dll", "EnumClipboardFormats", 1, nullptr},
+    {"USER32.dll", "GetClipboardFormatNameA", 3, nullptr},
+    {"USER32.dll", "IsDlgButtonChecked", 2, nullptr},
+    {"USER32.dll", "SetSysColors", 3, nullptr},
+    {"USER32.dll", "FlashWindowEx", 1, nullptr},
+    {"USER32.dll", "ExitWindowsEx", 2, nullptr},
+    {"SHELL32.dll", "Shell_NotifyIconA", 2, nullptr},
+    {"WINMM.dll", "DefDriverProc", 5, nullptr},
+    {"ADVAPI32.dll", "OpenProcessToken", 3, nullptr},
+    {"ADVAPI32.dll", "LookupPrivilegeValueA", 3, nullptr},
+    {"ADVAPI32.dll", "AdjustTokenPrivileges", 6, nullptr},
+    {"KERNEL32.dll", "Beep", 2, nullptr},
+    {"KERNEL32.dll", "SetLocalTime", 1, nullptr},
+    {"KERNEL32.dll", "SetLocaleInfoA", 3, nullptr},
+    {"KERNEL32.dll", "HeapCompact", 2, nullptr},
+    {"KERNEL32.dll", "HeapWalk", 2, nullptr},
+    {"KERNEL32.dll", "GetFileInformationByHandle", 2, nullptr},
+    {"KERNEL32.dll", "CreateProcessW", 10, nullptr},
+    {"KERNEL32.dll", "CreatePipe", 4, nullptr},
+    {"KERNEL32.dll", "PeekNamedPipe", 6, nullptr},
+    {"KERNEL32.dll", "GetConsoleMode", 2, nullptr},
+    {"KERNEL32.dll", "SetConsoleMode", 2, nullptr},
+    {"KERNEL32.dll", "GetNumberOfConsoleInputEvents", 2, nullptr},
+    {"KERNEL32.dll", "PeekConsoleInputA", 4, nullptr},
+    {"KERNEL32.dll", "ReadConsoleA", 5, nullptr},
+    {"KERNEL32.dll", "ReadConsoleInputA", 4, nullptr},
+    {"KERNEL32.dll", "WriteConsoleA", 5, nullptr},
     // DirectX and third-party DLLs are owned by later tasks; these entries only
     // record the callee's pop count so an early call cannot unbalance the stack.
     // Direct3D 9, D3DX 9 and DirectInput 8: a shader-era game's graphics and

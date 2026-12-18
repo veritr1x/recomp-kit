@@ -830,6 +830,8 @@ const ImportShim g_gdi32_shims[] = {
     {"GDI32.dll", "GetDeviceCaps", 2, g_GetDeviceCaps},
     {"GDI32.dll", "GetTextMetricsA", 2, g_GetTextMetricsA},
     {"GDI32.dll", "GetTextExtentPointA", 4, g_GetTextExtentPointA},
+    // The 32 form only fixed a Windows 95 off-by-one the kit never had.
+    {"GDI32.dll", "GetTextExtentPoint32A", 4, g_GetTextExtentPointA},
     {"GDI32.dll", "SetTextColor", 2, g_SetTextColor},
     {"GDI32.dll", "SetBkColor", 2, g_SetBkColor},
     {"GDI32.dll", "SetBkMode", 2, g_SetBkMode},

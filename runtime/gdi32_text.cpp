@@ -408,6 +408,68 @@ void enumerate_a(X86 *c) {
     heap_free(data);
     set_eax(c, result);
 }
+// EnumFontFamiliesA(dc, family, proc, param): one call per family, with an
+// ENUMLOGFONTA (LOGFONTA, full name, style) and a NEWTEXTMETRICA. The
+// families are the ones every Windows installation has; text in the sans
+// faces draws with the bundled stand-in, the rest with the 8x16 cells. A
+// named family is enumerated only when it is one of them. Director's
+// Iml32.dll lists every family at start-up to build its font map.
+void enumerate_families_a(X86 *c) {
+    struct Family {
+        const char *name;
+        uint8_t pitch_family; // LOGFONT lfPitchAndFamily
+        uint32_t type;        // RASTER_FONTTYPE 1, TRUETYPE_FONTTYPE 4
+    };
+    static const Family families[] = {
+        {"Arial", 0x22, 4},  {"Courier New", 0x31, 4}, {"Times New Roman", 0x12, 4},
+        {"Tahoma", 0x22, 4}, {"Verdana", 0x22, 4},     {"MS Sans Serif", 0x22, 1},
+        {"System", 0x22, 1},
+    };
+    const uint32_t cb = arg(c, 2), param = arg(c, 3);
+    if (!dc_of(arg(c, 0)) || !cb) {
+        set_eax(c, 0);
+        return;
+    }
+    const std::string wanted = arg(c, 1) ? gm_str(arg(c, 1), 32) : std::string();
+    uint32_t result = 1;
+    for (const Family &family : families) {
+        if (arg(c, 1) && os_strcasecmp(wanted.c_str(), family.name) != 0)
+            continue;
+        const uint32_t elf = heap_alloc(156 + 72, true), tm = elf + 156;
+        if (!elf) {
+            set_eax(c, 0);
+            return;
+        }
+        wr32(elf, 16);
+        wr32(elf + 4, 8);
+        wr32(elf + 16, 400);
+        wr8(elf + 26, family.type == 4 ? 4 : 2); // lfOutPrecision: OUT_TT or OUT_STRING
+        wr8(elf + 27, family.pitch_family);
+        gm_put_str(elf + 28, family.name, 32);
+        gm_put_str(elf + 60, family.name, 64);
+        gm_put_str(elf + 124, "Regular", 32);
+        metrics(tm, 1, 400);
+        // TEXTMETRICA's four characters are bytes: its trailing BYTE fields sit
+        // 4 bytes earlier than TEXTMETRICW's, then NEWTEXTMETRIC's four DWORDs.
+        wr8(tm + 44, 32);
+        wr8(tm + 45, 255);
+        wr8(tm + 46, '?');
+        wr8(tm + 47, ' ');
+        memmove(g_mem + tm + 48, g_mem + tm + 52, 5);
+        wr8(tm + 51, (family.pitch_family & 0xf0) | (family.type == 4 ? 6 : 0) |
+                         ((family.pitch_family & 3) == 2 ? 1 : 0));
+        memset(g_mem + tm + 53, 0, 3);
+        wr32(tm + 56, 0x20); // ntmFlags: NTM_REGULAR
+        wr32(tm + 60, 2048);
+        wr32(tm + 64, 16);
+        wr32(tm + 68, 8);
+        result = guest_call(c, cb, elf, tm, family.type, param);
+        heap_free(elf);
+        if (!result)
+            break;
+    }
+    set_eax(c, result);
+}
 // AddFontResourceA/RemoveFontResourceA: a game's own .FON files. Text is drawn
 // in the kit's one font, so they are taken and not read.
 void font_file(X86 *c) {
@@ -595,6 +657,7 @@ void register_text() {
     static const ImportShim shims[] = {G("CreateFontIndirectW", 1, create_font),
                                        G("CreateFontIndirectA", 1, create_font_a),
                                        G("EnumFontsA", 4, enumerate_a),
+                                       G("EnumFontFamiliesA", 4, enumerate_families_a),
                                        G("AddFontResourceA", 1, font_file),
                                        G("RemoveFontResourceA", 1, font_file),
                                        G("CopyEnhMetaFileA", 2, unsupported),

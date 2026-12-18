@@ -1402,6 +1402,12 @@ void u_GetUpdateRect(X86 *c) {
 void u_LoadCursorFromFileW(X86 *c) {
     set_eax(c, arg(c, 0) && gm_valid(arg(c, 0), 2) ? g_next_icon++ : 0);
 }
+// CreateCursor(instance, hot x, hot y, width, height, AND plane, XOR plane):
+// Director builds its own pointers this way. The host paints the pointer, so
+// the planes are not read; the handle only has to be distinct and non-zero.
+void u_CreateCursor(X86 *c) {
+    set_eax(c, arg(c, 5) && arg(c, 6) ? g_next_icon++ : 0);
+}
 void u_CreateIconIndirect(X86 *c) {
     uint32_t info = arg(c, 0);
     GdiImage image, mask;
@@ -1895,6 +1901,7 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "GetScrollBarInfo", 3, nullptr},
     {"USER32.dll", "LoadCursorFromFileA", 1, u_LoadCursorFromFileW},
     {"USER32.dll", "LoadCursorFromFileW", 1, u_LoadCursorFromFileW},
+    {"USER32.dll", "CreateCursor", 7, u_CreateCursor},
     {"USER32.dll", "CreateIconIndirect", 1, u_CreateIconIndirect},
     {"USER32.dll", "ScreenToClient", 2, u_ScreenToClient},
     {"USER32.dll", "OpenIcon", 1, u_OpenIcon},

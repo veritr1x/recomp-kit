@@ -1226,6 +1226,59 @@ static void test_memory_truetype_font() {
 // more. At a 100-pixel em (2048 units) Open Sans 'i' is 518 units, 25 px, and
 // 'W' 1896, 93; the semibold's are 571 and 1937, 28 and 95. A fixed-pitch or
 // unknown face keeps the 8x16 cells, six times over at this height.
+// EnumFontFamiliesA's callback, as guest code: records each family's face,
+// full name and font type, and stops after the stop'th family when set.
+static std::vector<std::string> g_families;
+static std::vector<uint32_t> g_family_types;
+static uint32_t g_family_stop = 0;
+static void family_callback(X86 *c) {
+    const uint32_t esp = c->r[R_ESP], elf = rd32(esp + 4), tm = rd32(esp + 8);
+    g_families.push_back(gm_str(elf + 28) + "|" + gm_str(elf + 60));
+    g_family_types.push_back(rd32(esp + 12) | uint32_t(rd8(tm + 51)) << 8);
+    c->r[R_EAX] = g_family_stop && g_families.size() >= g_family_stop ? 0 : rd32(esp + 16);
+    c->eip = rd32(esp);
+    c->r[R_ESP] = esp + 20;
+    recomp_return(c);
+}
+static void test_enum_font_families_a() {
+    X86 c;
+    loader_init_context(&c);
+    static const uint32_t addresses[] = {0x00380000};
+    static void (*const functions[])(X86 *) = {family_callback};
+    static RecompHookFn hooks[1]{};
+    static uint8_t hooked[1]{};
+    static const RecompModule module = {"gdi-test", 0x00380000, 0x00380010, addresses,
+                                        1,          functions,  hooks,      hooked,
+                                        nullptr,    0,          nullptr};
+    recomp_module_register(&module);
+    uint32_t s = 0x00340000;
+    uint32_t hwnd = make_test_window(&c, s, 64, 64);
+    uint32_t dc = call_import(&c, "USER32.dll", "GetDC", {hwnd});
+    uint32_t n = call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {dc, 0, 0x00380000, 7});
+    check(n == 7 && g_families.size() == 7 && g_families[0] == "Arial|Arial",
+          "EnumFontFamiliesA lists every family, ENUMLOGFONTA's full name included (%zu)",
+          g_families.size());
+    check(!g_family_types.empty() && g_family_types[0] == (4u | 0x27u << 8),
+          "Arial is TrueType, variable pitch, Swiss (%08x)",
+          g_family_types.empty() ? 0 : g_family_types[0]);
+    g_families.clear();
+    gm_put_str(s + 0x200, "courier new", 32);
+    call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {dc, s + 0x200, 0x00380000, 1});
+    check(g_families.size() == 1 && g_families[0] == "Courier New|Courier New",
+          "a named family is matched without case");
+    g_families.clear();
+    gm_put_str(s + 0x200, "Wingdings 9", 32);
+    check(call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {dc, s + 0x200, 0x00380000, 1}) == 1 &&
+              g_families.empty(),
+          "a family Windows lacks is not enumerated");
+    g_family_stop = 2;
+    check(call_import(&c, "GDI32.dll", "EnumFontFamiliesA", {dc, 0, 0x00380000, 1}) == 0 &&
+              g_families.size() == 2,
+          "a callback returning zero stops the enumeration");
+    g_family_stop = 0;
+    g_families.clear();
+    call_import(&c, "USER32.dll", "ReleaseDC", {hwnd, dc});
+}
 static void test_windows_face_substitute() {
     X86 c;
     loader_init_context(&c);
@@ -1278,6 +1331,7 @@ int main(int argc, char **argv) {
         test_blit_into_moved_child_origin();
         test_memory_truetype_font();
         test_windows_face_substitute();
+        test_enum_font_families_a();
         test_window_surface_and_blits(argc < 2 || strcmp(argv[1], "draw") != 0);
     }
     printf("%d checks, %d failures\n", g_checks, g_failures);
