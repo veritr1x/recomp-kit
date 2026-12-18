@@ -197,6 +197,11 @@ static void test_model() {
     uint32_t screen_h = call_import(&c, "USER32.dll", "GetSystemMetrics", {1});
     check(screen_w == 800 && screen_h == 600,
           "the smoke drawable selects the virtual screen before a DirectDraw mode");
+    // A program that reads SM_SWAPBUTTON polls the other button for the
+    // primary one: Director's `the mouseDown` never saw a held left button.
+    check(call_import(&c, "USER32.dll", "GetSystemMetrics", {23}) == 0,
+          "SM_SWAPBUTTON: the mouse buttons are not swapped");
+    check(call_import(&c, "USER32.dll", "GetSystemMetrics", {19}) == 1, "SM_MOUSEPRESENT");
     gdi_present_windows(true);
     check(presented_w == 800 && presented_h == 600 && presented_w == int(screen_w) &&
               presented_h == int(screen_h),

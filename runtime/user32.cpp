@@ -1259,9 +1259,12 @@ void u_GetSystemMetrics(X86 *c) {
     case 15:
         v = 19;
         break;
+    case 23: // SM_SWAPBUTTON: the buttons are not swapped. Director's
+             // `the mouseDown` asks it, then polls the right button if set.
+        v = 0;
+        break;
     case 19:
     case 22:
-    case 23:
     case 41:
     case 42:
     case 44:
