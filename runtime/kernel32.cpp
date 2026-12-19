@@ -224,6 +224,7 @@ void sched_wake_all();
 struct VmRegion {
     uint32_t size = 0;
     bool committed = false;
+    bool module = false; // a self-loaded module's translated range, not heap
 };
 std::map<uint32_t, VmRegion> &vm_regions() {
     static std::map<uint32_t, VmRegion> m;
@@ -740,6 +741,34 @@ std::map<uint32_t, VmRegion>::iterator vm_find(uint32_t addr) {
     return m.end();
 }
 
+// A game with its own PE loader (LEGO Alpha Team's DDPackedDirFileLib maps
+// DLLs out of a .pac archive) reads an image's NT headers, then asks for
+// SizeOfImage bytes at its preferred base, and for any address when that
+// fails, relocating the image itself. Translated code exists only at the base
+// game.toml gave a self_loaded module, so: find the headers the loader has
+// just read on its stack (they name the module), refuse the preferred base
+// when the module lives elsewhere, and grant exactly its base. The loader's
+// own relocation then writes the bytes the translator saw.
+LoaderSelfLoaded *self_loaded_being_mapped(X86 *c, uint32_t addr, uint32_t size) {
+    auto &mods = loader_self_loaded();
+    if (mods.empty() || !size)
+        return nullptr;
+    const uint32_t esp = c->r[R_ESP];
+    for (uint32_t at = esp & ~3u; at < esp + 0x1000 && gm_valid(at, 0x60); at += 4) {
+        if (rd32(at) != 0x00004550u) // "PE\0\0"
+            continue;
+        const uint32_t stamp = rd32(at + 8), opt = at + 24;
+        const uint32_t entry = rd32(opt + 16), preferred = rd32(opt + 28), image = rd32(opt + 56);
+        if (image != size)
+            continue;
+        for (LoaderSelfLoaded &m : mods)
+            if (m.stamp == stamp && m.entry_rva == entry && m.preferred == preferred &&
+                m.image_size == image && (!addr || addr == preferred || addr == m.base))
+                return &m;
+    }
+    return nullptr;
+}
+
 void k_VirtualAlloc(X86 *c) {
     uint32_t addr = arg(c, 0), size = arg(c, 1), type = arg(c, 2);
     if (size > 0xfffff000u) {
@@ -750,6 +779,26 @@ void k_VirtualAlloc(X86 *c) {
     uint32_t pages = (size + 4095u) & ~4095u;
     if (!pages)
         pages = 4096;
+
+    if (LoaderSelfLoaded *m = self_loaded_being_mapped(c, addr, size)) {
+        if ((addr && addr != m->base) || m->placed) {
+            // The preferred base is not where this image's translation lives
+            // (or a second copy is asked for): fail as an occupied range does.
+            set_last_error(487); // ERROR_INVALID_ADDRESS
+            set_eax(c, 0);
+            return;
+        }
+        memset(g_mem + m->base, 0, m->size);
+        VmRegion r;
+        r.size = (m->size + 4095u) & ~4095u;
+        r.committed = true;
+        r.module = true;
+        vm_regions()[m->base] = r;
+        m->placed = true;
+        LOGV("VirtualAlloc: %s placed at its translated base %08x", m->name.c_str(), m->base);
+        set_eax(c, m->base);
+        return;
+    }
 
     if (addr) {
         auto it = vm_find(addr);
@@ -791,6 +840,15 @@ void k_VirtualFree(X86 *c) {
         if (it == vm_regions().end() || addr != it->first || size != 0) {
             set_last_error(87); // ERROR_INVALID_PARAMETER
             set_eax(c, 0);
+            return;
+        }
+        if (it->second.module) {
+            // A self-loaded module's range is the arena's, not the heap's.
+            for (LoaderSelfLoaded &m : loader_self_loaded())
+                if (m.base == addr)
+                    m.placed = false;
+            vm_regions().erase(it);
+            set_eax(c, 1);
             return;
         }
         if (!heap_free(addr)) {

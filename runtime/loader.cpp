@@ -39,6 +39,9 @@ static std::string g_exe_sha;
 
 const char *const LOADER_EXPECTED_SHA256 = RECOMP_EXE_SHA256;
 
+// Import and export names: MSVC decorates a member of a nested template
+// (std::vector<std::basic_string<...>>) with well over 260 characters.
+static constexpr uint32_t kMaxSymbolName = 4096;
 namespace {
 
 std::string g_error;
@@ -253,7 +256,7 @@ bool patch_iat(const std::vector<uint8_t> &file, size_t opt_off, uint16_t opt_ma
             uint32_t t = rd32(lookup);
             if (!t)
                 break;
-            char namebuf[280];
+            char namebuf[kMaxSymbolName + 1];
             if (t & 0x80000000u) {
                 snprintf(namebuf, sizeof namebuf, "ord%u", t & 0xffff);
             } else {
@@ -261,7 +264,7 @@ bool patch_iat(const std::vector<uint8_t> &file, size_t opt_off, uint16_t opt_ma
                     g_error = "import name lies outside the image";
                     return false;
                 }
-                std::string n = gm_str(g_base + t + 2, 260);
+                std::string n = gm_str(g_base + t + 2, kMaxSymbolName);
                 snprintf(namebuf, sizeof namebuf, "%s", n.c_str());
             }
             // DLLs can import code AND data from the executable. Both slots
@@ -314,8 +317,11 @@ bool patch_iat(const std::vector<uint8_t> &file, size_t opt_off, uint16_t opt_ma
 struct AuxSpec {
     const char *name, *path, *sha256;
     uint32_t base, size;
+    int self_loaded;
+    uint32_t stamp, preferred, image_size, entry_rva;
 };
 const AuxSpec g_aux_specs[] = RECOMP_AUX_MODULES;
+std::vector<LoaderSelfLoaded> g_self_loaded;
 std::vector<LoaderModule> g_aux;
 struct AuxPending {
     std::vector<uint8_t> file;
@@ -572,7 +578,7 @@ uint32_t loader_module_export(const LoaderModule &m, const char *name) {
     for (uint32_t i = 0; i < nnames; ++i) {
         uint32_t name_rva = rd32(m.base + names + 4 * i);
         if (!in(name_rva, 1) ||
-            gm_str(m.base + name_rva, std::min(260u, m.size - name_rva)) != name)
+            gm_str(m.base + name_rva, std::min(kMaxSymbolName, m.size - name_rva)) != name)
             continue;
         uint32_t ordinal = rd16(m.base + ords + 2 * i);
         if (ordinal >= nfuncs)
@@ -865,9 +871,18 @@ bool loader_load(const char *exe_path) {
         }
     }
 
-    for (uint32_t i = 0; i < RECOMP_AUX_MODULE_COUNT; ++i)
-        if (!load_aux_module(g_aux_specs[i]))
+    g_self_loaded.clear();
+    for (uint32_t i = 0; i < RECOMP_AUX_MODULE_COUNT; ++i) {
+        const AuxSpec &spec = g_aux_specs[i];
+        if (spec.self_loaded) {
+            // The game maps it itself; VirtualAlloc gives its loader this base.
+            g_self_loaded.push_back({spec.name, spec.base, spec.size, spec.stamp, spec.preferred,
+                                     spec.image_size, spec.entry_rva, false});
+            continue;
+        }
+        if (!load_aux_module(spec))
             return false;
+    }
     if (!patch_iat(file, opt_off, opt_magic, g_base, g_size, &g_main) || !bind_aux_modules())
         return false;
 
@@ -980,4 +995,8 @@ void run_entry(X86 *c) {
 
 void run_entry() {
     run_entry(&g_ctx);
+}
+
+std::vector<LoaderSelfLoaded> &loader_self_loaded() {
+    return g_self_loaded;
 }

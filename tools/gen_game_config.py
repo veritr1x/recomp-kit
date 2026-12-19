@@ -77,12 +77,16 @@ def render_header(cfg):
     lines.append("#define RECOMP_RESUMABLE_STACKS %d" %
                  int(cfg["translate"].get("resumable_stacks", False)))
     lines.append("#define RECOMP_CD_AUDIO_TRACKS %s" % c_string_list(cfg.get("media", {}).get("cd_tracks", [])))
-    # Auxiliary modules the loader maps beside the image: {name, developer path, sha256, base, size}.
+    # Auxiliary modules the loader maps beside the image: {name, developer path, sha256, base, size,
+    # self_loaded, and for a self-loaded one its TimeDateStamp, preferred base, SizeOfImage, entry RVA}.
     lines.append("#define RECOMP_AUX_MODULE_COUNT %d" % len(cfg["aux_modules"]))
     lines.append("#define RECOMP_AUX_MODULES {%s}" % ", ".join(
-        '{%s, %s, %s, %s, 0x%08xu}' % (c_string(m["name"]), c_string(m["path"].as_posix()), c_string(m["sha256"]),
-                                        c_hex(m["base"]), m["size"])
-        for m in cfg["aux_modules"]) if cfg["aux_modules"] else "#define RECOMP_AUX_MODULES {{0, 0, 0, 0u, 0u}}")
+        '{%s, %s, %s, %s, 0x%08xu, %d, 0x%08xu, 0x%08xu, 0x%08xu, 0x%08xu}' % (
+            c_string(m["name"]), c_string(m["path"].as_posix()), c_string(m["sha256"]),
+            c_hex(m["base"]), m["size"], 1 if m["self_loaded"] else 0, m["stamp"], m["preferred"],
+            m["image_size"], m["entry_rva"])
+        for m in cfg["aux_modules"]) if cfg["aux_modules"] else
+        "#define RECOMP_AUX_MODULES {{0, 0, 0, 0u, 0u, 0, 0u, 0u, 0u, 0u}}")
     # The mod runtime's built-in game integrations (animation clock, native
     # options menu, settings persistence, sprite view) were written against
     # Populous and hook its routines by address. Another game turns them off.
