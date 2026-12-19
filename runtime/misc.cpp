@@ -2497,6 +2497,9 @@ const ImportShim g_misc_shims[] = {
     {"DINPUT8.dll", "DirectInput8Create", 5, nullptr},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
     {"DSOUND.dll", "ord6", 3, nullptr}, // DirectSoundCaptureCreate
+    // SysAllocString and SysFreeString by ordinal (d3drm.dll): no BSTRs here.
+    {"OLEAUT32.dll", "ord2", 1, nullptr},
+    {"OLEAUT32.dll", "ord6", 1, nullptr},
     // No MCI devices yet: a command string is answered with no device, so a
     // game that plays its MIDI music through MCI goes on silently.
     {"WINMM.dll", "mciSendStringA", 4, m_mci_no_device},

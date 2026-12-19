@@ -5949,6 +5949,8 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "SetLastError", 1, k_SetLastError},
     {"KERNEL32.dll", "IsBadReadPtr", 2, k_IsBadReadPtr},
     {"KERNEL32.dll", "IsBadWritePtr", 2, k_IsBadWritePtr},
+    {"KERNEL32.dll", "IsBadHugeReadPtr", 2, k_IsBadReadPtr},
+    {"KERNEL32.dll", "IsBadHugeWritePtr", 2, k_IsBadWritePtr},
     {"KERNEL32.dll", "IsBadCodePtr", 1, k_IsBadCodePtr},
     // time
     {"KERNEL32.dll", "GetTickCount", 0, k_GetTickCount},
@@ -5979,6 +5981,11 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "SetThreadAffinityMask", 2, k_SetThreadAffinityMask},
     {"KERNEL32.dll", "CreateProcessA", 10, nullptr},
     {"KERNEL32.dll", "DebugBreak", 0, nullptr},
+    // A Windows 3.1 profile-mapping call SafeDisc-era loaders left behind.
+    {"KERNEL32.dll", "CloseProfileUserMapping", 0, nullptr},
+    // Named for their argument counts: a tape seek and a wide atom fail.
+    {"KERNEL32.dll", "BackupSeek", 6, nullptr},
+    {"KERNEL32.dll", "AddAtomW", 1, nullptr},
     {"KERNEL32.dll", "FatalAppExitA", 2, nullptr},
     {"KERNEL32.dll", "GetDateFormatA", 6, nullptr},
     {"KERNEL32.dll", "GetTimeFormatA", 6, nullptr},
@@ -6032,6 +6039,8 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "UnhandledExceptionFilter", 1, k_UnhandledExceptionFilter},
     {"KERNEL32.dll", "RaiseException", 4, k_RaiseException},
     {"KERNEL32.dll", "RtlUnwind", 4, k_RtlUnwind},
+    // DirectX 6's d3drm.dll imports it from ntdll.dll, where it lives.
+    {"ntdll.dll", "RtlUnwind", 4, k_RtlUnwind},
     // strings, code pages, locale
     {"KERNEL32.dll", "lstrlenA", 1, k_lstrlenA},
     {"KERNEL32.dll", "lstrcpyA", 2, k_lstrcpyA},

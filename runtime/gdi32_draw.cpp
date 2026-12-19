@@ -590,6 +590,44 @@ void region_box(X86 *c) {
     wr32(p + 12, r.b);
     set_eax(c, nonempty(r) ? 2 : 1);
 }
+// GetRegionData(region, size, data): the region as an RGNDATA, a 32-byte
+// RGNDATAHEADER (dwSize, iType RDH_RECTANGLES, nCount, nRgnSize, rcBound) and
+// its rectangles. A null buffer, or one too small, asks for the size; games
+// pass the result to IDirectDrawClipper::SetClipList.
+void region_data(X86 *c) {
+    auto it = objects().find(arg(c, 0));
+    if (it == objects().end() || it->second.kind != Object::Region) {
+        set_eax(c, 0);
+        return;
+    }
+    const Object &o = it->second;
+    std::vector<Rect> rects = o.spans;
+    if (rects.empty() && nonempty(o.rect))
+        rects.push_back(o.rect);
+    const uint32_t body = uint32_t(rects.size()) * 16, need = 32 + body;
+    const uint32_t p = arg(c, 2);
+    if (!p || arg(c, 1) < need || !gm_valid(p, need)) {
+        set_eax(c, need);
+        return;
+    }
+    const Rect &b = o.rect;
+    wr32(p, 32);
+    wr32(p + 4, 1);
+    wr32(p + 8, uint32_t(rects.size()));
+    wr32(p + 12, body);
+    wr32(p + 16, b.l);
+    wr32(p + 20, b.t);
+    wr32(p + 24, b.r);
+    wr32(p + 28, b.b);
+    for (size_t i = 0; i < rects.size(); ++i) {
+        const uint32_t q = p + 32 + uint32_t(i) * 16;
+        wr32(q, rects[i].l);
+        wr32(q + 4, rects[i].t);
+        wr32(q + 8, rects[i].r);
+        wr32(q + 12, rects[i].b);
+    }
+    set_eax(c, need);
+}
 // FillRgn(dc, region, brush): the region's rectangle, or its rows, in the
 // brush's colour; fill() keeps to the clip.
 void fill_region(X86 *c) {
@@ -775,6 +813,7 @@ void register_draw() {
                                        G("SelectClipRgn", 2, select_clip_region),
                                        G("PtVisible", 3, point_visible),
                                        G("GetRgnBox", 2, region_box),
+                                       G("GetRegionData", 3, region_data),
                                        G("OffsetRgn", 3, offset_region),
                                        G("FrameRgn", 5, frame_region),
                                        G("FillRgn", 3, fill_region),

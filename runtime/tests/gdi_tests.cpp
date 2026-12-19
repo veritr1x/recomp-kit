@@ -259,6 +259,11 @@ static void test_drawing() {
     check(rgn && call_import(&c, "GDI32.dll", "GetRgnBox", {rgn, s}) == 2 && rd32(s) == 2 &&
               rd32(s + 12) == 9,
           "region bounds");
+    check(call_import(&c, "GDI32.dll", "GetRegionData", {rgn, 0, 0}) == 48 &&
+              call_import(&c, "GDI32.dll", "GetRegionData", {rgn, 48, s}) == 48 && rd32(s) == 32 &&
+              rd32(s + 4) == 1 && rd32(s + 8) == 1 && rd32(s + 12) == 16 && rd32(s + 32) == 2 &&
+              rd32(s + 36) == 3 && rd32(s + 40) == 7 && rd32(s + 44) == 9,
+          "GetRegionData: the size, then the header and the rectangle");
     uint32_t mem = call_import(&c, "GDI32.dll", "CreateCompatibleDC", {dc});
     memset(g_mem + s, 0, 40);
     wr32(s, 40);
