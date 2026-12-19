@@ -211,9 +211,11 @@ static constexpr uint32_t adapter_modes[][2] = {
 void D9_GetAdapterModeCount(X86 *c) {
     ComObj *factory = this_d3d9(c);
     const bool version8 = factory && factory->d3d_version == 8;
-    set_eax(c, arg(c, 1) || (!version8 && arg(c, 2) != 22) ? 0
-               : version8                                  ? 1
-                                                           : uint32_t(std::size(adapter_modes)));
+    // Version 8 has no format argument: its list is every format's modes,
+    // here the same sizes, all X8R8G8B8 (the only back buffer format it
+    // accepts besides A8R8G8B8).
+    set_eax(c,
+            arg(c, 1) || (!version8 && arg(c, 2) != 22) ? 0 : uint32_t(std::size(adapter_modes)));
 }
 
 // D3DDISPLAYMODE: width, height, refresh rate, format. X8R8G8B8 is 22.
@@ -227,13 +229,12 @@ void D9_EnumAdapterModes(X86 *c) {
     ComObj *factory = this_d3d9(c);
     const bool version8 = factory && factory->d3d_version == 8;
     const uint32_t index = arg(c, version8 ? 2 : 3), out = arg(c, version8 ? 3 : 4);
-    if (arg(c, 1) || !out || !gm_fits(out, 16) ||
-        (version8 ? index != 0 : arg(c, 2) != 22 || index >= std::size(adapter_modes))) {
+    if (arg(c, 1) || !out || !gm_fits(out, 16) || (!version8 && arg(c, 2) != 22) ||
+        index >= std::size(adapter_modes)) {
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    put_display_mode(out, version8 ? 1280 : adapter_modes[index][0],
-                     version8 ? 960 : adapter_modes[index][1]);
+    put_display_mode(out, adapter_modes[index][0], adapter_modes[index][1]);
     com_ret(c, D3D_OK9);
 }
 void D9_GetAdapterDisplayMode(X86 *c) {
@@ -250,8 +251,12 @@ void D9_GetAdapterDisplayMode(X86 *c) {
 void D9_CheckDeviceType(X86 *c) {
     com_ret(c, D3D_OK9);
 }
+// (this, Adapter, DeviceType, AdapterFormat, Usage, RType, CheckFormat).
+// Everything is offered but the DXT formats when [direct3d]
+// compressed_textures is false.
 void D9_CheckDeviceFormat(X86 *c) {
-    com_ret(c, D3D_OK9);
+    const bool dxt = (arg(c, 6) & 0x00ffffffu) == 0x00545844u;
+    com_ret(c, RECOMP_COMPRESSED_TEXTURES || !dxt ? D3D_OK9 : D3DERR_NOTAVAILABLE);
 }
 // D3DMULTISAMPLE_TYPE and quality as a sample count: 2x and 4x, which every
 // Apple GPU renders. NONMASKABLE (1) offers them as quality levels 0 and 1.
@@ -354,20 +359,26 @@ static void put_caps9(uint32_t p, bool version8 = false) {
     f(208, 3.4e38f);            // PixelShaderMaxValue
     if (version8) {
         // Only capabilities implemented by the version 8 frontend are
-        // exposed. Lighting, generated coordinates, blending of matrices
-        // and user clip planes must not lure a game into an unsupported path.
-        wr32(p + 28, 0x00080000u); // HWRASTERIZATION; software vertex processing is available
+        // exposed. Blending of matrices and user clip planes must not lure a
+        // game into an unsupported path. Lighting and generated coordinates
+        // are drawn by the version 9 fixed-function programs.
+        // HWRASTERIZATION, HWTRANSFORMANDLIGHT and the drawing every version 8
+        // device has: transformed vertices (DRAWPRIMTLVERTEX), DrawPrimitive2(Ex),
+        // vertices and textures in system or video memory. Without
+        // HWTRANSFORMANDLIGHT a game transforms through ProcessVertices, which
+        // this frontend lacks (LEGO Racers 2 lost its terrain).
+        wr32(p + 28, 0x0009a6d0u);
         wr32(p + 36, rd32(p + 36) & ~0x00010180u); // no fixed-function fog
         wr32(p + 60, rd32(p + 60) & ~0x0004a000u); // no volume textures
         wr32(p + 72, 0);                           // VolumeTextureFilterCaps
         wr32(p + 80, 0);                           // VolumeTextureAddressCaps
         wr32(p + 96, 0);                           // MaxVolumeExtent
         wr32(p + 144, d8::texture_operation_caps());
-        wr32(p + 156, 0); // VertexProcessingCaps
-        wr32(p + 160, 0); // MaxActiveLights
-        wr32(p + 164, 0); // MaxUserClipPlanes
-        wr32(p + 168, 0); // MaxVertexBlendMatrices
-        wr32(p + 188, 8); // MaxStreams
+        wr32(p + 156, 0x0000007bu); // VertexProcessingCaps, as version 9
+        wr32(p + 160, 8);           // MaxActiveLights
+        wr32(p + 164, 0);           // MaxUserClipPlanes
+        wr32(p + 168, 0);           // MaxVertexBlendMatrices
+        wr32(p + 188, 8);           // MaxStreams
         wr32(p + 196, 0xfffe0101u);
         wr32(p + 200, 96);
         wr32(p + 204, 0xffff0101u);
@@ -1414,6 +1425,87 @@ static ComObj *texture_level(ComObj *tex, uint32_t level) {
     if (level < tex->surfaces.size())
         return com_get(tex->surfaces[level]);
     return level == 0 ? com_get(tex->back_obj) : nullptr;
+}
+
+bool d9_api_copy_rects(ComObj *src, const int32_t (*rects)[4], const int32_t (*points)[2],
+                       uint32_t n, ComObj *dst) {
+    if (!src || !dst || src == dst || src->bpp != dst->bpp ||
+        (src->rmask ? src->rmask : 22) != (dst->rmask ? dst->rmask : 22)) {
+        return false;
+    }
+    const int32_t whole[1][4] = {{0, 0, (int32_t)src->width, (int32_t)src->height}};
+    if (!rects) {
+        rects = whole;
+        n = 1;
+    }
+    if (!src->bpp) {
+        // Compressed: whole surfaces of the same size only, block rows as they are.
+        if (rects != whole || points || src->width != dst->width || src->height != dst->height ||
+            src->blob.size() != dst->blob.size())
+            return false;
+        const uint32_t from = stage_lock(src), to = from ? stage_lock(dst) : 0;
+        if (to) {
+            memcpy(gm_ptr(to), gm_ptr(from), src->blob.size());
+            stage_unlock(dst);
+        }
+        if (from)
+            stage_unlock(src);
+        return to != 0;
+    }
+    const uint32_t bytes = src->bpp / 8;
+    for (uint32_t i = 0; i < n; ++i) {
+        const int32_t *r = rects[i];
+        const int32_t x = points ? points[i][0] : r[0], y = points ? points[i][1] : r[1];
+        if (r[0] < 0 || r[1] < 0 || r[2] <= r[0] || r[3] <= r[1] || r[2] > (int32_t)src->width ||
+            r[3] > (int32_t)src->height || x < 0 || y < 0 ||
+            x + (r[2] - r[0]) > (int32_t)dst->width || y + (r[3] - r[1]) > (int32_t)dst->height)
+            return false;
+    }
+    const uint32_t from = stage_lock(src);
+    const uint32_t to = from ? stage_lock(dst) : 0;
+    if (to)
+        for (uint32_t i = 0; i < n; ++i) {
+            const int32_t *r = rects[i];
+            const int32_t x = points ? points[i][0] : r[0], y = points ? points[i][1] : r[1];
+            for (int32_t row = 0; row < r[3] - r[1]; ++row)
+                memcpy(gm_ptr(to + (uint32_t)(y + row) * dst->pitch + (uint32_t)x * bytes),
+                       gm_ptr(from + (uint32_t)(r[1] + row) * src->pitch + (uint32_t)r[0] * bytes),
+                       (size_t)(r[2] - r[0]) * bytes);
+        }
+    if (to)
+        stage_unlock(dst);
+    if (from)
+        stage_unlock(src);
+    return to != 0;
+}
+
+static ComObj *cube_face(ComObj *tex, uint32_t face, uint32_t level);
+
+bool d9_api_update_texture(ComObj *src, ComObj *dst) {
+    if (!src || !dst || src->kind != K_D3D9TEXTURE || dst->kind != K_D3D9TEXTURE ||
+        !src->caps != !dst->caps)
+        return false;
+    // Levels are matched by size, the source's top level against the
+    // destination's level of the same width (Direct3D lets the source have
+    // more levels than the destination). A cube map's level count is
+    // pal_flags, its faces made on first ask.
+    const bool cube = src->caps;
+    auto level = [&](ComObj *tex, uint32_t face, uint32_t l) -> ComObj * {
+        if (!cube)
+            return texture_level(tex, l);
+        return l < std::max(tex->pal_flags, 1u) ? cube_face(tex, face, l) : nullptr;
+    };
+    bool any = false;
+    for (uint32_t face = 0; face < (cube ? 6u : 1u); ++face)
+        for (uint32_t s = 0; ComObj *from = level(src, face, s); ++s)
+            for (uint32_t d = 0; ComObj *to = level(dst, face, d); ++d)
+                if (to->width == from->width && to->height == from->height) {
+                    if (!d9_api_copy_rects(from, nullptr, nullptr, 0, to))
+                        return false;
+                    any = true;
+                    break;
+                }
+    return any;
 }
 
 // ---- The GPU's copies ------------------------------------------------------
@@ -2539,7 +2631,9 @@ static void gpu_draw(ComObj *dev, HostD9Draw &d) {
             const char *e = recomp_env("D3D9_FFP");
             return !(e && !strcmp(e, "0"));
         }();
-        if (dev->d3d_version != 8 && ffp && !recomp_ab::old(recomp_ab::FFP)) {
+        // Version 8 binds programs of its own unless the draw needs what only
+        // these cover (lighting, vertex fog).
+        if (ffp && !recomp_ab::old(recomp_ab::FFP)) {
             gpu_draw_fixed(dev, d);
             return;
         }

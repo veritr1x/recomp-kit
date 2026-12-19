@@ -360,6 +360,11 @@ def load(game_dir):
     d3d = cfg.setdefault("direct3d", {})
     if not isinstance(d3d.setdefault("render_target_write_only", False), bool):
         raise ValueError("%s: [direct3d] render_target_write_only must be true or false" % source)
+    # Whether CheckDeviceFormat offers the DXT (S3TC) texture formats. A game
+    # that compresses its textures itself when they are offered (LEGO Racers 2,
+    # through its statically linked D3DX) loads far faster without them.
+    if not isinstance(d3d.setdefault("compressed_textures", True), bool):
+        raise ValueError("%s: [direct3d] compressed_textures must be true or false" % source)
     # A primary Flip waits for a refresh, as a vsync-locked flip did: true for
     # the display's own, or a rate in Hz for a game that counts frames at the
     # rate it was made for whatever the display runs at. For a game with no

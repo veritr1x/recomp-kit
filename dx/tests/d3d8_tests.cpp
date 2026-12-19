@@ -1,6 +1,7 @@
 // Exercise the published Direct3D 8 slots through guest trampolines, including
 // their stack cleanup and the pixels produced by the common CPU renderer.
 #include "../dx.h"
+#include "game_config.h"
 #include "../d3d9_pipeline.h"
 #include "../../runtime/memory.h"
 #include "guest_abi.h"
@@ -44,8 +45,22 @@ static void test_interfaces() {
     std::memset(gm_ptr(sc(0x300)), 0xa5, 1080);
     CHECK(call_method(factory, 5, {0, 0, sc(0x300)}) == 0);
     CHECK(rd32(sc(0x300 + 1068)) == 0xa5a5a5a5u);
+    // Every mode size is listed (in X8R8G8B8), 640x480 first: a game of
+    // 2001 looks for the largest mode no bigger than the one it wants.
+    const uint32_t modes = call_method(factory, 6, {0});
+    CHECK(modes == 17);
     CHECK(call_method(factory, 7, {0, 0, sc(0x800)}) == 0);
-    CHECK(call_method(factory, 7, {0, 1, sc(0x800)}) != 0);
+    CHECK(rd32(sc(0x800)) == 640 && rd32(sc(0x804)) == 480 && rd32(sc(0x80c)) == 22);
+    CHECK(call_method(factory, 7, {0, modes - 1, sc(0x800)}) == 0);
+    CHECK(call_method(factory, 7, {0, modes, sc(0x800)}) != 0);
+    // DevCaps: hardware rasterization and transform and lighting, and the
+    // drawing of pre-transformed vertices.
+    CHECK(call_method(factory, 13, {0, 1, sc(0x100)}) == 0);
+    CHECK((rd32(sc(0x100 + 28)) & 0x00090400u) == 0x00090400u);
+    CHECK(rd32(sc(0x100 + 160)) == 8); // MaxActiveLights
+    // DXT1 unless the game's [direct3d] compressed_textures turns DXT off.
+    CHECK((call_method(factory, 10, {0, 1, 22, 0, 3, 0x31545844u}) == 0) ==
+          (RECOMP_COMPRESSED_TEXTURES != 0));
     CHECK(call_method(factory, 10, {0, 1, 22, 0, 4, 22}) != 0); // no volumes
     CHECK(call_method(factory, 10, {0, 1, 22, 0, 3, 0xdead}) != 0);
     words(0x800, {8, 8, 21, 1, 0, 1, 0, 1, 0, 75, 0, 0, 0});
@@ -157,6 +172,51 @@ static void test_interfaces() {
     CHECK(call_method(dev, 72, {4, 1, sc(0xa00), 20}) == 0);
     CHECK((pixel(target) & 0xffffff) == 0xff0000);
     CHECK(call_method(dev, 78, {vertex_handle}) == 0);
+
+    // Lights and materials are accepted (lit draws use the version 9
+    // fixed-function programs).
+    std::memset(gm_ptr(sc(0xe00)), 0, 104);
+    wr32(sc(0xe00), 3);                               // D3DLIGHT_DIRECTIONAL
+    CHECK(call_method(dev, 44, {0, sc(0xe00)}) == 0); // SetLight
+    CHECK(call_method(dev, 46, {0, 1}) == 0);         // LightEnable
+    CHECK(call_method(dev, 47, {0, sc(0xe80)}) == 0 && rd32(sc(0xe80)) != 0);
+    CHECK(call_method(dev, 42, {sc(0xe00)}) == 0); // SetMaterial
+
+    // UpdateTexture copies every level from a system-memory texture; CopyRects
+    // copies rectangles between surfaces of one format.
+    CHECK(call_method(dev, 20, {4, 4, 2, 0, 21, 2, sc(0x900)}) == 0);
+    const uint32_t staging = rd32(sc(0x900));
+    CHECK(call_method(dev, 20, {4, 4, 2, 0, 21, 0, sc(0x900)}) == 0);
+    const uint32_t shown = rd32(sc(0x900));
+    CHECK(call_method(staging, 16, {1, sc(0x900), 0, 0}) == 0);
+    wr32(rd32(sc(0x904)), 0xff0000ffu);
+    CHECK(call_method(staging, 17, {1}) == 0);
+    CHECK(call_method(dev, 29, {staging, shown}) == 0);
+    CHECK(call_method(shown, 15, {1, sc(0x900)}) == 0);
+    const uint32_t shown_level = rd32(sc(0x900));
+    uint32_t copied = 0;
+    std::memcpy(&copied, com_this(shown_level)->blob.data(), 4);
+    CHECK(copied == 0xff0000ffu);
+    CHECK(call_method(staging, 15, {0, sc(0x900)}) == 0);
+    const uint32_t staging_top = rd32(sc(0x900));
+    CHECK(call_method(shown, 15, {0, sc(0x900)}) == 0);
+    const uint32_t shown_top = rd32(sc(0x900));
+    std::memset(com_this(staging_top)->blob.data(), 0x11, com_this(staging_top)->blob.size());
+    words(0xf00, {1, 1, 3, 2});
+    words(0xf10, {0, 2});
+    CHECK(call_method(dev, 28, {staging_top, sc(0xf00), 1, shown_top, sc(0xf10)}) == 0);
+    ComObj *top = com_this(shown_top);
+    std::memcpy(&copied, top->blob.data() + 2 * top->pitch + 4, 4);
+    CHECK(copied == 0x11111111u);
+    std::memcpy(&copied, top->blob.data() + 2 * top->pitch + 8, 4);
+    CHECK(copied != 0x11111111u); // two columns only
+    words(0xf10, {3, 3});
+    CHECK(call_method(dev, 28, {staging_top, sc(0xf00), 1, shown_top, sc(0xf10)}) != 0); // outside
+    call_method(shown_top, 2);
+    call_method(staging_top, 2);
+    call_method(shown_level, 2);
+    call_method(shown, 2);
+    call_method(staging, 2);
 
     // A level retains its container only while externally referenced. Repeated
     // getters must not leak one parent reference on every call.
