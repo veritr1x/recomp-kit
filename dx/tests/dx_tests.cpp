@@ -13437,6 +13437,15 @@ static void test_mci_cdaudio_without_tracks() {
     // Commands to the CD device it never opened are MCIERR_INVALID_DEVICE_ID.
     CHECK_EQ(call_shim(send, {2, 0x806, 0xd, p}), 257u);
     CHECK_EQ(call_shim(send, {2, 0x804, 2, p}), 0u);
+    // The command-string form reaches the same device; other devices are not there.
+    uint32_t text = tramp("WINMM.dll", "mciSendStringA");
+    CHECK(text != 0);
+    gm_put_str(sc(0x300), "open cdaudio", 32);
+    CHECK_EQ(call_shim(text, {sc(0x300), sc(0x340), 16, 0}), 276u);
+    gm_put_str(sc(0x300), "status cdaudio mode", 32);
+    CHECK_EQ(call_shim(text, {sc(0x300), sc(0x340), 16, 0}), 257u);
+    gm_put_str(sc(0x300), "play music from 1", 32);
+    CHECK_EQ(call_shim(text, {sc(0x300), sc(0x340), 16, 0}), 275u);
 }
 
 // Optional audio probe uses the same decoder as file-backed CD music. A

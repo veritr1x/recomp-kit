@@ -17,6 +17,7 @@
 #include "../runtime/imports.h"
 #include "../runtime/win32.h"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstring>
 #include <iterator>
@@ -173,6 +174,37 @@ void cd_pump() {
     }
 }
 
+// Plays from `from` to `to` (guest positions in the current time format); a
+// bare play resumes the paused range. Shared by the command and string forms.
+uint32_t cd_play(bool has_from, uint32_t from_v, bool has_to, uint32_t to_v, bool notify,
+                 uint32_t hwnd) {
+    uint32_t from = cd.position, to = 0, start, end;
+    redbook_track_span(redbook_track_count(), &start, &end);
+    to = end;
+    if (has_from && !cd_to_ms(from_v, &from))
+        return MCIERR_OUTOFRANGE;
+    if (has_to && !cd_to_ms(to_v, &to))
+        return MCIERR_OUTOFRANGE;
+    if (!has_from && !has_to && cd.end > from)
+        to = cd.end; // a bare play resumes the paused range
+    if (cd.playing)
+        cd_notify(MCI_NOTIFY_SUPERSEDED);
+    // The track files are one per track: play to the end of the one the
+    // range starts in, which is all a game playing a track at a time asks.
+    if (!redbook_play(from, to)) {
+        cd.playing = false;
+        return MCIERR_OUTOFRANGE;
+    }
+    cd.playing = true;
+    cd.position = from;
+    cd.end = to;
+    if (notify) {
+        cd.notify = true;
+        cd.notify_hwnd = hwnd;
+    }
+    return 0;
+}
+
 uint32_t cd_command(uint32_t msg, uint32_t flags, uint32_t p) {
     switch (msg) {
     case MCI_CLOSE:
@@ -198,33 +230,10 @@ uint32_t cd_command(uint32_t msg, uint32_t flags, uint32_t p) {
         }
         return 0;
     case MCI_PLAY: {
-        uint32_t from = cd.position, to = 0, start, end;
-        redbook_track_span(redbook_track_count(), &start, &end);
-        to = end;
-        if (p && gm_valid(p, 12)) {
-            if ((flags & MCI_FROM) && !cd_to_ms(rd32(p + 4), &from))
-                return MCIERR_OUTOFRANGE;
-            if ((flags & MCI_TO) && !cd_to_ms(rd32(p + 8), &to))
-                return MCIERR_OUTOFRANGE;
-        }
-        if (!(flags & (MCI_FROM | MCI_TO)) && cd.end > from)
-            to = cd.end; // a bare play resumes the paused range
-        if (cd.playing)
-            cd_notify(MCI_NOTIFY_SUPERSEDED);
-        // The track files are one per track: play to the end of the one the
-        // range starts in, which is all a game playing a track at a time asks.
-        if (!redbook_play(from, to)) {
-            cd.playing = false;
-            return MCIERR_OUTOFRANGE;
-        }
-        cd.playing = true;
-        cd.position = from;
-        cd.end = to;
-        if ((flags & MCI_NOTIFY) && p && gm_valid(p, 4)) {
-            cd.notify = true;
-            cd.notify_hwnd = rd32(p);
-        }
-        return 0;
+        const bool valid = p && gm_valid(p, 12);
+        return cd_play(valid && (flags & MCI_FROM), valid ? rd32(p + 4) : 0,
+                       valid && (flags & MCI_TO), valid ? rd32(p + 8) : 0,
+                       (flags & MCI_NOTIFY) && p && gm_valid(p, 4), p ? rd32(p) : 0);
     }
     case MCI_SEEK:
         if (cd.playing)
@@ -538,12 +547,132 @@ void m_mciGetDeviceIDA(X86 *c) {
     set_eax(c, g.open ? kDevice : cd.open ? kCdDevice : 0);
 }
 
+// mciSendStringA(command, return buffer, its size, callback window): the
+// command-string form, for the cdaudio device only ("open cdaudio", "set
+// cdaudio time format tmsf", "play cdaudio from 2 to 3 notify", "status
+// cdaudio mode", "stop cdaudio", "close cdaudio"; Rock Raiders plays its
+// music this way). Any other device is not there, so a game that plays its
+// MIDI music through MCI goes on silently.
+std::vector<std::string> mci_words(std::string s) {
+    for (auto &ch : s)
+        ch = char(tolower((unsigned char)ch));
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && isspace((unsigned char)s[i]))
+            ++i;
+        size_t j = i;
+        while (j < s.size() && !isspace((unsigned char)s[j]))
+            ++j;
+        if (j > i)
+            out.push_back(s.substr(i, j - i));
+        i = j;
+    }
+    return out;
+}
+
+bool mci_number(const std::string &w, uint32_t *v) {
+    // TMSF and MSF positions can be written t:m:s:f; each field is a byte.
+    uint32_t value = 0, shift = 0, field = 0;
+    bool any = false;
+    for (char ch : w) {
+        if (ch == ':') {
+            value |= field << shift;
+            shift += 8;
+            field = 0;
+        } else if (ch >= '0' && ch <= '9') {
+            field = field * 10 + uint32_t(ch - '0');
+            any = true;
+        } else {
+            return false;
+        }
+    }
+    *v = value | (field << shift);
+    return any;
+}
+
+uint32_t cd_string(const std::vector<std::string> &w, std::string *reply, uint32_t hwnd) {
+    const std::string &verb = w[0];
+    auto has = [&](const char *word) { return std::find(w.begin(), w.end(), word) != w.end(); };
+    if (verb == "open") {
+        if (!cd.open && !redbook_open())
+            return MCIERR_DEVICE_NOT_READY;
+        cd.open = true;
+        *reply = "1";
+        return 0;
+    }
+    if (!cd.open)
+        return verb == "close" ? 0 : MCIERR_INVALID_DEVICE_ID;
+    if (verb == "close")
+        return cd_command(MCI_CLOSE, 0, 0);
+    if (verb == "stop" || verb == "pause")
+        return cd_command(verb == "stop" ? MCI_STOP : MCI_PAUSE, 0, 0);
+    if (verb == "set") {
+        // set cdaudio time format tmsf|msf|milliseconds|ms
+        for (size_t i = 2; i + 2 < w.size(); ++i)
+            if (w[i] == "time" && w[i + 1] == "format") {
+                const std::string &f = w[i + 2];
+                cd.format = f == "tmsf"  ? MCI_FORMAT_TMSF
+                            : f == "msf" ? MCI_FORMAT_MSF
+                                         : MCI_FORMAT_MILLISECONDS;
+            }
+        return 0;
+    }
+    if (verb == "play" || verb == "resume") {
+        bool has_from = false, has_to = false;
+        uint32_t from = 0, to = 0;
+        for (size_t i = 2; i + 1 < w.size(); ++i) {
+            if (w[i] == "from")
+                has_from = mci_number(w[i + 1], &from);
+            else if (w[i] == "to")
+                has_to = mci_number(w[i + 1], &to);
+        }
+        return cd_play(has_from, from, has_to, to, has("notify"), hwnd);
+    }
+    if (verb == "status" && w.size() >= 3) {
+        const std::string item = w[2] + (w.size() >= 4 ? " " + w[3] : "");
+        const uint32_t now = cd.playing ? redbook_position() : cd.position;
+        if (w[2] == "mode")
+            *reply = cd.playing ? "playing" : "stopped";
+        else if (item == "current track")
+            *reply = std::to_string(cd_track_at(now));
+        else if (item == "number of")
+            *reply = std::to_string(redbook_track_count());
+        else if (item == "media present" || w[2] == "ready")
+            *reply = "true";
+        else if (w[2] == "position")
+            *reply = std::to_string(cd_from_ms(now));
+        else
+            return MCIERR_UNSUPPORTED_FUNCTION;
+        return 0;
+    }
+    return 0;
+}
+
+void m_mciSendStringA(X86 *c) {
+    const std::vector<std::string> w = mci_words(gm_str(arg(c, 0)));
+    const uint32_t buf = arg(c, 1), cap = arg(c, 2), hwnd = arg(c, 3);
+    if (buf && cap && gm_valid(buf, 1))
+        wr8(buf, 0);
+    if (w.size() < 2 || w[1] != "cdaudio") {
+        set_eax(c, 275); // MCIERR_FILE_NOT_FOUND: no such device
+        return;
+    }
+    std::string reply;
+    const uint32_t rc = cd_string(w, &reply, hwnd);
+    LOGV("mci: \"%s\" -> %u \"%s\"", gm_str(arg(c, 0)).c_str(), rc, reply.c_str());
+    if (!rc && buf && cap && gm_valid(buf, cap))
+        gm_put_str(buf, reply.c_str(), cap);
+    set_eax(c, rc);
+}
+
 const ImportShim shims[] = {
     {"WINMM.dll", "mciSendCommandA", 4, m_mciSendCommandA},
     {"_INMM.dll", "mciSendCommandA", 4, m_mciSendCommandA},
     // A store build may import WinMM's MCI from a renamed wrapper, WIN32.dll.
     {"WIN32.dll", "mciSendCommandA", 4, m_mciSendCommandA},
     {"WINMM.dll", "mciGetDeviceIDA", 1, m_mciGetDeviceIDA},
+    {"WINMM.dll", "mciSendStringA", 4, m_mciSendStringA},
 };
 } // namespace
 
