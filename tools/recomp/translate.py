@@ -1682,7 +1682,7 @@ class Image(object):
     #: Mnemonics capstone spells differently from the listing grammar.
     MNEM_ALIAS = {"POPAL": "POPAD", "PUSHAL": "PUSHAD", "POPAW": "POPA", "PUSHAW": "PUSHA",
                   "POPFL": "POPFD", "PUSHFL": "PUSHFD",
-                  "CWTL": "CWDE", "CLTD": "CDQ", "CBTW": "CBW",
+                  "CWTL": "CWDE", "CLTD": "CDQ", "CBTW": "CBW", "XLATB": "XLAT",
                   "IRETD": "IRET"}
 
     def _size_word(self, nbytes, mnem):
@@ -2977,7 +2977,7 @@ class Translator(object):
                 writes.update((R_EAX, R_EDX))
             elif m in ("CDQ", "CWD"):
                 writes.add(R_EDX)
-            elif m in ("CBW", "CWDE", "LAHF", "XLAT"):
+            elif m in ("CBW", "CWDE", "LAHF", "XLAT", "AAD", "AAM"):
                 writes.add(R_EAX)
             else:
                 return unknown
@@ -4602,6 +4602,22 @@ class Translator(object):
                     "((uint32_t)(int32_t)(int8_t)c->r[0] & 0xffffu);"]
         if m == "CWDE":
             return ["c->r[0] = (uint32_t)(int32_t)(int16_t)c->r[0];"]
+        if m in ("AAD", "AAM"):
+            # ASCII adjust with any base (compilers use AAD/AAM imm8 as a
+            # small multiply/divide): AAD: AL = AL + AH * imm, AH = 0;
+            # AAM: AH = AL / imm, AL = AL % imm. SF, ZF and PF follow AL.
+            base = read_op(ops[0], 8) if ops else "10u"
+            L = ["uint32_t al_ = c->r[0] & 0xffu, ah_ = (c->r[0] >> 8) & 0xffu, "
+                 "b_ = (%s) & 0xffu;" % base]
+            if m == "AAD":
+                L.append("uint32_t r_ = (al_ + ah_ * b_) & 0xffu;")
+                L.append("c->r[0] = (c->r[0] & 0xffff0000u) | r_;")
+            else:
+                L.append("if (!b_) b_ = 1u; /* #DE on Windows; never in practice */")
+                L.append("uint32_t r_ = al_ % b_;")
+                L.append("c->r[0] = (c->r[0] & 0xffff0000u) | ((al_ / b_) << 8) | r_;")
+            L += self.flags_logic(8, live)
+            return L
         if m in ("LDMXCSR", "STMXCSR"):
             # Keep guest rounding control per CPU, independently of the host
             # floating-point environment and the x87 control word.
