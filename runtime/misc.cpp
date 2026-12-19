@@ -2659,8 +2659,9 @@ const ImportShim g_misc_shims[] = {
     {"KERNEL32.dll", "WriteProfileStringA", 3, nullptr},
     {"KERNEL32.dll", "GetThreadSelectorEntry", 3, nullptr},
     {"KERNEL32.dll", "MoveFileExA", 3, nullptr},
-    {"KERNEL32.dll", "OpenMutexA", 3, nullptr},
     {"KERNEL32.dll", "ReadProcessMemory", 5, nullptr},
+    {"USER32.dll", "GetQueueStatus", 1, nullptr}, // nothing new in the queue
+    {"ole32.dll", "CoFreeUnusedLibraries", 0, nullptr},
     {"KERNEL32.dll", "ord35", 1, nullptr},
     {"KERNEL32.dll", "ord36", 1, nullptr},
     {"KERNEL32.dll", "ord37", 2, nullptr},

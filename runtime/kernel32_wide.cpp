@@ -536,6 +536,9 @@ void k_CreateMutexW(X86 *c) {
 void k_OpenMutexW(X86 *c) {
     open_mutex_named(c, gm_wstr(arg(c, 2)));
 }
+void k_OpenMutexA(X86 *c) {
+    open_mutex_named(c, arg(c, 2) ? gm_str(arg(c, 2)) : std::string());
+}
 void k_CreateFileMappingW(X86 *c) {
     create_mapping_named(c, gm_wstr(arg(c, 5)));
 }
@@ -1244,6 +1247,7 @@ static const ImportShim g_kernel32_wide[] = {
     {"KERNEL32.dll", "CreateEventW", 4, k_CreateEventW},
     {"KERNEL32.dll", "CreateMutexW", 3, k_CreateMutexW},
     {"KERNEL32.dll", "OpenMutexW", 3, k_OpenMutexW},
+    {"KERNEL32.dll", "OpenMutexA", 3, k_OpenMutexA},
     {"KERNEL32.dll", "CreateFileMappingW", 6, k_CreateFileMappingW},
 
     {"KERNEL32.dll", "GetPrivateProfileStringW", 6, k_GetPrivateProfileStringW},
