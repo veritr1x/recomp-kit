@@ -5,6 +5,7 @@
 #include "win32.h"
 #include "gdi_image.h"
 #include <algorithm>
+#include <chrono>
 #include <set>
 #include <vector>
 #include <cstring>
@@ -735,6 +736,33 @@ void message_wait(X86 *c, bool ex) {
     if (signalled(&result)) {
         set_eax(c, result);
         return;
+    }
+    // With a timeout, wait in slices for a handle (the other guest threads run
+    // meanwhile), looking for a message between them. Returning at once left a
+    // thread that waits INFINITE on its event (LEGO Racers 2's sound thread)
+    // spinning, and the main thread crawled.
+    const uint32_t timeout = arg(c, ex ? 2 : 3);
+    if (timeout && !list.empty()) {
+        const auto start = std::chrono::steady_clock::now();
+        for (;;) {
+            uint32_t elapsed = uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - start)
+                                            .count());
+            if (timeout != 0xffffffffu && elapsed >= timeout)
+                break;
+            const uint32_t slice =
+                timeout == 0xffffffffu ? 10u : std::min<uint32_t>(10u, timeout - elapsed);
+            const uint32_t r = guest_wait_objects(list.data(), n, wait_all, slice);
+            if (r != 0x102) {
+                set_eax(c, r);
+                return;
+            }
+            if (queued_message_pending()) {
+                set_eax(c, n);
+                return;
+            }
+            pump_once(c);
+        }
     }
     set_eax(c, 0x102);
 }

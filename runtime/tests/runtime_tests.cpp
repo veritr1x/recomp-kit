@@ -24,6 +24,7 @@
 #include <map>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cctype>
 #include <set>
 #include <string>
@@ -5434,6 +5435,16 @@ static void test_kernel32_wide() {
         call_import(&c, "KERNEL32.dll", "CloseHandle", {opened});
     check(call_import(&c, "KERNEL32.dll", "OpenMutexW", {0, 0, s}) == 0,
           "OpenMutexW fails after the last handle closes");
+    gm_put_str(s + 256, "narrow-mutex", 64);
+    mutex = call_import(&c, "KERNEL32.dll", "CreateMutexA", {0, 0, s + 256});
+    opened = call_import(&c, "KERNEL32.dll", "OpenMutexA", {0x1f0001, 0, s + 256});
+    check(mutex && opened, "OpenMutexA finds the named mutex");
+    if (opened)
+        call_import(&c, "KERNEL32.dll", "CloseHandle", {opened});
+    if (mutex)
+        call_import(&c, "KERNEL32.dll", "CloseHandle", {mutex});
+    check(call_import(&c, "KERNEL32.dll", "OpenMutexA", {0, 0, s + 256}) == 0,
+          "OpenMutexA fails after the last handle closes");
     gm_put_str(s + 256, "shared-event", 64);
     gm_put_wstr(s, "shared-event", 64);
     uint32_t aevent = call_import(&c, "KERNEL32.dll", "CreateEventA", {0, 1, 0, s + 256});
@@ -5542,6 +5553,10 @@ static void test_kernel32_wide() {
     check(call_import(&c, "KERNEL32.dll", "EnumSystemLocalesW", {enum_cb, 1}) == 1 &&
               g_wide_enum_calls == 1 && g_wide_enum_text == "00000409",
           "EnumSystemLocalesW calls the guest once");
+    std::memset(gm_ptr(fd), 0xa5, 16);
+    check(call_import(&c, "USER32.dll", "GetKeyboardLayoutNameA", {fd}) == 1 &&
+              gm_str(fd) == "00000409",
+          "GetKeyboardLayoutNameA names the US layout in ANSI");
     g_wide_enum_calls = 0;
     check(call_import(&c, "KERNEL32.dll", "EnumCalendarInfoW", {enum_cb, 0x409, 0xffffffffu, 1}) ==
                   1 &&
@@ -6543,6 +6558,13 @@ static void test_user32_window_model() {
         check(call_import(&c, "USER32.dll", "MsgWaitForMultipleObjects",
                           {1, s + 0x780, 0, 0, 0xff}) == 0x102,
               "and then the timeout");
+        // A timeout is waited out, not answered at once: a thread that waits
+        // INFINITE on its event and loops otherwise would spin.
+        const auto before = std::chrono::steady_clock::now();
+        check(call_import(&c, "USER32.dll", "MsgWaitForMultipleObjects",
+                          {1, s + 0x780, 0, 40, 0xff}) == 0x102 &&
+                  std::chrono::steady_clock::now() - before >= std::chrono::milliseconds(30),
+              "a wait with a timeout waits for it");
         call_import(&c, "KERNEL32.dll", "CloseHandle", {idle});
         call_import(&c, "KERNEL32.dll", "CloseHandle", {fired});
     }
