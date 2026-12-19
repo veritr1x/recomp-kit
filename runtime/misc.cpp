@@ -1601,11 +1601,19 @@ void m_timeEndPeriod(X86 *c) {
     set_eax(c, 0);
 }
 
-// mmio: a thin wrapper over the same case-insensitive file layer as CreateFileA.
+// mmio: a file on the same case-insensitive file layer as CreateFileA, or a
+// block of guest memory (FOURCC_MEM, how a game reads a wave it already
+// loaded from its own archive). Both are read at a position the handle keeps,
+// so RIFF chunks (mmioDescend/mmioAscend) and the buffered reads a guest does
+// through mmioGetInfo/mmioAdvance/mmioSetInfo work on either.
 struct MmioFile {
     FILE *fp = nullptr;
     std::string path;
     bool writable = false;
+    bool mem = false; // FOURCC_MEM: the bytes are at mem_base
+    uint32_t mem_base = 0, mem_size = 0;
+    uint32_t pos = 0;                            // where the next read or write starts
+    uint32_t buf = 0, buf_size = 0, buf_off = 0; // guest I/O buffer (files)
 };
 std::map<uint32_t, MmioFile> &mmios() {
     static std::map<uint32_t, MmioFile> m;
@@ -1613,18 +1621,81 @@ std::map<uint32_t, MmioFile> &mmios() {
 }
 uint32_t g_next_mmio = 0x00040004;
 
+constexpr uint32_t kMmioInfoSize = 72;       // MMIOINFO
+constexpr uint32_t kFourccMem = 0x204d454du; // 'MEM '
+constexpr uint32_t kMmioErrChunkNotFound = 265;
+
+uint32_t mmio_size(MmioFile &f) {
+    if (f.mem)
+        return f.mem_size;
+    long here = ftell(f.fp);
+    fseek(f.fp, 0, SEEK_END);
+    long end = ftell(f.fp);
+    fseek(f.fp, here, SEEK_SET);
+    return end < 0 ? 0 : (uint32_t)end;
+}
+// Reads up to n bytes at the handle's position into guest memory.
+uint32_t mmio_read(MmioFile &f, uint32_t dst, uint32_t n) {
+    if (f.mem) {
+        n = f.pos >= f.mem_size ? 0 : std::min(n, f.mem_size - f.pos);
+        if (n)
+            memmove(g_mem + dst, g_mem + f.mem_base + f.pos, n);
+        f.pos += n;
+        return n;
+    }
+    if (fseek(f.fp, f.pos, SEEK_SET) != 0)
+        return 0;
+    uint32_t got = (uint32_t)fread(g_mem + dst, 1, n, f.fp);
+    f.pos += got;
+    return got;
+}
+bool mmio_u32(MmioFile &f, uint32_t *v) {
+    uint8_t b[4];
+    if (f.mem) {
+        if (f.pos + 4 > f.mem_size)
+            return false;
+        memcpy(b, g_mem + f.mem_base + f.pos, 4);
+    } else if (fseek(f.fp, f.pos, SEEK_SET) != 0 || fread(b, 1, 4, f.fp) != 4) {
+        return false;
+    }
+    f.pos += 4;
+    *v = b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t)b[3] << 24);
+    return true;
+}
+
 void m_mmioOpenA(X86 *c) {
-    std::string name = gm_str(arg(c, 0), 260);
     uint32_t pinfo = arg(c, 1), flags = arg(c, 2);
     bool write = (flags & 0x00000001) != 0;     // MMIO_WRITE
     bool readwrite = (flags & 0x00000002) != 0; // MMIO_READWRITE
     bool create = (flags & 0x00001000) != 0;    // MMIO_CREATE
-
+    if (pinfo && !gm_valid(pinfo, kMmioInfoSize))
+        pinfo = 0;
+    if (pinfo && rd32(pinfo + 4) == kFourccMem) {
+        // A memory file: cchBuffer bytes at pchBuffer.
+        MmioFile f;
+        f.mem = true;
+        f.mem_size = rd32(pinfo + 20);
+        f.mem_base = rd32(pinfo + 24);
+        f.writable = write || readwrite;
+        if (!f.mem_base || !gm_valid(f.mem_base, f.mem_size)) {
+            wr32(pinfo + 12, 257); // MMIOERR_OUTOFMEMORY
+            set_eax(c, 0);
+            return;
+        }
+        uint32_t h = g_next_mmio;
+        g_next_mmio += 4;
+        mmios()[h] = f;
+        wr32(pinfo + 12, 0);
+        wr32(pinfo + 68, h);
+        set_eax(c, h);
+        return;
+    }
+    std::string name = gm_str(arg(c, 0), 260);
     std::string host = win32_host_path(name, write || readwrite || create);
     if (host.empty()) {
         LOGV("mmioOpenA(%s): not found", name.c_str());
         if (pinfo)
-            wr32(pinfo + 4, 258); // MMIOINFO.wErrorRet = MMIOERR_FILENOTFOUND
+            wr32(pinfo + 12, 258); // MMIOINFO.wErrorRet = MMIOERR_FILENOTFOUND
         set_eax(c, 0);
         return;
     }
@@ -1636,7 +1707,7 @@ void m_mmioOpenA(X86 *c) {
     if (!fp) {
         LOGV("mmioOpenA(%s, mode %s): open failed", name.c_str(), mode);
         if (pinfo)
-            wr32(pinfo + 4, 262); // MMIOERR_CANNOTOPEN
+            wr32(pinfo + 12, 262); // MMIOERR_CANNOTOPEN
         set_eax(c, 0);
         return;
     }
@@ -1644,7 +1715,15 @@ void m_mmioOpenA(X86 *c) {
         win32_invalidate_dir_cache();
     uint32_t h = g_next_mmio;
     g_next_mmio += 4;
-    mmios()[h] = MmioFile{fp, host, write || readwrite || create};
+    MmioFile f;
+    f.fp = fp;
+    f.path = host;
+    f.writable = write || readwrite || create;
+    mmios()[h] = f;
+    if (pinfo) {
+        wr32(pinfo + 12, 0);
+        wr32(pinfo + 68, h);
+    }
     set_eax(c, h);
 }
 
@@ -1655,12 +1734,23 @@ void m_mmioWrite(X86 *c) {
         set_eax(c, 0xffffffffu);
         return;
     }
-    set_eax(c, (uint32_t)fwrite(g_mem + buf, 1, n, it->second.fp));
+    MmioFile &f = it->second;
+    if (f.mem) {
+        n = f.pos >= f.mem_size ? 0 : std::min(n, f.mem_size - f.pos);
+        memmove(g_mem + f.mem_base + f.pos, g_mem + buf, n);
+        f.pos += n;
+        set_eax(c, n);
+        return;
+    }
+    fseek(f.fp, f.pos, SEEK_SET);
+    uint32_t put = (uint32_t)fwrite(g_mem + buf, 1, n, f.fp);
+    f.pos += put;
+    set_eax(c, put);
 }
 
 void m_mmioFlush(X86 *c) {
     auto it = mmios().find(arg(c, 0));
-    if (it != mmios().end())
+    if (it != mmios().end() && it->second.fp)
         fflush(it->second.fp);
     set_eax(c, 0);
 }
@@ -1672,8 +1762,7 @@ void m_mmioRead(X86 *c) {
         set_eax(c, 0xffffffffu);
         return;
     }
-    size_t got = fread(g_mem + buf, 1, n, it->second.fp);
-    set_eax(c, (uint32_t)got);
+    set_eax(c, mmio_read(it->second, buf, n));
 }
 
 void m_mmioSeek(X86 *c) {
@@ -1684,18 +1773,24 @@ void m_mmioSeek(X86 *c) {
         set_eax(c, 0xffffffffu);
         return;
     }
-    int whence = origin == 1 ? SEEK_CUR : origin == 2 ? SEEK_END : SEEK_SET;
-    if (fseek(it->second.fp, off, whence) != 0) {
+    MmioFile &f = it->second;
+    int64_t base = origin == 1 ? f.pos : origin == 2 ? mmio_size(f) : 0;
+    int64_t to = base + off;
+    if (to < 0) {
         set_eax(c, 0xffffffffu);
         return;
     }
-    set_eax(c, (uint32_t)ftell(it->second.fp));
+    f.pos = (uint32_t)to;
+    set_eax(c, f.pos);
 }
 
 void m_mmioClose(X86 *c) {
     auto it = mmios().find(arg(c, 0));
     if (it != mmios().end()) {
-        fclose(it->second.fp);
+        if (it->second.fp)
+            fclose(it->second.fp);
+        if (it->second.buf)
+            heap_free(it->second.buf);
         mmios().erase(it);
     }
     set_eax(c, 0);
@@ -1704,6 +1799,167 @@ void m_mmioClose(X86 *c) {
 void m_mmioSetBuffer(X86 *c) {
     set_eax(c, 0);
 } // MMSYSERR_NOERROR
+
+// Fills the guest I/O buffer of a file from its position; a memory file's
+// buffer is its own memory.
+void mmio_fill(MmioFile &f) {
+    if (f.mem)
+        return;
+    if (!f.buf) {
+        f.buf_size = 0x2000;
+        f.buf = heap_alloc(f.buf_size, true);
+    }
+    f.buf_off = f.pos;
+    if (f.buf)
+        mmio_read(f, f.buf, f.buf_size);
+    f.pos = f.buf_off; // reading the buffer moves pchNext, not the file
+}
+// The MMIOINFO a guest reads buffered bytes through: pchBuffer, pchNext,
+// pchEndRead and the offsets.
+void mmio_put_info(MmioFile &f, uint32_t h, uint32_t p) {
+    for (uint32_t i = 0; i < kMmioInfoSize; i += 4)
+        wr32(p + i, 0);
+    if (f.mem) {
+        wr32(p + 4, kFourccMem);
+        wr32(p + 20, f.mem_size);
+        wr32(p + 24, f.mem_base);
+        wr32(p + 28, f.mem_base + std::min(f.pos, f.mem_size));
+        wr32(p + 32, f.mem_base + f.mem_size);
+        wr32(p + 36, f.mem_base + f.mem_size);
+        wr32(p + 44, f.mem_size);
+    } else {
+        uint32_t valid = 0;
+        if (f.buf) {
+            uint32_t size = mmio_size(f);
+            valid = f.buf_off >= size ? 0 : std::min(f.buf_size, size - f.buf_off);
+        }
+        wr32(p + 4, 0x20534f44u); // 'DOS '
+        wr32(p + 20, f.buf_size);
+        wr32(p + 24, f.buf);
+        wr32(p + 28, f.buf + (f.pos - f.buf_off));
+        wr32(p + 32, f.buf + valid);
+        wr32(p + 36, f.buf + f.buf_size);
+        wr32(p + 40, f.buf_off);
+        wr32(p + 44, f.buf_off + valid);
+    }
+    wr32(p + 68, h);
+}
+// Takes back where the guest got to in the buffer (pchNext).
+void mmio_take_info(MmioFile &f, uint32_t p) {
+    uint32_t next = rd32(p + 28);
+    if (f.mem) {
+        if (next >= f.mem_base && next <= f.mem_base + f.mem_size)
+            f.pos = next - f.mem_base;
+    } else if (f.buf && next >= f.buf && next <= f.buf + f.buf_size) {
+        f.pos = f.buf_off + (next - f.buf);
+    }
+}
+
+void m_mmioGetInfo(X86 *c) {
+    auto it = mmios().find(arg(c, 0));
+    uint32_t p = arg(c, 1);
+    if (it == mmios().end() || !p || !gm_valid(p, kMmioInfoSize)) {
+        set_eax(c, 11); // MMSYSERR_INVALPARAM
+        return;
+    }
+    MmioFile &f = it->second;
+    if (!f.mem && (!f.buf || f.pos < f.buf_off || f.pos >= f.buf_off + f.buf_size))
+        mmio_fill(f);
+    mmio_put_info(f, it->first, p);
+    set_eax(c, 0);
+}
+
+void m_mmioSetInfo(X86 *c) {
+    auto it = mmios().find(arg(c, 0));
+    uint32_t p = arg(c, 1);
+    if (it == mmios().end() || !p || !gm_valid(p, kMmioInfoSize)) {
+        set_eax(c, 11);
+        return;
+    }
+    mmio_take_info(it->second, p);
+    set_eax(c, 0);
+}
+
+// mmioAdvance(h, info, MMIO_READ): the next buffer's worth. A memory file has
+// no more than it had, so pchNext == pchEndRead tells the guest it is at the end.
+void m_mmioAdvance(X86 *c) {
+    auto it = mmios().find(arg(c, 0));
+    uint32_t p = arg(c, 1);
+    if (it == mmios().end()) {
+        set_eax(c, 5); // MMSYSERR_INVALHANDLE
+        return;
+    }
+    MmioFile &f = it->second;
+    if (p && gm_valid(p, kMmioInfoSize)) {
+        mmio_take_info(f, p);
+        if (!f.mem)
+            mmio_fill(f);
+        mmio_put_info(f, it->first, p);
+    }
+    set_eax(c, 0);
+}
+
+// mmioDescend(h, chunk, parent, flags): MMCKINFO is ckid, cksize, fccType,
+// dwDataOffset, dwFlags. MMIO_FINDCHUNK/FINDRIFF/FINDLIST search for the id
+// (and form type) the guest filled in, within the parent when there is one.
+void m_mmioDescend(X86 *c) {
+    auto it = mmios().find(arg(c, 0));
+    uint32_t ck = arg(c, 1), parent = arg(c, 2), flags = arg(c, 3);
+    if (it == mmios().end() || !ck || !gm_valid(ck, 20)) {
+        set_eax(c, kMmioErrChunkNotFound);
+        return;
+    }
+    MmioFile &f = it->second;
+    const uint32_t RIFF = 0x46464952u, LIST = 0x5453494cu;
+    const bool find_chunk = flags & 0x10, find_riff = flags & 0x20, find_list = flags & 0x40;
+    const uint32_t want_id = rd32(ck), want_type = rd32(ck + 8);
+    uint32_t end = 0xffffffffu;
+    if (parent && gm_valid(parent, 20))
+        end = rd32(parent + 12) + rd32(parent + 4);
+    for (;;) {
+        const uint32_t at = f.pos;
+        uint32_t id = 0, size = 0, type = 0;
+        if (at + 8 > end || !mmio_u32(f, &id) || !mmio_u32(f, &size)) {
+            f.pos = at;
+            set_eax(c, kMmioErrChunkNotFound);
+            return;
+        }
+        const bool group = id == RIFF || id == LIST;
+        if (group && !mmio_u32(f, &type)) {
+            f.pos = at;
+            set_eax(c, kMmioErrChunkNotFound);
+            return;
+        }
+        bool match = find_riff    ? (id == RIFF && type == want_type)
+                     : find_list  ? (id == LIST && type == want_type)
+                     : find_chunk ? id == want_id
+                                  : true;
+        if (match) {
+            wr32(ck, id);
+            wr32(ck + 4, size);
+            wr32(ck + 8, group ? type : 0);
+            wr32(ck + 12, at + 8);
+            wr32(ck + 16, 0);
+            f.pos = at + 8 + (group ? 4 : 0);
+            set_eax(c, 0);
+            return;
+        }
+        f.pos = at + 8 + size + (size & 1);
+    }
+}
+
+// mmioAscend(h, chunk, flags): past the chunk (and its pad byte).
+void m_mmioAscend(X86 *c) {
+    auto it = mmios().find(arg(c, 0));
+    uint32_t ck = arg(c, 1);
+    if (it == mmios().end() || !ck || !gm_valid(ck, 20)) {
+        set_eax(c, kMmioErrChunkNotFound);
+        return;
+    }
+    const uint32_t size = rd32(ck + 4);
+    it->second.pos = rd32(ck + 12) + size + (size & 1);
+    set_eax(c, 0);
+}
 
 // ---------------------------------------------------------------------------
 // MIDI out.
@@ -2017,9 +2273,6 @@ void m_dde_refused(X86 *c) {
 }
 void m_mm_not_supported(X86 *c) {
     set_eax(c, 8);
-}
-void m_mmio_chunk_not_found(X86 *c) {
-    set_eax(c, 265);
 }
 void m_minus_one(X86 *c) {
     set_eax(c, 0xffffffffu);
@@ -2706,8 +2959,11 @@ const ImportShim g_misc_shims[] = {
     {"USER32.dll", "DdeQueryConvInfo", 3, nullptr},
     {"WINMM.dll", "midiOutGetVolume", 2, m_mm_not_supported},
     {"WINMM.dll", "midiOutSetVolume", 2, m_mm_not_supported},
-    {"WINMM.dll", "mmioDescend", 4, m_mmio_chunk_not_found},
-    {"WINMM.dll", "mmioAscend", 3, m_mmio_chunk_not_found},
+    {"WINMM.dll", "mmioDescend", 4, m_mmioDescend},
+    {"WINMM.dll", "mmioAscend", 3, m_mmioAscend},
+    {"WINMM.dll", "mmioGetInfo", 3, m_mmioGetInfo},
+    {"WINMM.dll", "mmioSetInfo", 3, m_mmioSetInfo},
+    {"WINMM.dll", "mmioAdvance", 3, m_mmioAdvance},
     {"WINSPOOL.DRV", "DeviceCapabilitiesA", 5, m_minus_one},
     {"WINSPOOL.DRV", "EnumJobsA", 8, nullptr},
     {"WINSPOOL.DRV", "GetPrinterA", 5, nullptr},

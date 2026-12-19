@@ -4200,6 +4200,45 @@ static void test_startup_apis(X86 *c) {
           "unavailable AVI codec returns failure and no interface");
     check(call_import(c, "_INMM.dll", "mciSendCommandA", {0, 0x803, 0, out}) == 266,
           "MCI forwarding reports no device and preserves the caller's stack");
+    {
+        // A wave in guest memory read through mmio as a memory file (FOURCC_MEM):
+        // RIFF/WAVE, "fmt " and "data" chunks, then the data byte by byte
+        // through mmioGetInfo's buffer, as the DirectX samples' wave reader does.
+        const uint8_t wave[] = {'R', 'I', 'F', 'F', 26, 0, 0, 0, 'W', 'A', 'V', 'E',
+                                'f', 'm', 't', ' ', 2,  0, 0, 0, 7,   9,   'd', 'a',
+                                't', 'a', 3,   0,   0,  0, 1, 2, 3,   0};
+        uint32_t bytes = scratch_block(sizeof wave), info = scratch_block(72),
+                 riff = scratch_block(20), ck = scratch_block(20), buf = scratch_block(4);
+        memcpy(g_mem + bytes, wave, sizeof wave);
+        memset(g_mem + info, 0, 72);
+        wr32(info + 4, 0x204d454d); // 'MEM '
+        wr32(info + 20, sizeof wave);
+        wr32(info + 24, bytes);
+        uint32_t h = call_import(c, "WINMM.dll", "mmioOpenA", {0, info, 0});
+        check(h != 0 && rd32(info + 12) == 0, "mmio opens a memory file");
+        wr32(riff + 8, 0x45564157); // 'WAVE'
+        check(call_import(c, "WINMM.dll", "mmioDescend", {h, riff, 0, 0x20}) == 0 &&
+                  rd32(riff + 4) == 26 && rd32(riff + 12) == 8,
+              "mmioDescend finds the RIFF WAVE form");
+        wr32(ck, 0x20746d66); // 'fmt '
+        check(call_import(c, "WINMM.dll", "mmioDescend", {h, ck, riff, 0x10}) == 0 &&
+                  rd32(ck + 4) == 2 && call_import(c, "WINMM.dll", "mmioRead", {h, buf, 2}) == 2 &&
+                  rd8(buf) == 7 && rd8(buf + 1) == 9,
+              "mmioDescend finds a chunk and mmioRead reads it");
+        call_import(c, "WINMM.dll", "mmioAscend", {h, ck, 0});
+        wr32(ck, 0x61746164); // 'data'
+        check(call_import(c, "WINMM.dll", "mmioDescend", {h, ck, riff, 0x10}) == 0 &&
+                  rd32(ck + 4) == 3,
+              "mmioAscend steps past a chunk to the next");
+        check(call_import(c, "WINMM.dll", "mmioGetInfo", {h, info, 0}) == 0 &&
+                  rd8(rd32(info + 28)) == 1 && rd32(info + 32) == bytes + sizeof wave,
+              "mmioGetInfo's buffer starts at the data");
+        wr32(info + 28, rd32(info + 28) + 2);
+        call_import(c, "WINMM.dll", "mmioSetInfo", {h, info, 0});
+        check(call_import(c, "WINMM.dll", "mmioRead", {h, buf, 4}) == 2 && rd8(buf) == 3,
+              "mmioSetInfo moves the position to where the guest got");
+        call_import(c, "WINMM.dll", "mmioClose", {h, 0});
+    }
     for (const char *name : {"_missing@0", "_missing@8", "_missing@16"}) {
         uint32_t tramp = imports_alloc_trampoline("abi-test.dll", name, nullptr, ARGC_UNKNOWN);
         uint8_t count = name[9] == '0' ? 0 : name[9] == '8' ? 2 : 4;
