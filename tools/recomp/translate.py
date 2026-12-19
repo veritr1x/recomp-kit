@@ -1117,31 +1117,45 @@ class Image(object):
     def is_exec(self, va):
         return any(lo <= va < hi for lo, hi, _ in self.exec_ranges)
 
-    def msvc_func_info(self, stub):
+    def msvc_func_info(self, stub, guest_handler=False):
         """VC8 x86 MOV EAX,FuncInfo / JMP imported __CxxFrameHandler3.
 
         Prove the handler's identity through the IAT before interpreting any
         tables; arbitrary MOV immediates are not exception metadata.
+
+        guest_handler: also a Visual C++ 5/6 stub whose JMP reaches a handler
+        the guest runs itself (one linked into the module, or a translated
+        msvcrt.dll's __CxxFrameHandler). Nothing proves that handler's name,
+        so the FuncInfo must carry its magic, and the result only names the
+        funclets and continuations to translate; the frame stays an ordinary
+        SEH frame (seh_landings_opt), never one msvc_eh.cpp runs natively.
         """
         cache = self.__dict__.setdefault("_msvc_info", {})
-        if stub in cache:
-            return cache[stub]
+        if (stub, guest_handler) in cache:
+            return cache[(stub, guest_handler)]
         def handler(va, depth=0):
             if depth > 2:
                 return False
             if self.rd8(va) == 0xe9:
                 rel = self.rd32(va + 1)
-                return rel is not None and handler((va + 5 + rel) & 0xffffffff, depth + 1)
+                if rel is None:
+                    return False
+                target = (va + 5 + rel) & 0xffffffff
+                return handler(target, depth + 1) or (guest_handler and self.is_exec(target))
             if self.rd8(va) == 0xff and self.rd8(va + 1) == 0x25:
-                return getattr(self, "iat_names", {}).get(self.rd32(va + 2)) == "__CxxFrameHandler3"
+                name = getattr(self, "iat_names", {}).get(self.rd32(va + 2))
+                return name == "__CxxFrameHandler3" or (guest_handler and name == "__CxxFrameHandler")
             return False
         if self.rd8(stub) != 0xb8 or not handler(stub + 5):
-            cache[stub] = None
+            cache[(stub, guest_handler)] = None
             return None
         info = self.rd32(stub + 1)
         fields = [self.rd32(info + i * 4) if info else None for i in range(5)]
         if (None in fields or not 0x19930520 <= fields[0] & 0x1fffffff <= 0x19930522
                 or fields[1] > 4096 or fields[3] > 4096):
+            if guest_handler:
+                cache[(stub, guest_handler)] = None
+                return None
             raise TranslateError("invalid MSVC FuncInfo at handler %08x" % stub)
         _, states, unwind, count, tries = fields
         funclets, ranges = set(), {(info, info + 36)}
@@ -1221,7 +1235,7 @@ class Image(object):
                         pending.append(successor)
         result = {"address": info, "tries": count, "funclets": funclets,
                   "landings": landings, "ranges": ranges}
-        cache[stub] = result
+        cache[(stub, guest_handler)] = result
         return result
 
     def seh_landings(self, stub):
@@ -1270,6 +1284,16 @@ class Image(object):
         msvc = self.msvc_func_info(stub)
         if msvc is not None:
             return sorted(msvc["funclets"] | msvc["landings"]), None
+        if self.rd8(stub) == 0xb8:
+            # A Visual C++ 5/6 C++ frame whose handler the guest runs: its
+            # catch blocks and their continuations are entered by that
+            # handler's jumps, so translate them as entry points.
+            try:
+                msvc = self.msvc_func_info(stub, guest_handler=True)
+            except TranslateError:
+                msvc = None
+            if msvc is not None:
+                return sorted(msvc["funclets"] | msvc["landings"]), None
         try:
             return self.seh_landings(stub)
         except TranslateError:
@@ -1963,6 +1987,25 @@ def seh_unproven_establishment(fn, sites):
     return False
 
 
+def seh_chain_pushed_through_reg(fn, i, zero_base=0):
+    """Visual C++ 5/6 spell the chain push `MOV EAX,FS:[0]` / `PUSH EAX`:
+    insn i pushes a 32-bit register that the contiguous insn before it loaded
+    from the chain head."""
+    if i < 1 or not fn.contiguous[i - 1] or len(fn.insns[i].ops) != 1:
+        return False
+    load = fn.insns[i - 1]
+    if load.mnem != "MOV" or len(load.ops) != 2:
+        return False
+    try:
+        pushed = parse_operand(fn.insns[i].ops[0])
+        dst, src = [parse_operand(o) for o in load.ops]
+    except TranslateError:
+        return False
+    return (pushed.kind == "reg" and pushed.size == 32 and dst.kind == "reg"
+            and dst.size == 32 and dst.reg == pushed.reg and pushed.reg != 4
+            and seh_chain_operand(src, zero_base))
+
+
 def seh_frame_sites(fn, image=None):
     """Map establishing MOV/helper CALL indices to their handler addresses."""
     sites = {}
@@ -2004,8 +2047,9 @@ def seh_frame_sites(fn, image=None):
             # register operand can address a different TEB field.
             zero_base = dst.base if seh_zero_base(fn, i, dst.base) else 0
             if (not seh_chain_operand(dst, zero_base) or src.kind != "reg" or src.reg != 4
-                    or src.size != 32 or not seh_chain_operand(parse_operand(push.ops[0]), zero_base)
-                    or not fn.contiguous[i - 1]):
+                    or src.size != 32 or not fn.contiguous[i - 1]
+                    or not (seh_chain_operand(parse_operand(push.ops[0]), zero_base)
+                            or seh_chain_pushed_through_reg(fn, i - 1, zero_base))):
                 continue
             for j in range(i - 2, max(-1, i - 4), -1):
                 prev = fn.insns[j]
