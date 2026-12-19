@@ -1387,6 +1387,14 @@ void load_library_named(X86 *c, const std::string &module_name) {
     set_eax(c, h);
 }
 
+} // namespace
+
+void win32_load_library(X86 *c, const std::string &name) {
+    load_library_named(c, name);
+}
+
+namespace {
+
 void k_LoadLibraryA(X86 *c) {
     load_library_named(c, gm_str(arg(c, 0)));
 }
