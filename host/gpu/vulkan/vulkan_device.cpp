@@ -13,6 +13,20 @@
 
 namespace gpu {
 
+namespace {
+// Set when the process enters static destruction. A VkDevice stays a non-null
+// handle after the Vulkan loader behind it is unloaded, so no field of
+// VulkanDevice can tell a live device from a dead one; this flag marks the one
+// window where that is known to be unknowable. The sentinel is constructed in
+// create(), after the device, so it is destroyed before any static constructed
+// earlier - in particular before the host's device holder (host/sdl/main.cpp),
+// whose teardown comment records vkDeviceWaitIdle segfaulting exactly there.
+bool g_static_teardown = false;
+struct StaticTeardownSentinel {
+    ~StaticTeardownSentinel() { g_static_teardown = true; }
+};
+} // namespace
+
 VkFormat vk_format(Format f) {
     switch (f) {
     case Format::BGRA8:
@@ -252,6 +266,9 @@ std::unique_ptr<VulkanDevice> VulkanDevice::create() {
     if (!d->init_pipeline_layout())
         return nullptr;
     d->reaper_ = std::thread([p = d.get()] { p->reap_loop(); });
+    // Constructed with the first device: from its destruction on, ~VulkanDevice
+    // knows the loader state it dispatches through may be gone.
+    static StaticTeardownSentinel teardown_sentinel;
     return d;
 }
 
@@ -261,7 +278,10 @@ VulkanDevice::~VulkanDevice() {
             vkDestroyInstance(instance_, nullptr);
         return;
     }
-    flush_pending();
+    // No flush_pending() here: at teardown a pending command buffer must not be
+    // submitted (the device may already be gone - exit() ran the static
+    // destructors in an order that destroyed the Vulkan device first, and the
+    // submit segfaulted). Finishing what was already submitted is enough.
     wait_all_submitted();
     {
         std::lock_guard lock(mutex_);
@@ -270,6 +290,14 @@ VulkanDevice::~VulkanDevice() {
     }
     if (reaper_.joinable())
         reaper_.join();
+    // Everything past this point is a Vulkan call. During static destruction
+    // the loader state behind device_ may already be gone (see
+    // g_static_teardown) and no handle says so, so the teardown stops here and
+    // the process exit reclaims the driver objects: a leak at exit beats a call
+    // through a dead dispatch table. The reaper is joined, so no thread
+    // outlives the object because of this.
+    if (g_static_teardown)
+        return;
     vkDeviceWaitIdle(device_);
     for (auto &[id, c] : swapchains_) {
         for (auto &[tid, idx] : c->acquired)
