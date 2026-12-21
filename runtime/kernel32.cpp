@@ -1843,6 +1843,30 @@ void k_SetHandleCount(X86 *c) {
     set_eax(c, arg(c, 0));
 }
 
+// CompareFileTime(a, b): -1, 0 or 1 as the 64-bit times compare.
+void k_CompareFileTime(X86 *c) {
+    uint32_t a = arg(c, 0), b = arg(c, 1);
+    if (!a || !b || !gm_valid(a, 8) || !gm_valid(b, 8)) {
+        set_eax(c, 0);
+        return;
+    }
+    uint64_t x = ((uint64_t)rd32(a + 4) << 32) | rd32(a);
+    uint64_t y = ((uint64_t)rd32(b + 4) << 32) | rd32(b);
+    set_eax(c, x < y ? 0xffffffffu : x > y ? 1u : 0u);
+}
+
+// DLLs ask not to be told about thread attach/detach; nothing to do here.
+void k_DisableThreadLibraryCalls(X86 *c) {
+    set_eax(c, 1);
+}
+
+// PF_* features, as runtime/cpu.cpp's CPUID reports them (FPU, TSC, CMOV):
+// RDTSC only, so a program that asks here takes the same paths as one that
+// reads CPUID.
+void k_IsProcessorFeaturePresent(X86 *c) {
+    set_eax(c, arg(c, 0) == 8 ? 1 : 0); // PF_RDTSC_INSTRUCTION_AVAILABLE
+}
+
 void k_OutputDebugStringA(X86 *c) {
     LOGW("OutputDebugString: %s", gm_str(arg(c, 0)).c_str());
     set_eax(c, 0);
@@ -6209,6 +6233,9 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetStdHandle", 1, k_GetStdHandle},
     {"KERNEL32.dll", "SetStdHandle", 2, k_SetStdHandle},
     {"KERNEL32.dll", "SetHandleCount", 1, k_SetHandleCount},
+    {"KERNEL32.dll", "DisableThreadLibraryCalls", 1, k_DisableThreadLibraryCalls},
+    {"KERNEL32.dll", "CompareFileTime", 2, k_CompareFileTime},
+    {"KERNEL32.dll", "IsProcessorFeaturePresent", 1, k_IsProcessorFeaturePresent},
     {"KERNEL32.dll", "OutputDebugStringA", 1, k_OutputDebugStringA},
     {"KERNEL32.dll", "GetLastError", 0, k_GetLastError},
     {"KERNEL32.dll", "SetLastError", 1, k_SetLastError},
