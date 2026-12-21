@@ -128,6 +128,11 @@ uint32_t g_trace_next_ms = 0;
 uint64_t g_last_frame_hash = 0;
 uint32_t g_audio_plays = 0;
 double g_audio_peak = 0.0;
+// The loudest sample since the last dump, and what it was at each dump: a
+// script names a dump to ask about the sound heard in the stretch before it
+// (expect audio_peak:<dump>>0.05), where audio_peak covers the whole run.
+double g_audio_window_peak = 0.0;
+std::map<std::string, double> g_audio_peak_at_dump;
 double g_scene_nonblack = 0.0; // the best any scene dump reached
 double g_present_nonblack = 0.0;
 uint32_t g_midi_notes = 0;
@@ -617,6 +622,10 @@ double metric(const char *name, int32_t entity_id = -1) {
         return g_audio_plays;
     if (!strcmp(name, "audio_peak"))
         return g_audio_peak;
+    if (!strncmp(name, "audio_peak:", 11)) {
+        auto it = g_audio_peak_at_dump.find(name + 11);
+        return it == g_audio_peak_at_dump.end() ? -1.0 : it->second;
+    }
     // The best any frame the device produced ever reached, not the best a dump
     // happened to catch.
     if (!strcmp(name, "scene_nonblack"))
@@ -1459,6 +1468,8 @@ void run_step(const HostScriptStep &step) {
         break;
     case HOST_SCRIPT_DUMP:
         write_dump(step.name);
+        g_audio_peak_at_dump[step.name] = g_audio_window_peak;
+        g_audio_window_peak = 0.0;
         break;
     case HOST_SCRIPT_DUMPC:
         write_composite_dump(step.name);
@@ -2488,6 +2499,7 @@ extern "C" void host_audio_play(const HostAudioPlay *p) {
             g_audio_peak = a;
         if (b > g_audio_peak)
             g_audio_peak = b;
+        g_audio_window_peak = std::max({g_audio_window_peak, a, b});
     }
 }
 // Samples written into a ring that is already sounding (waveOut and DirectSound
@@ -2504,9 +2516,12 @@ extern "C" int32_t host_audio_write(int32_t channel, const void *pcm, uint32_t, 
     std::vector<float> left(frames), right(frames);
     uint32_t got = host_audio_decode_pcm(pcm, frames * frame, ch.bits, ch.channels, left.data(),
                                          right.data(), frames);
-    for (uint32_t i = 0; i < got; ++i)
+    for (uint32_t i = 0; i < got; ++i) {
         g_audio_peak =
             std::max({g_audio_peak, (double)std::fabs(left[i]), (double)std::fabs(right[i])});
+        g_audio_window_peak = std::max(
+            {g_audio_window_peak, (double)std::fabs(left[i]), (double)std::fabs(right[i])});
+    }
     return (int32_t)bytes;
 }
 extern "C" void host_audio_stop(int32_t channel) {
