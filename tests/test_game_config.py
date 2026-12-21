@@ -468,11 +468,12 @@ class LoadTests(unittest.TestCase):
             self.assertIn("#define RECOMP_LAUNCHER_MIN_FREE_MB 0u", header)
             self.assertIn("#define RECOMP_REQUIRED_DIRS {0}", header)
             self.assertIn('#define RECOMP_CD_DRIVES ""', header)
+            self.assertIn('#define RECOMP_FIXED_DRIVES ""', header)
             (game / "game.toml").write_text(
                 base.replace("[bundle]\nexclude = []", '[bundle]\nexclude = ["*.dll", "app"]')
                 + '\n[launcher]\ntitle = "Stub \\"Deluxe\\""\nstore = "https://example.test/stub"\n'
                   'install_names = ["Stub Game", "STUB"]\ngog_ids = ["123"]\nmin_free_mb = 50\n'
-                  '\n[setup]\nrequired_dirs = ["data", "levels"]\ncd_drives = ["d", "E"]\n')
+                  '\n[setup]\nrequired_dirs = ["data", "levels"]\ncd_drives = ["d", "E"]\nfixed_drives = ["e"]\n')
             header = gen_game_config.render_header(game_config.load(game))
             self.assertIn('#define RECOMP_LAUNCHER_TITLE "Stub \\"Deluxe\\""', header)
             self.assertIn('#define RECOMP_LAUNCHER_INSTALL_NAMES {"Stub Game", "STUB", 0}', header)
@@ -481,7 +482,9 @@ class LoadTests(unittest.TestCase):
             self.assertIn("#define RECOMP_LAUNCHER_MIN_FREE_MB 50u", header)
             self.assertIn('#define RECOMP_REQUIRED_DIRS {"data", "levels", 0}', header)
             self.assertIn('#define RECOMP_CD_DRIVES "DE"', header)
-            for bad in ('cd_drives = "D"', 'cd_drives = ["D:"]', 'cd_drives = ["1"]'):
+            self.assertIn('#define RECOMP_FIXED_DRIVES "E"', header)
+            for bad in ('cd_drives = "D"', 'cd_drives = ["D:"]', 'cd_drives = ["1"]',
+                        'fixed_drives = "D"', 'fixed_drives = ["D:"]'):
                 (game / "game.toml").write_text(base + "\n[setup]\n" + bad + "\n")
                 with self.assertRaises(ValueError):
                     game_config.load(game)

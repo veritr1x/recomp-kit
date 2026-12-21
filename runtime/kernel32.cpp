@@ -5527,11 +5527,17 @@ void disk_free_space(X86 *c) {
 }
 
 // Every drive maps onto the game directory; the ones game.toml lists in
-// [setup] cd_drives answer as CD-ROM so a disc check by drive type passes.
+// [setup] cd_drives answer as CD-ROM so a disc check by drive type passes,
+// unless [setup] fixed_drives names them too: then they still read the discs
+// but answer as a fixed disk, the way a disc copied to a hard disk would.
+#ifndef RECOMP_FIXED_DRIVES
+#define RECOMP_FIXED_DRIVES ""
+#endif
 void drive_type_named(X86 *c, const std::string &root) {
     const char letter =
         root.size() >= 2 && root[1] == ':' ? (char)toupper((unsigned char)root[0]) : 0;
-    const bool cd = letter && strchr(RECOMP_CD_DRIVES, letter) != nullptr;
+    const bool cd = letter && strchr(RECOMP_CD_DRIVES, letter) != nullptr &&
+                    strchr(RECOMP_FIXED_DRIVES, letter) == nullptr;
     set_eax(c, cd ? 5 : 3); // DRIVE_CDROM : DRIVE_FIXED
 }
 

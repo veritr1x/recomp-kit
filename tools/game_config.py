@@ -374,6 +374,13 @@ def load(game_dir):
         raise ValueError("%s: [setup] discs must be a list of folders inside the install" % source)
     if discs and not cd_drives:
         raise ValueError("%s: [setup] discs needs a cd_drives letter to put them in" % source)
+    # Drive letters that answer GetDriveTypeA as a fixed disk even though they
+    # read discs (cd_drives, discs): for a game that treats a disc copied to a
+    # hard disk as installed there, as its own setup would have left it.
+    fixed_drives = cfg["setup"].setdefault("fixed_drives", [])
+    if not isinstance(fixed_drives, list) or not all(
+            isinstance(d, str) and len(d) == 1 and d.isalpha() for d in fixed_drives):
+        raise ValueError("%s: [setup] fixed_drives must be a list of drive letters" % source)
     globals_path = game_dir / translate.get("globals", "globals.toml")
     with globals_path.open("rb") as fh:
         cfg["globals"] = tomllib.load(fh).get("globals", {})
