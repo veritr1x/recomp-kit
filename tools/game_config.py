@@ -357,6 +357,15 @@ def load(game_dir):
     setup_dirs = cfg.setdefault("setup", {}).setdefault("required_dirs", [])
     if not isinstance(setup_dirs, list):
         raise ValueError("%s: [setup] required_dirs must be a list" % source)
+    # Programs the game starts (CreateProcessA) that do not run here but are
+    # answered: the path as the game names it, mapped to how. "first_argument":
+    # a process that has already exited with the first number on its command
+    # line as its exit code (runtime/misc.cpp).
+    processes = cfg.setdefault("processes", {})
+    if (not isinstance(processes, dict)
+            or not all(isinstance(k, str) and k and v in ("first_argument",)
+                       for k, v in processes.items())):
+        raise ValueError('%s: [processes] maps program paths to "first_argument"' % source)
     globals_path = game_dir / translate.get("globals", "globals.toml")
     with globals_path.open("rb") as fh:
         cfg["globals"] = tomllib.load(fh).get("globals", {})

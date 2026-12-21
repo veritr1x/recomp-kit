@@ -23,6 +23,16 @@
 #include <set>
 #include <vector>
 
+// kernel32.cpp: a guest path relative to the game's root, lower case and '/'
+// separated ([processes] names programs this way).
+std::string normalised_relative(const std::string &guest_path);
+static std::string lower_ascii(std::string s) {
+    for (char &ch : s)
+        if (ch >= 'A' && ch <= 'Z')
+            ch = char(ch - 'A' + 'a');
+    return s;
+}
+
 // ---------------------------------------------------------------------------
 // Clock
 // ---------------------------------------------------------------------------
@@ -1578,18 +1588,91 @@ void m_WinExec(X86 *c) {
     set_eax(c, 2); // ERROR_FILE_NOT_FOUND
 }
 
-// CreateProcessA(application, command line, ...): no program but the game runs
-// here, so the start fails as a missing file would, and the log says what
+// [processes] (game.toml): pairs of a program path, lower case and '/'
+// separated, and how the kit answers for it.
+#ifndef RECOMP_PROCESSES
+#define RECOMP_PROCESSES {0}
+#endif
+static const char *const k_processes[] = RECOMP_PROCESSES;
+// Exit codes of the answered processes, by process handle.
+static std::map<uint32_t, uint32_t> &answered_processes() {
+    static std::map<uint32_t, uint32_t> m;
+    return m;
+}
+static const char *process_answer(const std::string &program) {
+    const std::string rel = lower_ascii(normalised_relative(program));
+    for (size_t i = 0; k_processes[i] && k_processes[i + 1]; i += 2)
+        if (rel == lower_ascii(normalised_relative(k_processes[i])))
+            return k_processes[i + 1];
+    return nullptr;
+}
+
+// CreateProcessA(application, command line, ..., startup info, process info):
+// no program but the game runs here. A program game.toml lists in
+// [processes] is answered without running: "first_argument" hands back a
+// process that has already exited (its handles are signalled events, so a
+// wait returns at once) with the first number on its command line as the
+// exit code. Anything else fails as a missing file, and the log says what
 // the game wanted to run.
 void m_CreateProcessA(X86 *c) {
-    LOGW("CreateProcessA(\"%s\", \"%s\"): no other programs run here",
-         arg(c, 0) ? gm_str(arg(c, 0)).c_str() : "", arg(c, 1) ? gm_str(arg(c, 1)).c_str() : "");
+    const std::string app = arg(c, 0) ? gm_str(arg(c, 0)) : "";
+    const std::string line = arg(c, 1) ? gm_str(arg(c, 1)) : "";
+    std::string program = app, rest;
+    {
+        size_t at = 0;
+        while (at < line.size() && line[at] == ' ')
+            ++at;
+        size_t end;
+        std::string first;
+        if (at < line.size() && line[at] == '"') {
+            end = line.find('"', at + 1);
+            first = line.substr(at + 1, end == std::string::npos ? std::string::npos : end - at - 1);
+            end = end == std::string::npos ? line.size() : end + 1;
+        } else {
+            end = line.find(' ', at);
+            if (end == std::string::npos)
+                end = line.size();
+            first = line.substr(at, end - at);
+        }
+        if (program.empty())
+            program = first;
+        rest = line.substr(end);
+    }
+    const char *how = program.empty() ? nullptr : process_answer(program);
+    const uint32_t info = arg(c, 9);
+    if (how && !strcmp(how, "first_argument") && info && gm_valid(info, 16)) {
+        uint32_t code = 0;
+        size_t d = rest.find_first_of("0123456789");
+        if (d != std::string::npos)
+            code = (uint32_t)strtoul(rest.c_str() + d, nullptr, 10);
+        const uint32_t process = win32_create_event(true, true);
+        const uint32_t thread = win32_create_event(true, true);
+        answered_processes()[process] = code;
+        static uint32_t next_id = 0x400;
+        wr32(info, process);
+        wr32(info + 4, thread);
+        wr32(info + 8, next_id);
+        wr32(info + 12, next_id + 4);
+        next_id += 8;
+        LOGW("CreateProcessA(\"%s\"): [processes] answers it without running it: "
+             "exited with %u", line.c_str(), code);
+        set_eax(c, 1);
+        return;
+    }
+    LOGW("CreateProcessA(\"%s\", \"%s\"): no other programs run here", app.c_str(),
+         line.c_str());
     set_last_error(2); // ERROR_FILE_NOT_FOUND
     set_eax(c, 0);
 }
 
 // No process is ever started (WinExec fails), so no handle names one.
 void m_GetExitCodeProcess(X86 *c) {
+    auto it = answered_processes().find(arg(c, 0));
+    if (it != answered_processes().end() && arg(c, 1) && gm_valid(arg(c, 1), 4)) {
+        wr32(arg(c, 1), it->second);
+        set_eax(c, 1);
+        return;
+    }
     set_last_error(6); // ERROR_INVALID_HANDLE
     set_eax(c, 0);
 }

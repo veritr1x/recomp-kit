@@ -465,6 +465,7 @@ class LoadTests(unittest.TestCase):
             self.assertIn("#define RECOMP_LAUNCHER_INSTALL_NAMES {0}", header)
             self.assertIn("#define RECOMP_LAUNCHER_MIN_FREE_MB 0u", header)
             self.assertIn("#define RECOMP_REQUIRED_DIRS {0}", header)
+            self.assertIn("#define RECOMP_PROCESSES {0}", header)
             (game / "game.toml").write_text(
                 base.replace("[bundle]\nexclude = []", '[bundle]\nexclude = ["*.dll", "app"]')
                 + '\n[launcher]\ntitle = "Stub \\"Deluxe\\""\nstore = "https://example.test/stub"\n'
@@ -477,6 +478,13 @@ class LoadTests(unittest.TestCase):
             self.assertIn("#define RECOMP_LAUNCHER_STEAM_IDS {0}", header)
             self.assertIn("#define RECOMP_LAUNCHER_MIN_FREE_MB 50u", header)
             self.assertIn('#define RECOMP_REQUIRED_DIRS {"data", "levels", 0}', header)
+            (game / "game.toml").write_text(base + "\n[processes]\n'D:\\Check.EXE' = \"first_argument\"\n")
+            self.assertIn('#define RECOMP_PROCESSES {"d:/check.exe", "first_argument", 0}',
+                          gen_game_config.render_header(game_config.load(game)))
+            for bad in ('"D:\\x.exe" = "run"', '"D:\\x.exe" = 1'):
+                (game / "game.toml").write_text(base + "\n[processes]\n" + bad + "\n")
+                with self.assertRaises(ValueError):
+                    game_config.load(game)
             self.assertIn('#define RECOMP_BUNDLE_EXCLUDE {"*.dll", "app", 0}', header)
             for bad in ('min_free_mb = -1', 'gog_ids = "123"', 'title = 5'):
                 (game / "game.toml").write_text(base + "\n[launcher]\n" + bad + "\n")
