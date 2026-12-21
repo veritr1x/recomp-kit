@@ -2491,6 +2491,19 @@ static void avi_no_sample(X86 *c) {
 void m_joy_none(X86 *c) {
     set_eax(c, 0);
 }
+
+// The Audio Compression Manager, with no codecs installed: the driver list is
+// empty and every conversion is refused, so a program falls back to the PCM
+// it can play itself. Each takes its arguments off the stack as stdcall.
+void m_acm_invalid_handle(X86 *c) {
+    set_eax(c, 5); // MMSYSERR_INVALHANDLE
+}
+void m_acm_not_possible(X86 *c) {
+    uint32_t has = arg(c, 0);
+    if (has && gm_valid(has, 4))
+        wr32(has, 0);
+    set_eax(c, 512); // ACMERR_NOTPOSSIBLE
+}
 const ImportShim g_misc_shims[] = {
     // ADVAPI32
     {"ADVAPI32.dll", "GetUserNameA", 2, a_GetUserNameA},
@@ -2739,6 +2752,16 @@ const ImportShim g_misc_shims[] = {
     {"WINMM.dll", "joyGetPos", 2, m_joy_unplugged},
     {"WINMM.dll", "joyGetNumDevs", 0, m_joy_none},
     {"WINMM.dll", "mciGetDeviceIDA", 1, nullptr},
+    // MSACM32: no codecs (m_acm_not_possible). acmDriverEnum lists nothing.
+    {"MSACM32.dll", "acmDriverEnum", 3, nullptr},
+    {"MSACM32.dll", "acmDriverDetailsA", 3, m_acm_invalid_handle},
+    {"MSACM32.dll", "acmDriverPriority", 3, nullptr},
+    {"MSACM32.dll", "acmStreamOpen", 8, m_acm_not_possible},
+    {"MSACM32.dll", "acmStreamSize", 4, m_acm_invalid_handle},
+    {"MSACM32.dll", "acmStreamPrepareHeader", 3, m_acm_invalid_handle},
+    {"MSACM32.dll", "acmStreamUnprepareHeader", 3, m_acm_invalid_handle},
+    {"MSACM32.dll", "acmStreamConvert", 3, m_acm_invalid_handle},
+    {"MSACM32.dll", "acmStreamClose", 2, m_acm_invalid_handle},
     {"KERNEL32.dll", "WinExec", 2, m_WinExec},
     {"KERNEL32.dll", "GetExitCodeProcess", 2, m_GetExitCodeProcess},
     // Coktel Vision's LoadServ.dll, the network client its educational titles

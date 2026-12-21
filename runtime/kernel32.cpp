@@ -24,6 +24,8 @@
 #include "../platform/ab_phase.h"
 
 #include <errno.h>
+#include <deque>
+#include <memory>
 #include "../platform/os.h"
 
 #include <setjmp.h>
@@ -103,7 +105,26 @@ enum HKind {
     H_HEAP,
     H_MAPPING,
     H_MODULE,
-    H_STD
+    H_STD,
+    H_PIPE
+};
+
+// An anonymous pipe (CreatePipe): bytes written to one end queue up for the
+// other. The CRT's _pipe hands it to programs as a pair of descriptors; Adi 5
+// writes each JPEG it decodes into one and reads it back through _fdopen. A
+// read of an empty pipe whose write ends are all closed is the end of the
+// data (ERROR_BROKEN_PIPE, which the CRT reads as end of file).
+struct Pipe {
+    std::deque<uint8_t> bytes;
+    int writers = 0;
+};
+struct PipeEnd {
+    std::shared_ptr<Pipe> pipe;
+    bool writer = false;
+    ~PipeEnd() {
+        if (writer && pipe)
+            --pipe->writers;
+    }
 };
 
 struct HObj {
@@ -154,6 +175,8 @@ struct HObj {
     // H_MAPPING
     uint32_t map_size = 0;
     uint32_t map_view = 0;
+    // H_PIPE
+    std::shared_ptr<PipeEnd> pipe_end;
 };
 
 std::map<uint32_t, HObj> &handles() {
@@ -863,6 +886,7 @@ static bool file_promote_for_write(HObj *o) {
 }
 
 void k_CreateFileA(X86 *c) {
+    LOGV("CreateFileA(\"%s\")", gm_str(arg(c, 0)).c_str());
     create_file_named(c, gm_str(arg(c, 0)));
 }
 
@@ -877,6 +901,26 @@ int64_t file_read(const HObj *o, uint8_t *dst, uint32_t n);
 void k_ReadFile(X86 *c) {
     HObj *o = handle_get(arg(c, 0), H_FILE);
     uint32_t buf = arg(c, 1), want = arg(c, 2), pread = arg(c, 3);
+    if (HObj *p = handle_get(arg(c, 0), H_PIPE)) {
+        Pipe *pipe = p->pipe_end && !p->pipe_end->writer ? p->pipe_end->pipe.get() : nullptr;
+        if (!pipe || !gm_valid(buf, want)) {
+            set_last_error(ERROR_ACCESS_DENIED_);
+            set_eax(c, 0);
+            return;
+        }
+        uint32_t n = (uint32_t)std::min<size_t>(want, pipe->bytes.size());
+        std::copy(pipe->bytes.begin(), pipe->bytes.begin() + n, g_mem + buf);
+        pipe->bytes.erase(pipe->bytes.begin(), pipe->bytes.begin() + n);
+        if (pread)
+            wr32(pread, n);
+        if (!n && want && pipe->writers <= 0) {
+            set_last_error(109); // ERROR_BROKEN_PIPE: the writers are gone
+            set_eax(c, 0);
+            return;
+        }
+        set_eax(c, 1);
+        return;
+    }
     if (!o) {
         if (handle_get(arg(c, 0), H_STD)) {
             if (pread)
@@ -918,6 +962,18 @@ void k_WriteFile(X86 *c) {
         // abort in the runtime, ExitProcess - has said something worth
         // keeping, so it is not left in a buffer.
         fflush(to);
+        if (pwrote)
+            wr32(pwrote, want);
+        set_eax(c, 1);
+        return;
+    }
+    if (o && o->kind == H_PIPE) {
+        if (!o->pipe_end || !o->pipe_end->writer || !gm_valid(buf, want)) {
+            set_last_error(ERROR_ACCESS_DENIED_);
+            set_eax(c, 0);
+            return;
+        }
+        o->pipe_end->pipe->bytes.insert(o->pipe_end->pipe->bytes.end(), g_mem + buf, g_mem + buf + want);
         if (pwrote)
             wr32(pwrote, want);
         set_eax(c, 1);
@@ -1240,7 +1296,50 @@ void k_GetFileType(X86 *c) {
         set_eax(c, 0);
         return;
     } // FILE_TYPE_UNKNOWN
-    set_eax(c, o->kind == H_STD ? 2 : 1); // CHAR : DISK
+    set_eax(c, o->kind == H_STD ? 2 : o->kind == H_PIPE ? 3 : 1); // CHAR : PIPE : DISK
+}
+
+// CreatePipe(&read, &write, attributes, size): see Pipe.
+void k_CreatePipe(X86 *c) {
+    uint32_t pread = arg(c, 0), pwrite = arg(c, 1);
+    if (!pread || !pwrite || !gm_valid(pread, 4) || !gm_valid(pwrite, 4)) {
+        set_last_error(87); // ERROR_INVALID_PARAMETER
+        set_eax(c, 0);
+        return;
+    }
+    auto pipe = std::make_shared<Pipe>();
+    pipe->writers = 1;
+    uint32_t r = handle_new(H_PIPE), w = handle_new(H_PIPE);
+    handles()[r].pipe_end = std::make_shared<PipeEnd>();
+    handles()[r].pipe_end->pipe = pipe;
+    handles()[w].pipe_end = std::make_shared<PipeEnd>();
+    handles()[w].pipe_end->pipe = pipe;
+    handles()[w].pipe_end->writer = true;
+    wr32(pread, r);
+    wr32(pwrite, w);
+    set_eax(c, 1);
+}
+
+// PeekNamedPipe(pipe, buffer, size, &read, &available, &left): what a read
+// would take now, without taking it.
+void k_PeekNamedPipe(X86 *c) {
+    HObj *p = handle_get(arg(c, 0), H_PIPE);
+    if (!p || !p->pipe_end) {
+        set_last_error(ERROR_INVALID_HANDLE_);
+        set_eax(c, 0);
+        return;
+    }
+    const std::deque<uint8_t> &q = p->pipe_end->pipe->bytes;
+    uint32_t buf = arg(c, 1), size = arg(c, 2), pread = arg(c, 3), pavail = arg(c, 4), pleft = arg(c, 5);
+    uint32_t n = buf && gm_valid(buf, size) ? (uint32_t)std::min<size_t>(size, q.size()) : 0;
+    std::copy(q.begin(), q.begin() + n, g_mem + buf);
+    if (pread)
+        wr32(pread, n);
+    if (pavail)
+        wr32(pavail, (uint32_t)q.size());
+    if (pleft)
+        wr32(pleft, 0);
+    set_eax(c, 1);
 }
 
 void k_GetFileAttributesA(X86 *c) {
@@ -1283,6 +1382,7 @@ void k_CopyFileA(X86 *c) {
 // Open a guest file enumeration using the same normalized paths as file access.
 // Return the first match in the Win32 find-data layout and retain the remaining matches in a handle.
 void k_FindFirstFileA(X86 *c) {
+    LOGV("FindFirstFileA(\"%s\")", gm_str(arg(c, 0)).c_str());
     find_first_named(c, gm_str(arg(c, 0)), false);
 }
 
@@ -6233,6 +6333,8 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetStdHandle", 1, k_GetStdHandle},
     {"KERNEL32.dll", "SetStdHandle", 2, k_SetStdHandle},
     {"KERNEL32.dll", "SetHandleCount", 1, k_SetHandleCount},
+    {"KERNEL32.dll", "CreatePipe", 4, k_CreatePipe},
+    {"KERNEL32.dll", "PeekNamedPipe", 6, k_PeekNamedPipe},
     {"KERNEL32.dll", "DisableThreadLibraryCalls", 1, k_DisableThreadLibraryCalls},
     {"KERNEL32.dll", "CompareFileTime", 2, k_CompareFileTime},
     {"KERNEL32.dll", "IsProcessorFeaturePresent", 1, k_IsProcessorFeaturePresent},
