@@ -1256,6 +1256,13 @@ void k_GetFileTime(X86 *c) {
     set_eax(c, 1);
 }
 
+// SetFileTime(file, created, accessed, written): accepted and not applied, so
+// a file a game copies (Adi 5 installs each subject disc this way) never has
+// the times of its source pushed back onto a file it only read.
+void k_SetFileTime(X86 *c) {
+    set_eax(c, handle_get(arg(c, 0), H_FILE) ? 1 : 0);
+}
+
 // lstrcpynA(dst, src, n): at most n-1 bytes and a terminator; returns dst.
 void k_lstrcpynA(X86 *c) {
     uint32_t dst = arg(c, 0), src = arg(c, 1), n = arg(c, 2);
@@ -6270,6 +6277,7 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "LockFile", 5, k_LockFile},
     {"KERNEL32.dll", "lstrcpynA", 3, k_lstrcpynA},
     {"KERNEL32.dll", "GetFileTime", 4, k_GetFileTime},
+    {"KERNEL32.dll", "SetFileTime", 4, k_SetFileTime},
     {"KERNEL32.dll", "UnlockFile", 5, k_LockFile},
     {"KERNEL32.dll", "_lopen", 2, k__lopen},
     {"KERNEL32.dll", "_lcreat", 2, k__lcreat},
@@ -6371,7 +6379,6 @@ const ImportShim g_kernel32_shims[] = {
     {"KERNEL32.dll", "GetProcessAffinityMask", 3, k_GetProcessAffinityMask},
     {"KERNEL32.dll", "SetProcessAffinityMask", 2, k_SetProcessAffinityMask},
     {"KERNEL32.dll", "SetThreadAffinityMask", 2, k_SetThreadAffinityMask},
-    {"KERNEL32.dll", "CreateProcessA", 10, nullptr},
     {"KERNEL32.dll", "DebugBreak", 0, nullptr},
     {"KERNEL32.dll", "FatalAppExitA", 2, nullptr},
     {"KERNEL32.dll", "GetDateFormatA", 6, nullptr},
@@ -6442,7 +6449,6 @@ const ImportShim g_kernel32_shims[] = {
     // called with its arguments left on the stack, which is corruption at a
     // distance; a logging-only entry with the right count is what a guest
     // survives, and the log says which of these it wanted.
-    {"KERNEL32.dll", "SetFileTime", 4, nullptr},
     {"KERNEL32.dll", "SystemTimeToFileTime", 2, k_SystemTimeToFileTime},
     {"KERNEL32.dll", "SystemTimeToTzSpecificLocalTime", 3, nullptr},
     {"KERNEL32.dll", "TzSpecificLocalTimeToSystemTime", 3, nullptr},

@@ -1578,6 +1578,16 @@ void m_WinExec(X86 *c) {
     set_eax(c, 2); // ERROR_FILE_NOT_FOUND
 }
 
+// CreateProcessA(application, command line, ...): no program but the game runs
+// here, so the start fails as a missing file would, and the log says what
+// the game wanted to run.
+void m_CreateProcessA(X86 *c) {
+    LOGW("CreateProcessA(\"%s\", \"%s\"): no other programs run here",
+         arg(c, 0) ? gm_str(arg(c, 0)).c_str() : "", arg(c, 1) ? gm_str(arg(c, 1)).c_str() : "");
+    set_last_error(2); // ERROR_FILE_NOT_FOUND
+    set_eax(c, 0);
+}
+
 // No process is ever started (WinExec fails), so no handle names one.
 void m_GetExitCodeProcess(X86 *c) {
     set_last_error(6); // ERROR_INVALID_HANDLE
@@ -2763,6 +2773,7 @@ const ImportShim g_misc_shims[] = {
     {"MSACM32.dll", "acmStreamConvert", 3, m_acm_invalid_handle},
     {"MSACM32.dll", "acmStreamClose", 2, m_acm_invalid_handle},
     {"KERNEL32.dll", "WinExec", 2, m_WinExec},
+    {"KERNEL32.dll", "CreateProcessA", 10, m_CreateProcessA},
     {"KERNEL32.dll", "GetExitCodeProcess", 2, m_GetExitCodeProcess},
     // Coktel Vision's LoadServ.dll, the network client its educational titles
     // ship, here with no network. Init reports failure and DLL_NEW makes no
