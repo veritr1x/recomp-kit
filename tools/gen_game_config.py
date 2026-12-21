@@ -61,6 +61,7 @@ def render_header(cfg):
     lines.append("#define RECOMP_DESKTOP_WIDTH %du" % width)
     lines.append("#define RECOMP_DESKTOP_HEIGHT %du" % height)
     lines.append("#define RECOMP_MEMORY_MB %du" % cfg["system"]["memory_mb"])
+    lines.append("#define RECOMP_OWN_CURSOR %d" % (1 if cfg["input"]["own_cursor"] else 0))
     adapter = cfg["d3d9"]["adapter"]
     for key in ("vendor_id", "device_id", "video_memory_mb"):
         lines.append("#define RECOMP_ADAPTER_%s %du" % (key.upper(), adapter[key]))

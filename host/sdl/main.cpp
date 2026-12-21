@@ -503,15 +503,38 @@ bool pointer_capture_wanted() {
     return true;
 }
 
+// [input] own_cursor (game.toml): a game that draws its own pointer into its
+// frames and sets no cursor (a NULL class cursor, no SetCursor) would show the
+// system arrow on top of its own. While the guest's cursor is none and it has
+// presented frames, the system pointer is hidden over the game rectangle of a
+// focused window; it shows over the settings page, the margins and elsewhere.
+#ifndef RECOMP_OWN_CURSOR
+#define RECOMP_OWN_CURSOR 0
+#endif
+bool own_cursor_hides_pointer() {
+    if (!RECOMP_OWN_CURSOR || host_cursor_handle() != 0 || host_present_count() == 0)
+        return false;
+    if (!g_window || !window_focused() || window_minimized_or_hidden() || g_close_requested)
+        return false;
+    if (mods_page_visible() || mods_controls_editing())
+        return false;
+    float mx = 0, my = 0;
+    SDL_GetMouseState(&mx, &my);
+    const PointRect game = game_rect_points();
+    return mx >= game.x && my >= game.y && mx < game.x + game.w && my < game.y + game.h;
+}
+
 void update_platform_pointer_capture() {
     const bool want = g_platform_capture_requested && pointer_capture_wanted() &&
                       !g_close_requested && !g_fullscreen_transition;
-    if (want && !g_pointer_hidden) {
-        trace_state("capture ON: hiding the OS cursor");
+    const bool hide = want || own_cursor_hides_pointer();
+    if (hide && !g_pointer_hidden) {
+        trace_state(want ? "capture ON: hiding the OS cursor"
+                         : "own cursor: hiding the OS cursor over the game");
         SDL_HideCursor();
         g_pointer_hidden = true;
     }
-    if (!want && g_pointer_hidden) {
+    if (!hide && g_pointer_hidden) {
         trace_state("capture OFF: showing the OS cursor");
         SDL_ShowCursor();
         g_pointer_hidden = false;

@@ -615,6 +615,16 @@ double metric(const char *name, int32_t entity_id = -1) {
         return g_audio_plays;
     if (!strcmp(name, "audio_peak"))
         return g_audio_peak;
+    // [input] own_cursor: 1 while the windowed hosts would hide the system
+    // pointer over the game (the guest's cursor is none and it has presented
+    // frames); the window-side half (focus, the settings page) is theirs.
+    if (!strcmp(name, "own_cursor")) {
+#ifndef RECOMP_OWN_CURSOR
+#define RECOMP_OWN_CURSOR 0
+#endif
+        return RECOMP_OWN_CURSOR && host_cursor_handle() == 0 && g_presents > 0 ? 1.0
+                                                                                          : 0.0;
+    }
     // The best any frame the device produced ever reached, not the best a dump
     // happened to catch.
     if (!strcmp(name, "scene_nonblack"))
