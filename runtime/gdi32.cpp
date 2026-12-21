@@ -588,16 +588,59 @@ void g_SelectPalette(X86 *c) {
     set_eax(c, prev);
 }
 
-// RealizePalette(hdc): every entry of the selected palette is "mapped".
+// The 256-colour display's system palette (PALETTEENTRYs): the twenty static
+// colours at both ends, and between them what the last realized palette
+// asked for. A program building an identity palette for its 8-bit DIBs
+// (the WinG way) reads it back with GetSystemPaletteEntries.
+std::array<uint32_t, 256> &system_palette() {
+    static std::array<uint32_t, 256> sys = [] {
+        std::array<uint32_t, 256> p{};
+        const uint32_t low[10] = {0x000000, 0x000080, 0x008000, 0x008080, 0x800000,
+                                  0x800080, 0x808000, 0xc0c0c0, 0xc0dcc0, 0xf0caa6};
+        const uint32_t high[10] = {0xf0fbff, 0xa4a0a0, 0x808080, 0x0000ff, 0x00ff00,
+                                   0x00ffff, 0xff0000, 0xff00ff, 0xffff00, 0xffffff};
+        for (int i = 0; i < 10; ++i) {
+            p[i] = low[i];
+            p[246 + i] = high[i];
+        }
+        return p;
+    }();
+    return sys;
+}
+// RealizePalette(hdc): every entry of the selected palette is "mapped". A
+// full palette lends its middle 236 entries to the system palette by index,
+// a shorter one fills the free slots in order.
 void g_RealizePalette(X86 *c) {
     auto it = dcs().find(arg(c, 0));
     uint32_t n = 0;
     if (it != dcs().end()) {
         auto pi = palettes().find(it->second.palette);
-        if (pi != palettes().end())
-            n = (uint32_t)pi->second.entries.size();
+        if (pi != palettes().end()) {
+            const auto &e = pi->second.entries;
+            n = (uint32_t)e.size();
+            auto &sys = system_palette();
+            for (uint32_t i = 0; i < 236 && i < n; ++i)
+                sys[10 + i] = (n == 256 ? e[10 + i] : e[i]) & 0xffffffu;
+        }
     }
     set_eax(c, n);
+}
+// GetSystemPaletteEntries(hdc, first, count, entries): the count copied, or
+// the palette's size when there is nowhere to copy to.
+void g_GetSystemPaletteEntries(X86 *c) {
+    uint32_t first = arg(c, 1), count = arg(c, 2), out = arg(c, 3);
+    if (!out) {
+        set_eax(c, 256);
+        return;
+    }
+    if (first >= 256 || !gm_valid(out, std::min<uint32_t>(count, 256 - first) * 4)) {
+        set_eax(c, 0);
+        return;
+    }
+    count = std::min<uint32_t>(count, 256 - first);
+    for (uint32_t i = 0; i < count; ++i)
+        wr32(out + 4 * i, system_palette()[first + i]);
+    set_eax(c, count);
 }
 
 void g_GetPaletteEntries(X86 *c) {
@@ -756,6 +799,7 @@ const ImportShim g_gdi32_shims[] = {
     {"GDI32.dll", "CreatePalette", 1, g_CreatePalette},
     {"GDI32.dll", "SelectPalette", 3, g_SelectPalette},
     {"GDI32.dll", "RealizePalette", 1, g_RealizePalette},
+    {"GDI32.dll", "GetSystemPaletteEntries", 4, g_GetSystemPaletteEntries},
     {"GDI32.dll", "GetPaletteEntries", 4, g_GetPaletteEntries},
     {"GDI32.dll", "GetSystemPaletteUse", 1, g_GetSystemPaletteUse},
     {"GDI32.dll", "SetSystemPaletteUse", 2, g_SetSystemPaletteUse},

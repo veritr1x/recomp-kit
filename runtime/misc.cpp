@@ -2,6 +2,7 @@
 // ole32, IMM32, WSOCK32 and the non-audio half of WINMM (the millisecond
 // clock, multimedia timers and mmio file access). MIDI and aux output are
 // logging-only here; real audio belongs to the audio task.
+#include "guest.h"
 #include "imports.h"
 #include "game_config.h"
 #include "layout.h"
@@ -835,6 +836,106 @@ void a_RegCreateKeyExW(X86 *c) {
 void a_RegQueryValueExA(X86 *c) {
     reg_query(c, gm_str(arg(c, 1), 256), false);
 }
+// SHLWAPI's registry helpers: open (or create) the key, read or write one
+// value and close it, through the ADVAPI32 calls above on a scratch frame.
+static uint32_t reg_call(X86 *c, void (*fn)(X86 *), std::initializer_list<uint32_t> args) {
+    X86 t = *c;
+    t.r[R_ESP] = c->r[R_ESP] - 96;
+    uint32_t at = t.r[R_ESP] + 4;
+    for (uint32_t a : args) {
+        wr32(at, a);
+        at += 4;
+    }
+    fn(&t);
+    return t.r[R_EAX];
+}
+void a_RegOpenKeyExA(X86 *c);
+void a_RegCloseKey(X86 *c);
+void a_RegSetValueExA(X86 *c);
+// SHGetValueA(hkey, subkey, value, &type, data, &size)
+void s_SHGetValueA(X86 *c) {
+    uint32_t key = heap_alloc(4, true);
+    uint32_t rc = key ? reg_call(c, a_RegOpenKeyExA, {arg(c, 0), arg(c, 1), 0, 0x20019u, key}) : 8;
+    if (rc == 0) {
+        rc = reg_call(c, a_RegQueryValueExA,
+                      {rd32(key), arg(c, 2), 0, arg(c, 3), arg(c, 4), arg(c, 5)});
+        reg_call(c, a_RegCloseKey, {rd32(key)});
+    }
+    if (key)
+        heap_free(key);
+    set_eax(c, rc);
+}
+// SHSetValueA(hkey, subkey, value, type, data, size)
+void s_SHSetValueA(X86 *c) {
+    uint32_t key = heap_alloc(4, true);
+    uint32_t rc =
+        key ? reg_call(c, a_RegCreateKeyExA, {arg(c, 0), arg(c, 1), 0, 0, 0, 0xf003fu, 0, key, 0})
+            : 8;
+    if (rc == 0) {
+        rc = reg_call(c, a_RegSetValueExA,
+                      {rd32(key), arg(c, 2), 0, arg(c, 3), arg(c, 4), arg(c, 5)});
+        reg_call(c, a_RegCloseKey, {rd32(key)});
+    }
+    if (key)
+        heap_free(key);
+    set_eax(c, rc);
+}
+// SHLWAPI's path helpers on a guest string, edited in place as Windows does.
+void s_PathFileExistsA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    set_eax(c, p && !win32_host_path_op(gm_str(p), WIN32_FILE_READ).empty() ? 1 : 0);
+}
+void s_PathRemoveArgsA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    if (!p)
+        return;
+    std::string s = gm_str(p);
+    bool quoted = false;
+    size_t i = 0;
+    for (; i < s.size(); ++i) {
+        if (s[i] == '"')
+            quoted = !quoted;
+        else if (s[i] == ' ' && !quoted)
+            break;
+    }
+    while (i > 0 && s[i - 1] == ' ')
+        --i;
+    wr8(p + uint32_t(i), 0);
+}
+void s_PathRemoveFileSpecA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    std::string s = p ? gm_str(p) : std::string();
+    size_t slash = s.find_last_of('\\');
+    if (slash == std::string::npos) {
+        set_eax(c, s.empty() ? 0 : (wr8(p, 0), 1));
+        return;
+    }
+    // Keep the root's backslash: "C:\x" becomes "C:\", "\x" becomes "\".
+    size_t cut = (slash == 2 && s.size() > 1 && s[1] == ':') || slash == 0 ? slash + 1 : slash;
+    if (cut >= s.size()) {
+        set_eax(c, 0);
+        return;
+    }
+    wr8(p + uint32_t(cut), 0);
+    set_eax(c, 1);
+}
+void s_PathUnquoteSpacesA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    std::string s = p ? gm_str(p) : std::string();
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
+        gm_put_str(p, s.substr(1, s.size() - 2).c_str(), uint32_t(s.size()));
+}
+void s_PathRemoveExtensionA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    std::string s = p ? gm_str(p) : std::string();
+    size_t dot = s.find_last_of('.'), slash = s.find_last_of('\\');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+        wr8(p + uint32_t(dot), 0);
+}
+void k_GetProcessVersion(X86 *c) {
+    set_eax(c, 0x00040000); // Windows 4.0, which the games of the time expect
+}
+
 void a_RegQueryValueExW(X86 *c) {
     reg_query(c, gm_wstr(arg(c, 1)), true);
 }
@@ -905,6 +1006,74 @@ void a_RegEnumValueW(X86 *c) {
     uint32_t hr = reg_write_name(value->first, arg(c, 2), arg(c, 3));
     if (!hr)
         hr = reg_read_value(value->second, true, arg(c, 5), arg(c, 6), arg(c, 7));
+    set_eax(c, hr);
+}
+// The ANSI enumerations: the same children and values, their names as
+// bytes. `have` counts characters with room for the terminator.
+uint32_t reg_write_name_a(const std::string &name, uint32_t out, uint32_t have, uint32_t len) {
+    const uint32_t need = uint32_t(name.size());
+    if (len)
+        wr32(len, need);
+    if (!out || have <= need)
+        return 234; // ERROR_MORE_DATA
+    if (!gm_valid(out, need + 1))
+        return 87;
+    gm_put_str(out, name.c_str(), need + 1);
+    return 0;
+}
+void reg_enum_key_a(X86 *c, uint32_t out, uint32_t have, uint32_t len) {
+    std::string path = key_path(arg(c, 0), "");
+    if (path.empty()) {
+        set_eax(c, 6);
+        return;
+    }
+    auto names = reg_children(path);
+    if (arg(c, 1) >= names.size()) {
+        set_eax(c, 259); // ERROR_NO_MORE_ITEMS
+        return;
+    }
+    set_eax(c, reg_write_name_a(names[arg(c, 1)], out, have, len));
+}
+// RegEnumKeyA(key, index, name, size): size is a value, not a pointer.
+void a_RegEnumKeyA(X86 *c) {
+    reg_enum_key_a(c, arg(c, 2), arg(c, 3), 0);
+}
+void a_RegEnumKeyExA(X86 *c) {
+    const uint32_t len = arg(c, 3);
+    if (!len || !gm_valid(len, 4)) {
+        set_eax(c, 87);
+        return;
+    }
+    reg_enum_key_a(c, arg(c, 2), rd32(len), len);
+    if (!c->r[R_EAX] && arg(c, 6) && gm_valid(arg(c, 6), 4)) {
+        if (arg(c, 5) && rd32(arg(c, 6)))
+            wr8(arg(c, 5), 0);
+        wr32(arg(c, 6), 0);
+    }
+    if (!c->r[R_EAX] && arg(c, 7) && gm_valid(arg(c, 7), 8))
+        wr64(arg(c, 7), 0);
+}
+void a_RegEnumValueA(X86 *c) {
+    std::string path = key_path(arg(c, 0), "");
+    if (path.empty()) {
+        set_eax(c, 6);
+        return;
+    }
+    auto it = regstore().find(path);
+    if (it == regstore().end() || arg(c, 1) >= it->second.size()) {
+        set_eax(c, 259);
+        return;
+    }
+    const uint32_t len = arg(c, 3);
+    if (!len || !gm_valid(len, 4)) {
+        set_eax(c, 87);
+        return;
+    }
+    auto value = it->second.begin();
+    std::advance(value, arg(c, 1));
+    uint32_t hr = reg_write_name_a(value->first, arg(c, 2), rd32(len), len);
+    if (!hr)
+        hr = reg_read_value(value->second, false, arg(c, 5), arg(c, 6), arg(c, 7));
     set_eax(c, hr);
 }
 void a_RegQueryInfoKeyW(X86 *c) {
@@ -988,13 +1157,6 @@ void a_RegDenied(X86 *c) {
 // -------------------------------------------------------------------------
 void g_GetStockObject(X86 *c) {
     set_eax(c, 0x00031000 + arg(c, 0));
-}
-void g_GetSystemPaletteEntries(X86 *c) {
-    // There is no host palette behind these DCs. Reporting zero entries is the
-    // documented "no palette" answer; the DirectDraw shims own real palettes.
-    log_once("GetSystemPaletteEntries",
-             "GetSystemPaletteEntries: no host palette, returning 0 entries");
-    set_eax(c, 0);
 }
 
 // -------------------------------------------------------------------------
@@ -1365,6 +1527,60 @@ void m_timeGetDevCaps(X86 *c) {
     }
     wr32(out, 1);
     wr32(out + 4, 1000);
+    set_eax(c, 0);
+}
+
+// No multiplayer, joystick or child processes: each reports "not there" with the
+// documented failure value, so a game takes its no-device path with the stack
+// balanced.
+void m_keybd_event(X86 *c) {
+    set_eax(c, 0);
+}
+
+void m_DirectPlayCreate(X86 *c) {
+    uint32_t out = arg(c, 1);
+    if (out && gm_valid(out, 4))
+        wr32(out, 0);
+    set_eax(c, 0x8877010Eu); // DPERR_UNAVAILABLE
+}
+
+// DirectPlayEnumerateA(callback, context): the TCP/IP service provider every
+// Windows of the period had, so a game that counts providers at startup
+// (and refuses to start with none) goes on. Creating a session still
+// fails, with DPERR_UNAVAILABLE, in DirectPlayCreate above.
+void m_DirectPlayEnumerateA(X86 *c) {
+    static uint32_t guid = 0, name = 0;
+    if (!guid) {
+        // DPSPGUID_TCPIP {36E95EE0-8577-11CF-960C-0080C7534E82}
+        static const uint8_t tcpip[16] = {0xe0, 0x5e, 0xe9, 0x36, 0x77, 0x85, 0xcf, 0x11,
+                                          0x96, 0x0c, 0x00, 0x80, 0xc7, 0x53, 0x4e, 0x82};
+        static const char label[] = "Internet TCP/IP Connection For DirectPlay";
+        guid = heap_alloc(16 + sizeof label, true);
+        if (guid) {
+            memcpy(gm_ptr(guid), tcpip, 16);
+            name = guid + 16;
+            memcpy(gm_ptr(name), label, sizeof label);
+        }
+    }
+    const uint32_t cb = arg(c, 0), ctx = arg(c, 1);
+    if (cb && guid) {
+        const uint32_t args[5] = {guid, name, 5, 0, ctx}; // DirectX 5
+        guest_call(c, cb, args, 5);
+    }
+    set_eax(c, 0); // DP_OK
+}
+
+void m_joy_unplugged(X86 *c) {
+    set_eax(c, 167); // JOYERR_UNPLUGGED
+}
+
+void m_WinExec(X86 *c) {
+    set_eax(c, 2); // ERROR_FILE_NOT_FOUND
+}
+
+// No process is ever started (WinExec fails), so no handle names one.
+void m_GetExitCodeProcess(X86 *c) {
+    set_last_error(6); // ERROR_INVALID_HANDLE
     set_eax(c, 0);
 }
 
@@ -1777,6 +1993,26 @@ void m_midiOutLongMsg(X86 *c) {
 // volume sliders alone rather than driving a control that is not there.
 void m_mixerGetNumDevs(X86 *c) {
     set_eax(c, 0);
+}
+// Failures for calls whose zero would be success: GDI_ERROR, E_NOTIMPL,
+// DMLERR_SYS_ERROR, MMSYSERR_NOTSUPPORTED, MMIOERR_CHUNKNOTFOUND and -1.
+void m_gdi_error(X86 *c) {
+    set_eax(c, 0xffffffffu);
+}
+void m_e_notimpl(X86 *c) {
+    set_eax(c, 0x80004001u);
+}
+void m_dde_refused(X86 *c) {
+    set_eax(c, 0x400fu);
+}
+void m_mm_not_supported(X86 *c) {
+    set_eax(c, 8);
+}
+void m_mmio_chunk_not_found(X86 *c) {
+    set_eax(c, 265);
+}
+void m_minus_one(X86 *c) {
+    set_eax(c, 0xffffffffu);
 }
 void m_mixerNoDriver(X86 *c) {
     set_eax(c, 6); // MMSYSERR_NODRIVER
@@ -2251,6 +2487,10 @@ static void avi_no_sample(X86 *c) {
     set_eax(c, 0xffffffffu);
 }
 
+// joyGetNumDevs: no joystick driver slots.
+void m_joy_none(X86 *c) {
+    set_eax(c, 0);
+}
 const ImportShim g_misc_shims[] = {
     // ADVAPI32
     {"ADVAPI32.dll", "GetUserNameA", 2, a_GetUserNameA},
@@ -2260,6 +2500,14 @@ const ImportShim g_misc_shims[] = {
     {"ADVAPI32.dll", "RegCreateKeyA", 3, a_RegCreateKeyA},
     {"ADVAPI32.dll", "RegCloseKey", 1, a_RegCloseKey},
     {"ADVAPI32.dll", "RegQueryValueExA", 6, a_RegQueryValueExA},
+    {"SHLWAPI.dll", "SHGetValueA", 6, s_SHGetValueA},
+    {"SHLWAPI.dll", "SHSetValueA", 6, s_SHSetValueA},
+    {"SHLWAPI.dll", "PathFileExistsA", 1, s_PathFileExistsA},
+    {"SHLWAPI.dll", "PathRemoveArgsA", 1, s_PathRemoveArgsA},
+    {"SHLWAPI.dll", "PathRemoveFileSpecA", 1, s_PathRemoveFileSpecA},
+    {"SHLWAPI.dll", "PathUnquoteSpacesA", 1, s_PathUnquoteSpacesA},
+    {"SHLWAPI.dll", "PathRemoveExtensionA", 1, s_PathRemoveExtensionA},
+    {"KERNEL32.dll", "GetProcessVersion", 1, k_GetProcessVersion},
     {"ADVAPI32.dll", "RegSetValueExA", 6, a_RegSetValueExA},
     {"ADVAPI32.dll", "RegOpenKeyExW", 5, a_RegOpenKeyExW},
     {"ADVAPI32.dll", "RegCreateKeyExW", 9, a_RegCreateKeyExW},
@@ -2267,6 +2515,9 @@ const ImportShim g_misc_shims[] = {
     {"ADVAPI32.dll", "RegSetValueExW", 6, a_RegSetValueExW},
     {"ADVAPI32.dll", "RegEnumKeyExW", 8, a_RegEnumKeyExW},
     {"ADVAPI32.dll", "RegEnumValueW", 8, a_RegEnumValueW},
+    {"ADVAPI32.dll", "RegEnumKeyA", 4, a_RegEnumKeyA},
+    {"ADVAPI32.dll", "RegEnumKeyExA", 8, a_RegEnumKeyExA},
+    {"ADVAPI32.dll", "RegEnumValueA", 8, a_RegEnumValueA},
     {"ADVAPI32.dll", "RegQueryInfoKeyW", 12, a_RegQueryInfoKeyW},
     {"ADVAPI32.dll", "RegDeleteKeyW", 2, a_RegDeleteKeyW},
     {"ADVAPI32.dll", "RegDeleteValueW", 2, a_RegDeleteValueW},
@@ -2279,7 +2530,6 @@ const ImportShim g_misc_shims[] = {
     {"ADVAPI32.dll", "RegReplaceKeyW", 4, a_RegDenied},
     // GDI32
     {"GDI32.dll", "GetStockObject", 1, g_GetStockObject},
-    {"GDI32.dll", "GetSystemPaletteEntries", 4, g_GetSystemPaletteEntries},
     // SHELL32
     {"SHELL32.dll", "ShellExecuteA", 6, s_ShellExecuteA},
     {"SHELL32.dll", "SHGetSpecialFolderPathA", 4, s_SHGetSpecialFolderPathA},
@@ -2369,6 +2619,87 @@ const ImportShim g_misc_shims[] = {
     {"WINMM.dll", "auxGetDevCapsA", 3, nullptr},
     {"WINMM.dll", "auxGetVolume", 2, nullptr},
     {"WINMM.dll", "auxSetVolume", 2, nullptr},
+    // Text: ANSI_CHARSET (0) and no special language processing (0).
+    {"GDI32.dll", "GetTextCharset", 1, nullptr},
+    {"GDI32.dll", "GetFontLanguageInfo", 1, nullptr},
+    // The rest of what Director's Xtras import. Security descriptors, DDE,
+    // carets, printers, metafiles, OLE drag and drop and the Windows 9x
+    // 16-bit thunks (KERNEL32 ordinals 35-37) are not modelled. Where zero
+    // would read as success, the entry answers the call's own failure.
+    {"ADVAPI32.dll", "AccessCheck", 8, nullptr},
+    {"ADVAPI32.dll", "AddAccessAllowedAce", 4, nullptr},
+    {"ADVAPI32.dll", "AllocateAndInitializeSid", 11, nullptr},
+    {"ADVAPI32.dll", "FreeSid", 1, nullptr},
+    {"ADVAPI32.dll", "GetLengthSid", 1, nullptr},
+    {"ADVAPI32.dll", "ImpersonateSelf", 1, nullptr},
+    {"ADVAPI32.dll", "InitializeAcl", 3, nullptr},
+    {"ADVAPI32.dll", "InitializeSecurityDescriptor", 2, nullptr},
+    {"ADVAPI32.dll", "IsValidSecurityDescriptor", 1, nullptr},
+    {"ADVAPI32.dll", "OpenThreadToken", 4, nullptr},
+    {"ADVAPI32.dll", "RevertToSelf", 0, nullptr},
+    {"ADVAPI32.dll", "SetSecurityDescriptorDacl", 4, nullptr},
+    {"ADVAPI32.dll", "SetSecurityDescriptorGroup", 3, nullptr},
+    {"ADVAPI32.dll", "SetSecurityDescriptorOwner", 3, nullptr},
+    {"GDI32.dll", "CloseMetaFile", 1, nullptr},
+    {"GDI32.dll", "CopyMetaFileA", 2, nullptr},
+    {"GDI32.dll", "CreateMetaFileA", 1, nullptr},
+    {"GDI32.dll", "DeleteMetaFile", 1, nullptr},
+    {"GDI32.dll", "EnumMetaFile", 4, nullptr},
+    {"GDI32.dll", "GetMetaFileBitsEx", 3, nullptr},
+    {"GDI32.dll", "PlayMetaFile", 2, nullptr},
+    {"GDI32.dll", "PlayMetaFileRecord", 4, nullptr},
+    {"GDI32.dll", "SetMetaFileBitsEx", 2, nullptr},
+    {"GDI32.dll", "CreateScalableFontResourceA", 4, nullptr},
+    {"GDI32.dll", "GetOutlineTextMetricsA", 3, nullptr},
+    {"GDI32.dll", "GetGlyphOutlineA", 7, m_gdi_error},
+    {"GDI32.dll", "GetGlyphOutlineW", 7, m_gdi_error},
+    {"KERNEL32.dll", "DosDateTimeToFileTime", 3, nullptr},
+    {"KERNEL32.dll", "GetPrivateProfileSectionA", 4, nullptr},
+    {"KERNEL32.dll", "WritePrivateProfileSectionA", 3, nullptr},
+    {"KERNEL32.dll", "WriteProfileStringA", 3, nullptr},
+    {"KERNEL32.dll", "GetThreadSelectorEntry", 3, nullptr},
+    {"KERNEL32.dll", "MoveFileExA", 3, nullptr},
+    {"KERNEL32.dll", "OpenMutexA", 3, nullptr},
+    {"KERNEL32.dll", "ReadProcessMemory", 5, nullptr},
+    {"KERNEL32.dll", "ord35", 1, nullptr},
+    {"KERNEL32.dll", "ord36", 1, nullptr},
+    {"KERNEL32.dll", "ord37", 2, nullptr},
+    {"SHELL32.dll", "FindExecutableA", 3, nullptr},
+    {"USER32.dll", "CheckDlgButton", 3, nullptr},
+    {"USER32.dll", "CheckRadioButton", 4, nullptr},
+    {"USER32.dll", "CreateCaret", 4, nullptr},
+    {"USER32.dll", "DestroyCaret", 0, nullptr},
+    {"USER32.dll", "SetCaretPos", 2, nullptr},
+    {"USER32.dll", "GetCaretBlinkTime", 0, nullptr},
+    {"USER32.dll", "ScrollDC", 7, nullptr},
+    {"USER32.dll", "DdeInitializeA", 4, m_dde_refused},
+    {"USER32.dll", "DdeUninitialize", 1, nullptr},
+    {"USER32.dll", "DdeConnect", 4, nullptr},
+    {"USER32.dll", "DdeDisconnect", 1, nullptr},
+    {"USER32.dll", "DdeClientTransaction", 8, nullptr},
+    {"USER32.dll", "DdeCreateStringHandleA", 3, nullptr},
+    {"USER32.dll", "DdeFreeStringHandle", 2, nullptr},
+    {"USER32.dll", "DdeQueryConvInfo", 3, nullptr},
+    {"WINMM.dll", "midiOutGetVolume", 2, m_mm_not_supported},
+    {"WINMM.dll", "midiOutSetVolume", 2, m_mm_not_supported},
+    {"WINMM.dll", "mmioDescend", 4, m_mmio_chunk_not_found},
+    {"WINMM.dll", "mmioAscend", 3, m_mmio_chunk_not_found},
+    {"WINSPOOL.DRV", "DeviceCapabilitiesA", 5, m_minus_one},
+    {"WINSPOOL.DRV", "EnumJobsA", 8, nullptr},
+    {"WINSPOOL.DRV", "GetPrinterA", 5, nullptr},
+    {"WINSPOOL.DRV", "SetPrinterA", 4, nullptr},
+    {"comdlg32.dll", "PageSetupDlgA", 1, nullptr},
+    {"ole32.dll", "CoGetMalloc", 2, m_e_notimpl},
+    {"ole32.dll", "CoLockObjectExternal", 3, m_e_notimpl},
+    {"ole32.dll", "CoRegisterClassObject", 5, m_e_notimpl},
+    {"ole32.dll", "CoRevokeClassObject", 1, m_e_notimpl},
+    {"ole32.dll", "DoDragDrop", 4, m_e_notimpl},
+    {"ole32.dll", "OleGetClipboard", 1, m_e_notimpl},
+    {"ole32.dll", "OleSetClipboard", 1, m_e_notimpl},
+    {"ole32.dll", "RegisterDragDrop", 2, m_e_notimpl},
+    {"ole32.dll", "RevokeDragDrop", 1, m_e_notimpl},
+    {"ole32.dll", "ReleaseStgMedium", 1, nullptr},
+    {"ole32.dll", "StringFromGUID2", 3, nullptr},
     // DirectX and third-party DLLs are owned by later tasks; these entries only
     // record the callee's pop count so an early call cannot unbalance the stack.
     // Direct3D 9, D3DX 9 and DirectInput 8: a shader-era game's graphics and
@@ -2393,6 +2724,36 @@ const ImportShim g_misc_shims[] = {
     {"DINPUT8.dll", "DirectInput8Create", 5, nullptr},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
     {"DSOUND.dll", "ord6", 3, nullptr}, // DirectSoundCaptureCreate
+    {"USER32.dll", "keybd_event", 4, m_keybd_event},
+    // DPLAYX by ordinal (1 DirectPlayCreate, 2 DirectPlayEnumerateA) and by name.
+    {"DPLAYX.dll", "ord1", 3, m_DirectPlayCreate},
+    {"DPLAYX.dll", "DirectPlayCreate", 3, m_DirectPlayCreate},
+    {"DPLAYX.dll", "ord2", 2, m_DirectPlayEnumerateA},
+    {"DPLAYX.dll", "DirectPlayEnumerateA", 2, m_DirectPlayEnumerateA},
+    // 4 DirectPlayLobbyCreateA(guid, out, outer, data, size): no lobby either.
+    {"DPLAYX.dll", "ord4", 5, m_DirectPlayCreate},
+    {"DPLAYX.dll", "DirectPlayLobbyCreateA", 5, m_DirectPlayCreate},
+    {"WINMM.dll", "joyGetDevCapsA", 3, m_joy_unplugged},
+    {"WINMM.dll", "joyGetPosEx", 2, m_joy_unplugged},
+    {"WINMM.dll", "joyGetPos", 2, m_joy_unplugged},
+    {"WINMM.dll", "joyGetNumDevs", 0, m_joy_none},
+    {"WINMM.dll", "mciGetDeviceIDA", 1, nullptr},
+    {"KERNEL32.dll", "WinExec", 2, m_WinExec},
+    {"KERNEL32.dll", "GetExitCodeProcess", 2, m_GetExitCodeProcess},
+    // Coktel Vision's LoadServ.dll, the network client its educational titles
+    // ship, here with no network. Init reports failure and DLL_NEW makes no
+    // client, so the game keeps its Internet screens closed. Init/DLL_NEW/DLL_DELETE are
+    // cdecl; the CWinetCltTcp methods are thiscall.
+    {"LoadServ.dll", "InitWinet", ARGC_CDECL, nullptr},
+    {"LoadServ.dll", "InitSystem421", ARGC_CDECL, nullptr},
+    {"LoadServ.dll", "ReleaseWinet", 0, nullptr},
+    {"LoadServ.dll", "ReleaseSystem421", 0, nullptr},
+    {"LoadServ.dll", "?DLL_NEW@CWinetCltTcp@@SAPAV1@HPBDPAXH@Z", ARGC_CDECL, nullptr},
+    {"LoadServ.dll", "?DLL_DELETE@CWinetCltTcp@@SAXPAV1@@Z", ARGC_CDECL, nullptr},
+    {"LoadServ.dll", "?Send@CWinetCltTcp@@QAEJPAUSProtocolClient@@@Z", 1, nullptr},
+    {"LoadServ.dll", "?Close@CWinetCltTcp@@QAEJXZ", 0, nullptr},
+    {"LoadServ.dll", "?Connection@CWinetCltTcp@@QAEJPBDGJJ@Z", 4, nullptr},
+    {"LoadServ.dll", "?Run@CWinetCltTcp@@QAEJXZ", 0, nullptr},
     // Wave in and out: the audio task owns the behaviour; these keep the
     // stack balanced until it lands.
     {"WINMM.dll", "waveOutGetNumDevs", 0, nullptr},

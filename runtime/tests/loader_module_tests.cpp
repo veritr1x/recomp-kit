@@ -75,6 +75,28 @@ std::vector<uint8_t> image(const char *dependency, uint16_t reloc = 0x3300) {
         dword(0x460, 0x1280);
         std::memcpy(bytes.data() + 0x482, "Code", 5);
     }
+    if (!dependency) {
+        // A string table, as a Director Xtra carries its own messages: RT_STRING
+        // block 1 holds ids 0..15, and id 1 is "Xtra". Root (type 6) -> name 1
+        // -> language 0x409 -> data entry -> sixteen counted UTF-16 strings.
+        const size_t root = 0x800, rva = 0x1600;
+        dword(opt + 96 + 2 * 8, rva);
+        dword(opt + 100 + 2 * 8, 0xa0);
+        word(root + 14, 1);
+        dword(root + 16, 6);
+        dword(root + 20, 0x80000000u | 0x18);
+        word(root + 0x18 + 14, 1);
+        dword(root + 0x28, 1);
+        dword(root + 0x2c, 0x80000000u | 0x30);
+        word(root + 0x30 + 14, 1);
+        dword(root + 0x40, 0x409);
+        dword(root + 0x44, 0x48);
+        dword(root + 0x48, rva + 0x80);
+        dword(root + 0x4c, 40);
+        word(root + 0x82, 4);
+        for (int i = 0; i < 4; ++i)
+            word(root + 0x84 + 2 * i, uint16_t("Xtra"[i]));
+    }
     dword(0x500, preferred + 0x1000);
     dword(0xa00, 0x1000);
     dword(0xa04, 12);
@@ -193,6 +215,21 @@ int main() {
     CHECK(visits == (std::vector<uint32_t>{b_base | 1, a_base | 1}));
     CHECK(am->pinned && bm->pinned);
     CHECK(invoke(&c, "FreeLibrary", a_base) == 1 && am->attached && bm->attached);
+    // A DLL's resources answer for its own handle, not the executable's.
+    CHECK(guest_call(&c, imports_resolve("user32.dll", "LoadStringW"), b_base, 1, s + 64, 32) == 4);
+    CHECK(gm_wstr(s + 64) == "Xtra");
+    CHECK(guest_call(&c, imports_resolve("kernel32.dll", "FindResourceA"), b_base, 1, 6) != 0);
+    CHECK(guest_call(&c, imports_resolve("kernel32.dll", "FindResourceA"), a_base, 1, 6) == 0);
+    CHECK(guest_call(&c, imports_resolve("kernel32.dll", "FindResourceA"), b_base + 0x1000, 1, 6) ==
+          0);
+    {
+        const uint32_t found =
+            guest_call(&c, imports_resolve("kernel32.dll", "FindResourceA"), b_base, 1, 6);
+        CHECK(guest_call(&c, imports_resolve("kernel32.dll", "SizeofResource"), b_base, found) ==
+              40);
+        CHECK(guest_call(&c, imports_resolve("kernel32.dll", "LoadResource"), b_base, found) ==
+              b_base + 0x1680);
+    }
     guest_call(&c, imports_resolve("kernel32.dll", "GetModuleFileNameA"), a_base, s + 32, 256);
     CHECK(gm_str(s + 32).find("loader-module-test\\a.dll") != std::string::npos);
     os_unlink(a.c_str());

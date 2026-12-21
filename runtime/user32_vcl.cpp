@@ -462,6 +462,36 @@ void release_capture(X86 *c) {
     capture = 0;
     set_eax(c, 1);
 }
+// ChildWindowFromPoint(parent, x, y): the direct child under a point in the
+// parent's client area, hidden and disabled ones included; the parent when
+// none is, and nothing outside it.
+void child_at_point(X86 *c) {
+    uint32_t parent = arg(c, 0);
+    Window *pw = find_window(parent);
+    int32_t x = int32_t(arg(c, 1)), y = int32_t(arg(c, 2));
+    if (!pw || x < 0 || y < 0 || x >= pw->w || y >= pw->h) {
+        set_eax(c, 0);
+        return;
+    }
+    int32_t px, py;
+    client_origin(parent, &px, &py);
+    auto order = window_z_order(parent);
+    for (auto i = order.rbegin(); i != order.rend(); ++i) {
+        auto *w = find_window(*i);
+        int32_t wx, wy;
+        client_origin(*i, &wx, &wy);
+        if (w && px + x >= wx && py + y >= wy && int64_t(px) + x < int64_t(wx) + w->w &&
+            int64_t(py) + y < int64_t(wy) + w->h) {
+            set_eax(c, *i);
+            return;
+        }
+    }
+    set_eax(c, parent);
+}
+// GetDialogBaseUnits: the system font's average character, 8 x 16.
+void dialog_base_units(X86 *c) {
+    set_eax(c, 16u << 16 | 8u);
+}
 void window_at_point(X86 *c) {
     set_eax(c, mouse_window(0, int32_t(arg(c, 0)), int32_t(arg(c, 1))));
 }
@@ -625,6 +655,11 @@ void keyboard_state(X86 *c) {
     if (ok)
         memcpy(g_mem + p, g_key_state, 256);
     set_eax(c, ok);
+}
+// SetKeyboardState: games use it to clear stuck keys; the host owns the key
+// state, so the request is accepted and the next input event wins.
+void set_keyboard_state(X86 *c) {
+    set_eax(c, arg(c, 0) != 0);
 }
 void layout_list(X86 *c) {
     uint32_t n = arg(c, 0), p = arg(c, 1);
@@ -1060,6 +1095,15 @@ void register_clipboard(X86 *c) {
 void register_message(X86 *c) {
     set_eax(c, register_name(window_messages, arg(c, 0)));
 }
+void register_message_a(X86 *c) {
+    std::string name = arg(c, 0) ? gm_str(arg(c, 0)) : std::string();
+    uint32_t w = heap_alloc(uint32_t(name.size() + 1) * 2, true);
+    if (w)
+        gm_put_wstr(w, name, uint32_t(name.size() + 1));
+    set_eax(c, w ? register_name(window_messages, w) : 0);
+    if (w)
+        heap_free(w);
+}
 void open_clipboard(X86 *c) {
     bool ok = !clipboard_open;
     if (ok)
@@ -1393,6 +1437,8 @@ const ImportShim shims[] = {
     U("SetCapture", 1, set_capture),
     U("ReleaseCapture", 0, release_capture),
     U("WindowFromPoint", 2, window_at_point),
+    U("ChildWindowFromPoint", 3, child_at_point),
+    U("GetDialogBaseUnits", 0, dialog_base_units),
     U("MonitorFromWindow", 2, monitor_window),
     U("MonitorFromPoint", 3, monitor_point),
     U("MonitorFromRect", 2, monitor_rect),
@@ -1408,6 +1454,7 @@ const ImportShim shims[] = {
     U("GetCursor", 0, get_cursor),
     U("GetMessageExtraInfo", 0, zero),
     U("GetKeyboardState", 1, keyboard_state),
+    U("SetKeyboardState", 1, set_keyboard_state),
     U("GetKeyboardLayoutList", 2, layout_list),
     U("ActivateKeyboardLayout", 2, activate_layout),
     U("MsgWaitForMultipleObjects", 5, message_wait_plain),
@@ -1459,6 +1506,7 @@ const ImportShim shims[] = {
     U("SetClipboardData", 2, set_clipboard),
     U("RegisterClipboardFormatW", 1, register_clipboard),
     U("RegisterWindowMessageW", 1, register_message),
+    U("RegisterWindowMessageA", 1, register_message_a),
     U("SetWindowsHookExW", 4, set_hook),
     U("UnhookWindowsHookEx", 1, unhook),
     U("CallNextHookEx", 4, zero),
