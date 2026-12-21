@@ -153,6 +153,10 @@ void ring_feed(Wave &w) {
 }
 void pump(Wave &w) {
     if (w.ring_header) {
+        // A paused ring is silent on the host: its position stays where the
+        // pause left it until waveOutRestart plays it on from there.
+        if (w.paused)
+            return;
         w.completed = ring_played(w);
         const uint64_t end = uint64_t(w.ring_loops) * w.ring_size;
         if (w.ring_loops != 0xffffffffu && w.completed >= end) {
@@ -472,6 +476,8 @@ void pause_wave(X86 *c) {
     set_eax(c, 5);
     if (!w)
         return;
+    if (w->ring_header && !w->paused)
+        w->completed = ring_played(*w);
     collect(*w);
     host_audio_stop(w->channel);
     w->started = false;
@@ -483,6 +489,26 @@ void restart(X86 *c) {
     auto w = get(arg(c, 0));
     set_eax(c, 5);
     if (w) {
+        if (w->paused && w->ring_header && w->ring_size && gm_valid(w->ring_ptr, w->ring_size)) {
+            // The pause stopped the host's loop: start it again at the sample
+            // the ring had reached, a stream counting on from that position.
+            HostAudioPlay p{};
+            p.channel = w->channel;
+            p.pcm = g_mem + w->ring_ptr;
+            p.bytes = w->ring_size;
+            p.sample_rate = w->rate;
+            p.channels = w->channels;
+            p.bits = w->bits;
+            p.loop = 1;
+            p.volume = gain(*w);
+            p.start_offset = uint32_t(w->completed % w->ring_size);
+            host_audio_play(&p);
+            w->ring_shadow.assign(g_mem + w->ring_ptr, g_mem + w->ring_ptr + w->ring_size);
+            w->ring_streamed = host_audio_stream(w->channel) >= 0;
+            w->ring_base = uint32_t(w->completed);
+            w->ring_laps = w->completed / w->ring_size;
+            w->ring_last = p.start_offset;
+        }
         w->paused = false;
         pump(*w);
         set_eax(c, 0);
