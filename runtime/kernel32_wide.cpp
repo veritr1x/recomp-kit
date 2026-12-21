@@ -13,6 +13,7 @@
 #include <ctime>
 #include <map>
 #include <cctype>
+#include <cstdlib>
 
 namespace {
 void computer_name(X86 *c, bool wide) {
