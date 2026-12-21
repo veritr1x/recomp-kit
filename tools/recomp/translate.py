@@ -1117,6 +1117,57 @@ class Image(object):
     def is_exec(self, va):
         return any(lo <= va < hi for lo, hi, _ in self.exec_ranges)
 
+    def patched_code_words(self):
+        """Code addresses the program stores a dword into: `MOV [abs32],r32`
+        (89 /r, mod 00 r/m 101) whose address falls in an executable section.
+
+        Hand-written inner loops patch their own operands this way (Adi 5's
+        texture mappers write each scanline's destination into the disp32 of
+        the store that follows). The bytes are found by scanning, not from the
+        listing, so a match inside another instruction can name a word nothing
+        writes; reading such a word at run time still gives its original
+        value, so the only cost of a false match is a memory read."""
+        cached = self.__dict__.get("_patched_code_words")
+        if cached is not None:
+            return cached
+        found = set()
+        for lo, hi, _ in self.exec_ranges:
+            data = self.data[lo - self.base:hi - self.base]
+            at = data.find(b"\x89")
+            while 0 <= at <= len(data) - 6:
+                if data[at + 1] & 0xc7 == 0x05:
+                    target = struct.unpack_from("<I", data, at + 2)[0]
+                    if self.is_exec(target) and self.is_exec(target + 3):
+                        found.add(target)
+                at = data.find(b"\x89", at + 1)
+        self._patched_code_words = found
+        return found
+
+    def live_operand_fields(self, addr):
+        """(disp_address, imm_address) of the instruction at addr whose 32-bit
+        displacement or immediate the program rewrites (patched_code_words),
+        each None when that field is fixed."""
+        words = self.patched_code_words()
+        if not words or self.md is None:
+            return None, None
+        # The longest x86 instruction is 15 bytes.
+        if not any(addr < w < addr + 15 for w in words):
+            return None, None
+        import capstone
+        decoder = self.__dict__.get("_live_decoder")
+        if decoder is None:
+            decoder = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+            decoder.detail = True
+            self._live_decoder = decoder
+        off = addr - self.base
+        try:
+            insn = next(decoder.disasm(bytes(self.data[off:off + 15]), addr, 1))
+        except StopIteration:
+            return None, None
+        disp = addr + insn.disp_offset if insn.disp_size == 4 else None
+        imm = addr + insn.imm_offset if insn.imm_size == 4 else None
+        return (disp if disp in words else None), (imm if imm in words else None)
+
     def msvc_func_info(self, stub, guest_handler=False):
         """VC8 x86 MOV EAX,FuncInfo / JMP imported __CxxFrameHandler3.
 
@@ -2001,6 +2052,10 @@ def seh_chain_pushed_through_reg(fn, i, zero_base=0):
         dst, src = [parse_operand(o) for o in load.ops]
     except TranslateError:
         return False
+    if src.kind == "mem" and src.size is None and dst.kind == "reg" and dst.size == 32:
+        # Ghidra lists the moffs form of the load (`MOV EAX,FS:[0x0]`, A1)
+        # without a size; the 32-bit destination gives it one.
+        src.size = 32
     return (pushed.kind == "reg" and pushed.size == 32 and dst.kind == "reg"
             and dst.size == 32 and dst.reg == pushed.reg and pushed.reg != 4
             and seh_chain_operand(src, zero_base))
@@ -4408,6 +4463,23 @@ class Translator(object):
             # information the mnemonic does not already imply.
             return self.emit_string(ins, m)
         ops = [parse_operand(o) for o in ins.ops] if ins.ops else []
+        live_fields = getattr(self.image, "live_operand_fields", None)
+        disp_word, imm_word = live_fields(ins.addr) if live_fields else (None, None)
+        if disp_word is not None or imm_word is not None:
+            # The program rewrites this instruction's displacement or
+            # immediate (Image.patched_code_words): read it from guest memory
+            # each time, as the CPU would fetch the patched bytes.
+            for k, op in enumerate(ops):
+                if op.kind == "mem" and disp_word is not None and op.addr_c is None:
+                    live = Op("mem", size=op.size, base=op.base, index=op.index, scale=op.scale,
+                              disp=0, seg=op.seg)
+                    terms = addr_expr(live) if (live.base is not None or live.index is not None
+                                                or live.seg == "FS") else None
+                    op.addr_c = ("(%s + rd32(%s))" % (terms, hexlit(disp_word)) if terms
+                                 else "rd32(%s)" % hexlit(disp_word))
+                elif op.kind == "imm" and imm_word is not None:
+                    raise TranslateError("%08x: a rewritten immediate is not modelled" % ins.addr)
+            self.stats["live_operands"] += 1
         L = []
 
         # ---------------------------------------------------------- data --
