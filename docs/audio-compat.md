@@ -91,3 +91,30 @@ frame, at a cost proportional to the position. Chained (multi-link) files are
 not modelled: one link and bitstream 0 are reported. Without FFmpeg the
 imports stay unresolved. The encoder DLLs (`vorbisenc.dll`, `vorbis.dll`,
 `ogg.dll`) are not served.
+
+## DirectSound capture
+
+By default there is no recording device: `DirectSoundCaptureCreate` and
+`DirectSoundCaptureCreate8` return `DSERR_NODRIVER` with a NULL interface,
+and `waveInGetNumDevs` returns 0, as Windows does on a machine without
+capture hardware. A game that cannot start without a capture device (one
+that formats a failed create's HRESULT as a string, for instance) opts in to
+a device that records silence:
+
+```toml
+[audio]
+capture = "silent"   # "none" (the default) or "silent"
+```
+
+The silent device is the default capture device and the default voice
+capture device; another device GUID is `DSERR_NODRIVER`. It takes
+`DSCBUFFERDESC1` and DirectX 8 `DSCBUFFERDESC` descriptors without effects,
+for 8- or 16-bit PCM, mono or stereo, up to 192 kHz, with buffers up to
+64 MiB. The capture and read positions are equal and advance on `host_millis`
+at the format's byte rate in whole blocks; a buffer started without
+`DSCBSTART_LOOPING` stops at its end. `Lock` fills the range it returns with
+silence (0, or 0x80 for 8-bit). `waveInGetNumDevs` returns 1 and
+`waveInGetDevCapsA` describes the device, but `waveInOpen` returns
+`MMSYSERR_ALLOCATED`: DirectSound is the only recording path. The host
+microphone is never opened. `IDirectSoundCaptureBuffer8`, capture effects and
+`IDirectSoundNotify` on a capture buffer are not served.

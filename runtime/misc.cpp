@@ -2392,6 +2392,8 @@ const ImportShim g_misc_shims[] = {
     {"d3dx9_26.dll", "D3DXVec3Normalize", 2, nullptr},
     {"DINPUT8.dll", "DirectInput8Create", 5, nullptr},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
+    // DirectSoundCaptureCreate and the waveIn count, caps and open are
+    // answered by dx/dsound_capture.cpp when the DirectX shims are registered.
     {"DSOUND.dll", "ord6", 3, nullptr}, // DirectSoundCaptureCreate
     // Wave in and out: the audio task owns the behaviour; these keep the
     // stack balanced until it lands.

@@ -134,6 +134,26 @@ class LoadTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "cd_tracks"):
                     game_config.load(game)
 
+    def test_audio_capture_defaults_to_none_and_accepts_silent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = Path(tmp)
+            stub = (ROOT / "games/stub/game.toml").read_text()
+            (game / "globals.toml").write_text("")
+            (game / "game.toml").write_text(stub)
+            cfg = game_config.load(game)
+            self.assertEqual(cfg["audio"]["capture"], "none")
+            self.assertIn("#define RECOMP_AUDIO_CAPTURE_SILENT 0", gen_game_config.render_header(cfg))
+            (game / "game.toml").write_text(stub + '\n[audio]\ncapture = "silent"\n')
+            cfg = game_config.load(game)
+            self.assertEqual(cfg["audio"]["capture"], "silent")
+            self.assertIn("#define RECOMP_AUDIO_CAPTURE_SILENT 1", gen_game_config.render_header(cfg))
+            for bad in ('[audio]\ncapture = "mic"\n', '[audio]\ncapture = true\n',
+                        '[audio]\nmicrophone = "silent"\n'):
+                with self.subTest(bad=bad):
+                    (game / "game.toml").write_text(stub + '\n' + bad)
+                    with self.assertRaisesRegex(ValueError, r"\[audio\]"):
+                        game_config.load(game)
+
     def test_windows_version_defaults_and_optional_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             game = Path(tmp)
