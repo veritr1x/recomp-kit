@@ -113,7 +113,8 @@ D9Backend *backend() {
 }
 
 enum class Op : uint8_t {
-    Publish, // nothing to encode: lets the render thread publish query results
+    Publish, // nothing to encode: lets the render thread publish query results;
+             // b = 1 also flushes query a's commands (D3DGETDATA_FLUSH)
     ShaderCreated,
     Draw,
     Clear,
@@ -498,6 +499,10 @@ class RenderThread {
             const uint8_t *base = b.bytes.data();
             switch (cmd.op) {
             case Op::Publish:
+                if (cmd.b) {
+                    uint32_t unused = 0;
+                    r_->query_result(cmd.a, &unused, true);
+                }
                 break;
             case Op::ShaderCreated:
                 r_->shader_created(cmd.shader_key, *cmd.program);
@@ -594,7 +599,7 @@ class RenderThread {
         std::lock_guard<std::mutex> lock(qm_);
         return ++issued_[id];
     }
-    int query_peek(uint32_t id, uint32_t *count) {
+    int query_peek(uint32_t id, uint32_t *count, bool flush) {
         {
             std::lock_guard<std::mutex> lock(qm_);
             auto i = issued_.find(id);
@@ -609,10 +614,20 @@ class RenderThread {
         // Not ready: make sure the END is on its way rather than waiting for
         // the game's next draws to fill a batch.
         if (threaded_) {
-            if (filling_->commands.empty())
+            if (flush) {
+                Command c{Op::Publish};
+                c.a = id;
+                c.b = 1;
+                filling_->commands.push_back(c);
+            } else if (filling_->commands.empty()) {
                 filling_->commands.push_back(Command{Op::Publish});
+            }
             hand_over();
         } else {
+            if (flush) {
+                uint32_t unused = 0;
+                r_->query_result(id, &unused, true);
+            }
             publish_queries();
         }
         return 0;
@@ -628,7 +643,7 @@ class RenderThread {
     void publish_queries() {
         for (auto it = ending_.begin(); it != ending_.end();) {
             uint32_t count = 0;
-            const int r = r_->query_result(it->first, &count);
+            const int r = r_->query_result(it->first, &count, false);
             if (r == 0) {
                 ++it;
                 continue;
@@ -912,15 +927,20 @@ void host_d9_query_end(uint32_t id) {
         t->submitted();
     }
 }
-int host_d9_query_result(uint32_t id, uint32_t *count) {
+int host_d9_query_result(uint32_t id, uint32_t *count, uint32_t flags) {
     RenderThread *t = render_thread();
     if (!t || !count)
         return -1;
+    const bool flush = (flags & 1u) != 0; // D3DGETDATA_FLUSH
     // Only the browser pays a main-thread round trip for this; elsewhere the
     // answer stays exact and in step, as it always was.
     if (!t->pumped())
-        return t->sync([&] { return backend()->query_result(id, count); });
-    return t->query_peek(id, count);
+        return t->sync([&] { return backend()->query_result(id, count, flush); });
+    return t->query_peek(id, count, flush);
+}
+uint64_t host_d9_command_buffers_for_test() {
+    RenderThread *t = render_thread();
+    return t ? t->sync([] { return backend()->committed_for_test(); }) : 0;
 }
 void host_d9_query_drop(uint32_t id) {
     if (RenderThread *t = render_thread())

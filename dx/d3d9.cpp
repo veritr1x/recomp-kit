@@ -3181,7 +3181,8 @@ void Query_GetData(X86 *c) {
         auto it = query_state().find(q->id);
         if (it != query_state().end()) {
             uint32_t count = 0;
-            int r = it->second == 2 ? host_d9_query_result(q->id, &count) : 0;
+            // dwGetDataFlags: D3DGETDATA_FLUSH asks for the commands to be sent.
+            int r = it->second == 2 ? host_d9_query_result(q->id, &count, arg(c, 3)) : 0;
             if (r == 0) {
                 com_ret(c, S_FALSE9); // not yet
                 return;

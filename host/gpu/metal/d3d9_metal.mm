@@ -1035,7 +1035,7 @@ class Renderer final : public D9Backend {
         query_ = 0;
         queries_[id].ended = true;
     }
-    int query_result(uint32_t id, uint32_t *count) override {
+    int query_result(uint32_t id, uint32_t *count, bool flush_open) override {
         auto it = queries_.find(id);
         if (it == queries_.end() || !it->second.ended)
             return -1;
@@ -1044,8 +1044,20 @@ class Renderer final : public D9Backend {
             *count = 1;
             return 1;
         }
-        if (!fold(q))
+        if (!fold(q)) {
+            // D3DGETDATA_FLUSH, as on Windows: a query still recorded in the
+            // open command buffer is committed so it can complete. A renderer
+            // may spin on GetData(FLUSH) before it ever presents, and nothing
+            // else would commit it. A poll without the flag only looks, so it
+            // never splits a frame.
+            if (flush_open && cmd_)
+                for (const auto &s : q.slots)
+                    if (s.serial == serial_) {
+                        flush();
+                        break;
+                    }
             return 0; // its frame has not finished on the GPU
+        }
         *count = (uint32_t)std::min<uint64_t>(q.counted, 0xffffffffu);
         return 1;
     }
@@ -1067,6 +1079,9 @@ class Renderer final : public D9Backend {
             query_end(id);
         queries_.erase(id);
     }
+    uint64_t committed_for_test() const override {
+        return committed_;
+    }
     void count_query() {
         if (!query_ || pass_slot_ >= 0)
             return;
@@ -1084,11 +1099,15 @@ class Renderer final : public D9Backend {
     id<MTLBuffer> vis_buffer() {
         if (vis_)
             return vis_;
-        if (!vis_pool_.empty() && vis_pool_.front().second <= completed_.load())
+        // One reading of the GPU's progress: the completion handler advances it
+        // on another thread, and a buffer recycled below must be one whose
+        // queries were folded above.
+        const uint64_t done = completed_.load();
+        if (!vis_pool_.empty() && vis_pool_.front().second <= done)
             for (auto &[id, q] : queries_)
                 fold(q);
         for (size_t i = 0; i < vis_pool_.size(); ++i) {
-            if (vis_pool_[i].second <= completed_.load()) {
+            if (vis_pool_[i].second <= done) {
                 vis_ = vis_pool_[i].first;
                 vis_pool_.erase(vis_pool_.begin() + i);
                 break;
@@ -1699,6 +1718,7 @@ class Renderer final : public D9Backend {
             vis_ = nil;
         }
         [cmd_ commit];
+        ++committed_;
         last_ = cmd_;
         cmd_ = nil;
         in_flight_ = true;
@@ -2439,6 +2459,7 @@ class Renderer final : public D9Backend {
     id<MTLCommandBuffer> cmd_ = nil, last_ = nil;
     uint64_t serial_ = 0;
     std::atomic<uint64_t> completed_{0};
+    uint64_t committed_ = 0; // flush()es, for tests
     std::atomic<uint64_t> gpu_us_{0}; // GPU time of finished command buffers since the last report
     double gpu_wait_s_ = 0;           // time the game thread spent waiting for the GPU
     uint64_t report_cpu_ns_ = 0, report_instructions_ = 0;

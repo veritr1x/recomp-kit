@@ -147,10 +147,13 @@ int host_d9_read_presented(uint8_t *rgb, uint32_t cap, uint32_t *w, uint32_t *h)
 
 // Occlusion queries: the draws between begin and end count the samples that
 // pass. result() is 1 with the count once the GPU has run them, 0 while it
-// has not, -1 for a query it never saw.
+// has not, -1 for a query it never saw. `flags` is GetData's dwGetDataFlags:
+// D3DGETDATA_FLUSH (1) commits the commands recorded so far when the query is
+// still among them, so a poll loop can finish without a present; without it a
+// poll only looks, and never splits the frame.
 void host_d9_query_begin(uint32_t id);
 void host_d9_query_end(uint32_t id);
-int host_d9_query_result(uint32_t id, uint32_t *count);
+int host_d9_query_result(uint32_t id, uint32_t *count, uint32_t flags);
 void host_d9_query_drop(uint32_t id);
 
 // Diagnostics: log every draw of the next frame and dump its textures, with
