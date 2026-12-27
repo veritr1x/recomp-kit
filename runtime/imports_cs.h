@@ -1,4 +1,5 @@
 // imports_cs.h - the import command stream (on by default; RECOMP_CS=0 turns it off).
+// Each side spins briefly before it sleeps on the other (RECOMP_CS_SPIN_US, default 50).
 //
 // A shim marked deferrable (imports_cs_register) is not run by the guest thread that calls it:
 // its arguments, and the memory one pointer argument names, are copied into a queue, the call

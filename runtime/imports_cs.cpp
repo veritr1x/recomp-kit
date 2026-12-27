@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -71,6 +72,42 @@ bool enabled_by_env() {
     return on;
 }
 
+// How long the worker spins for more work before it sleeps, and a drain spins for the worker
+// before it sleeps: about what one sleep and wake-up costs (tens of microseconds), so a gap
+// shorter than that never pays for one on either side, and a longer one costs at most about
+// twice the ideal. Timed, not counted, so it does not shrink on a faster core.
+// RECOMP_CS_SPIN_US=<n> sets it for a run (0: sleep at once).
+uint64_t spin_ns() {
+    static const uint64_t ns = [] {
+        const char *e = recomp_env("CS_SPIN_US");
+        return (e && *e ? strtoull(e, nullptr, 10) : 50ull) * 1000ull;
+    }();
+    return ns;
+}
+
+inline void cpu_relax() {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+
+// Spins until done() or spin_ns() has passed; true when done.
+template <typename Done> bool spin_until(Done done) {
+    const uint64_t limit = spin_ns();
+    if (!limit)
+        return done();
+    const uint64_t until = os_monotonic_ns() + limit;
+    for (uint32_t spin = 1;; ++spin) {
+        if (done())
+            return true;
+        cpu_relax();
+        if ((spin & 63) == 0 && os_monotonic_ns() >= until)
+            return done();
+    }
+}
+
 void run_entry(const Header &h, const uint8_t *copy) {
     // The frame: a return address the shim never uses, the arguments, the copy.
     wr32(g_scratch, 0);
@@ -100,9 +137,8 @@ void worker_main() {
                 std::lock_guard<std::mutex> lock(g_m);
                 g_idle_cv.notify_all();
             }
-            // A short spin first: a frame's calls come in bursts.
-            for (int spin = 0; spin < 4000 && head == tail; ++spin)
-                tail = g_tail.load(std::memory_order_acquire);
+            // A spin first: a frame's calls come in bursts.
+            spin_until([&] { return (tail = g_tail.load(std::memory_order_acquire)) != head; });
             if (head == tail) {
                 std::unique_lock<std::mutex> lock(g_m);
                 g_sleeping.store(true, std::memory_order_seq_cst);
@@ -233,10 +269,7 @@ bool imports_cs_drain() {
     const uint64_t tail = g_tail.load(std::memory_order_acquire);
     const bool waited = g_head.load(std::memory_order_acquire) != tail;
     if (waited) {
-        for (int spin = 0; spin < 2000; ++spin)
-            if (g_head.load(std::memory_order_acquire) == tail)
-                break;
-        if (g_head.load(std::memory_order_acquire) != tail) {
+        if (!spin_until([&] { return g_head.load(std::memory_order_acquire) == tail; })) {
             g_draining.fetch_add(1, std::memory_order_seq_cst);
             std::unique_lock<std::mutex> lock(g_m);
             g_cv.notify_one();
