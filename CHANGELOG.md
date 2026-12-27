@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Headless host: the idle waiter waits out the scheduler's slice (at most
+  50 ms) after pumping the offline mix. It returned at once, so every guest
+  Sleep spun and an idle program held a full core.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh

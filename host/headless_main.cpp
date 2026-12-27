@@ -33,6 +33,9 @@
 //   RECOMP_EXE=PATH         image to load (default the loader's)
 //   RECOMP_NO_ACTIVATE=1    do not synthesise activation (diagnostics)
 //   RECOMP_LOG, RECOMP_IMPORT_STATS  as documented in runtime/README.md
+#include <chrono>
+#include <thread>
+
 #include "audio.h"
 #include "audio_capture.h"
 #include "../platform/os.h"
@@ -464,13 +467,23 @@ void audio_pump() {
 // nothing rendered while it waited, the cursor would wait for the guest and
 // the guest would wait for the cursor, which is a hang the video player finds
 // within six frames.
+//
+// It also has to wait out the slice it is given (at most 50 ms; zero while the
+// guest is waiting for the baton). The scheduler hands its whole idle slice to
+// this waiter and goes back to the guest right after it, so a waiter that
+// returns at once turns every guest Sleep into a spin: a program that sleeps a
+// few milliseconds between frames holds a full core. The windowed hosts wait
+// in their event loop for the same slice.
 int audio_idle_wait(double seconds) {
-    (void)seconds;
-    if (!g_audio_offline)
-        return 0;
-    uint64_t before = g_audio_frames_rendered;
-    audio_pump();
-    return g_audio_frames_rendered != before ? 1 : 0;
+    int rendered = 0;
+    if (g_audio_offline) {
+        uint64_t before = g_audio_frames_rendered;
+        audio_pump();
+        rendered = g_audio_frames_rendered != before ? 1 : 0;
+    }
+    if (seconds > 0)
+        std::this_thread::sleep_for(std::chrono::duration<double>(seconds < 0.05 ? seconds : 0.05));
+    return rendered;
 }
 
 void audio_offline_end() {
