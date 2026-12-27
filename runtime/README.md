@@ -257,6 +257,7 @@ paths resolve against the guest current directory, which starts at
 | `RECOMP_FREE_RUN=<hex>[,<hex>...]` | run these functions free instead of the game's list, to try one without editing `game.toml` |
 | `RECOMP_FREE_RUN_STATS=1` | every 5 s, log how long threads back from free run waited for the baton, and the imports and hooked functions that took it from a free thread |
 | `RECOMP_SCHED=parallel` | TEST ONLY: every guest thread but the main one runs free for its whole body |
+| `RECOMP_BLOCKING_WAIT_ENTRY=1` | a `WaitForSingleObject` / `WaitForMultipleObjects(Ex)` that is about to block skips the scheduling checkpoint at its entry, so the thread is parked as a waiter before it gives up the baton; waits that return at once keep it (`win32.h` `sched_set_blocking_wait_entry`) |
 | `RECOMP_CRITSEC_SPIN=0` | TEST ONLY: a contended critical section blocks at once instead of spinning up to 100 us while a thread runs free |
 
 ## Tests

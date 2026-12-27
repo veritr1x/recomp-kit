@@ -169,6 +169,12 @@ uint32_t loader_stack_reserve();
 // Import checkpoints retain a short time slice; translated back edges use
 // recomp_backedge_poll for immediate, budgeted handoffs.
 void sched_checkpoint();
+// A kernel32 wait (WaitForSingleObject, WaitForMultipleObjects(Ex)) that is about to block
+// skips the scheduling checkpoint at its entry, so the thread cannot be preempted before it
+// is registered as a waiter (kernel32.cpp sched_wait_entry_checkpoint). Off by default;
+// RECOMP_BLOCKING_WAIT_ENTRY=1 turns it on at start, and a host or a test may switch it.
+void sched_set_blocking_wait_entry(bool on);
+bool sched_blocking_wait_entry();
 // True when this thread is the one the scheduler is currently letting run,
 // which is the only state in which the dispatch tables may be changed.
 //
@@ -305,6 +311,9 @@ void sched_nest_leave();
 // Compiled ONLY into a test binary: it resets a safety latch, and a latch that
 // production code can reset is not one. A real run enters the guest once.
 void sched_forget_guest_entry();
+// True while the guest thread with this handle is parked in a Wait* on objects. A test
+// polls it to know a waiter has registered before it signals.
+bool sched_thread_waiting_for_test(uint32_t thread_handle);
 #endif
 // The scheduler's own mutex, taken for a registry mutation only. Nothing may
 // call a mod callback or run guest code while holding it.

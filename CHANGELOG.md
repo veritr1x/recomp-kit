@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Win32 waits: `SetEvent`, `ReleaseSemaphore`, `ReleaseMutex`, the runtime's
+  own event signal and a host-thread signal satisfy the threads already parked
+  on the object inside the call, as Windows does. A `ResetEvent`, or a
+  zero-timeout wait by the releaser, right after the call no longer takes the
+  object back before a waiter runs; a manual-reset event set and reset in one
+  slice used to leave its waiter blocked for good.
+- Scheduler: `RECOMP_BLOCKING_WAIT_ENTRY=1` (or `sched_set_blocking_wait_entry`)
+  moves the scheduling checkpoint of the kernel32 wait imports into the wait,
+  which runs it only when it will not block. A thread that sets an event and
+  then waits on another can no longer be preempted between the two, before it
+  is registered as a waiter, so the thread it woke cannot set and reset the
+  second event behind its back. Polling waits still yield. Off by default.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh

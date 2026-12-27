@@ -52,6 +52,22 @@ bool atomic_import(const std::string &key) {
     return key == "user32.dll!CreateWindowExA" || key == "user32.dll!CreateWindowExW";
 }
 
+// The kit's own kernel32 wait shims, as imports_init registered them. With
+// sched_blocking_wait_entry() on they run their entry checkpoint themselves, and only when
+// the wait will not block (kernel32.cpp sched_wait_entry_checkpoint): a wait that blocks
+// hands the baton on anyway, and a checkpoint in front of it could hand it on while the
+// thread is still outside the wait, so an event set and reset meanwhile never reaches it.
+// Off (the default), the dispatcher runs the checkpoint as for any import. Matched by shim,
+// not by name: a shim a game or mod registers in their place gets the ordinary checkpoint.
+const char *const OWN_WAIT_SHIM_KEYS[] = {"kernel32.dll!WaitForSingleObject",
+                                          "kernel32.dll!WaitForMultipleObjects",
+                                          "kernel32.dll!WaitForMultipleObjectsEx"};
+void (*g_own_wait_shims[3])(X86 *) = {nullptr, nullptr, nullptr};
+bool own_wait_shim(void (*fn)(X86 *)) {
+    return fn &&
+           (fn == g_own_wait_shims[0] || fn == g_own_wait_shims[1] || fn == g_own_wait_shims[2]);
+}
+
 // Deliberately leaked: an atexit hook (RECOMP_IMPORT_STATS) reads these after
 // static destructors would otherwise have run.
 std::vector<Tramp> &tramps() {
@@ -181,8 +197,8 @@ void leaf_slot_update(uint32_t idx) {
     if (idx >= TRAMP_MAX || idx >= tramps().size())
         return;
     const Tramp &t = tramps()[idx];
-    const bool leaf =
-        t.fn && t.argc != ARGC_UNKNOWN && !t.serial && !t.atomic && leaf_names().count(t.name) != 0;
+    const bool leaf = t.fn && t.argc != ARGC_UNKNOWN && !t.serial && !t.atomic &&
+                      !own_wait_shim(t.fn) && leaf_names().count(t.name) != 0;
     g_leaf_slots[idx].argc = t.argc;
     g_leaf_slots[idx].fn = leaf ? t.fn : nullptr;
 }
@@ -796,7 +812,9 @@ static bool imports_dispatch_holding(X86 *c, uint32_t target) {
     // (memory.cpp caches it at first use and it never changes), so no call is made for it
     // on each of the tens of thousands of imports a frame.
     static const bool verbose = log_level() >= 2;
-    if (idx >= table.size() || !table[idx].atomic)
+    const bool own_entry = idx < table.size() && !table[idx].atomic &&
+                           sched_blocking_wait_entry() && own_wait_shim(table[idx].fn);
+    if (idx >= table.size() || (!table[idx].atomic && !own_entry))
         sched_checkpoint();
     if (idx >= table.size()) {
         // No shim to say how many arguments to drop, but the return address
@@ -865,7 +883,10 @@ static bool imports_dispatch_holding(X86 *c, uint32_t target) {
     const uint32_t previous_import = current_import_target;
     current_import_target = target;
     if (skip) {
-        // The observer refused the call and has set the result itself.
+        // The observer refused the call and has set the result itself. A wait it answered
+        // did not block: it gets the entry checkpoint it skipped above.
+        if (own_entry)
+            sched_checkpoint();
     } else if (fn) {
         // No lock_guard: a guest exception may longjmp across fn(c) (above). A serialized
         // DLL's shims check their pointers and raise none. Under RECOMP_SCHED=parallel the
@@ -1043,6 +1064,10 @@ void imports_init() {
     done = true;
     imports_register(g_kernel32_shims, g_kernel32_shim_count);
     kernel32_wide_register();
+    for (size_t i = 0; i < 3; ++i) {
+        auto it = registry().find(OWN_WAIT_SHIM_KEYS[i]);
+        g_own_wait_shims[i] = it != registry().end() ? it->second.fn : nullptr;
+    }
     oleaut32_register();
     misc_dlls_register();
     extern void msvc_eh_register();
