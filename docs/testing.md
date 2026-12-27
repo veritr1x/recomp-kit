@@ -91,7 +91,12 @@ with saved, stale and swapped-role hints and with warming disabled.
 binding/device lifetimes, GetFunction/GetDevice, creation parameters and
 CPU instancing across streams 1-7 with dividers one and two. It also checks
 the GPU draw seam's instance metadata, all shader source generators and the
-render-scale base rule. `d3d9_gpu_tests` reads back instanced colors and screen
+render-scale base rule. The implicit swap chain is checked through its own
+vtable: GetSwapChain(0) only, references that hold the device, Present
+reaching the host, back buffer, front buffer copy, display mode, raster
+status and present parameters across Reset, and every unimplemented device
+slot with an out-pointer refusing with that pointer nulled or zeroed.
+`d3d9_gpu_tests` reads back instanced colors and screen
 derivatives on the selected GPU backend; Metal additionally checks SM3 pixel
 position/face and dividers above one. Vulkan checks clean skips for unsupported
 dividers and misc inputs. WGSL source emission has no browser execution check.

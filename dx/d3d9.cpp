@@ -405,6 +405,26 @@ void D9_GetAdapterMonitor(X86 *c) {
     set_eax(c, 1); // a non-null HMONITOR
 }
 
+// Keeps the D3DPRESENT_PARAMETERS a version 9 device was created or reset
+// with, for its swap chain's GetPresentParameters and GetDisplayMode, with
+// what the runtime fills in: the back buffer's real size, X8R8G8B8 for an
+// unknown format, one back buffer, the focus window as the device window.
+static void store_present(ComObj *dev, uint32_t present) {
+    if (dev->d3d_version == 8 || !present || !gm_valid(present, 56))
+        return;
+    for (uint32_t i = 0; i < 14; ++i)
+        dev->d9_present[i] = rd32(present + 4 * i);
+    uint32_t *p = dev->d9_present;
+    p[0] = dev->width ? dev->width : 640;
+    p[1] = dev->height ? dev->height : 480;
+    if (!p[2])
+        p[2] = 22;
+    if (!p[3])
+        p[3] = 1;
+    if (!p[7])
+        p[7] = dev->d3d_creation[2];
+}
+
 void D9_CreateDevice(X86 *c) {
     ComObj *d3d = this_d3d9(c);
     uint32_t present = arg(c, 5), out = arg(c, 6);
@@ -452,6 +472,7 @@ void D9_CreateDevice(X86 *c) {
                 dev->hwnd = arg(c, 3);
         }
     }
+    store_present(dev, present);
     uint32_t view = d9_api_view(dev, IF_D3DDEVICE9);
     if (!view) {
         com_release(dev);
@@ -483,9 +504,13 @@ static ComObj *device_depthbuffer(ComObj *dev);
 // IDirect3DDevice9
 //
 // Every slot is named and in its interface order, because a guest calls them
-// by index. A stub reports itself once and returns D3D_OK: a game that is
-// told "no" by a method it expects to work usually stops, and stopping tells
-// us less than carrying on does.
+// by index. A stub with nothing to hand back reports itself once and returns
+// D3D_OK: a game that is told "no" by a method it expects to work usually
+// stops, and stopping tells us less than carrying on does. A stub that would
+// hand something back through an out-pointer must not claim success, though:
+// the caller reads that pointer next, and an unwritten one is garbage it may
+// call through. Those report themselves once, null or zero every out-pointer
+// they name and return D3DERR_INVALIDCALL.
 // ---------------------------------------------------------------------------
 #define D9_STUB(name, argc)                                                                        \
     void Dev_##name(X86 *c) {                                                                      \
@@ -494,56 +519,86 @@ static ComObj *device_depthbuffer(ComObj *dev);
         com_ret(c, D3D_OK9);                                                                       \
     }
 
+// One out-pointer of a refused call: its argument index (`this` is 0) and the
+// bytes it names. A null or out-of-range pointer is left alone.
+struct D9Out {
+    uint32_t arg, bytes;
+};
+static void refuse9(X86 *c, const char *key, const char *name, std::initializer_list<D9Out> outs) {
+    log_once(key, "d3d9: IDirect3DDevice9::%s is not implemented; refused", name);
+    for (const D9Out &out : outs) {
+        const uint32_t p = arg(c, out.arg);
+        if (p && out.bytes && gm_valid(p, out.bytes))
+            memset(gm_ptr(p), 0, out.bytes);
+    }
+    com_ret(c, D3DERR_INVALIDCALL);
+}
+#define D9_REFUSE(name, ...)                                                                       \
+    void Dev_##name(X86 *c) {                                                                      \
+        refuse9(c, "d3d9.dev." #name, #name, {__VA_ARGS__});                                       \
+    }
+// Shader constant reads name Count registers of 16 (float, int) or 4 (BOOL)
+// bytes; the count is capped at the register file.
+static uint32_t constant_bytes(X86 *c, uint32_t unit, uint32_t limit) {
+    return std::min(arg(c, 3), limit) * unit;
+}
+
 D9_STUB(EvictManagedResources, 1)
-D9_STUB(GetDisplayMode, 3)
 D9_STUB(SetCursorProperties, 4)
 D9_STUB(SetCursorPosition, 4)
 D9_STUB(ShowCursor, 2)
-D9_STUB(CreateAdditionalSwapChain, 3)
-D9_STUB(GetSwapChain, 3)
-D9_STUB(GetRasterStatus, 3)
+// One implicit swap chain per device; there are no additional ones.
+D9_REFUSE(CreateAdditionalSwapChain, {2, 4})
 D9_STUB(SetDialogBoxMode, 2)
 D9_STUB(SetGammaRamp, 4)
-D9_STUB(GetGammaRamp, 3)
-D9_STUB(CreateVolumeTexture, 9)
+D9_REFUSE(GetGammaRamp, {2, 1536})
+D9_REFUSE(CreateVolumeTexture, {8, 4})
 D9_STUB(UpdateSurface, 5)
 D9_STUB(UpdateTexture, 3)
 D9_STUB(GetRenderTargetData, 3)
-D9_STUB(GetFrontBufferData, 3)
 D9_STUB(ColorFill, 4)
-D9_STUB(GetTransform, 3)
+D9_REFUSE(GetTransform, {2, 64})
 D9_STUB(MultiplyTransform, 3)
 D9_STUB(SetClipPlane, 3)
-D9_STUB(GetClipPlane, 3)
-D9_STUB(CreateStateBlock, 3)
+D9_REFUSE(GetClipPlane, {2, 16})
+D9_REFUSE(CreateStateBlock, {2, 4})
 D9_STUB(BeginStateBlock, 1)
-D9_STUB(EndStateBlock, 2)
+D9_REFUSE(EndStateBlock, {1, 4})
 D9_STUB(SetClipStatus, 2)
-D9_STUB(GetClipStatus, 2)
-D9_STUB(ValidateDevice, 2)
+D9_REFUSE(GetClipStatus, {1, 8})
+// (this, pNumPasses): a capability probe; whatever is bound renders in one pass.
+void Dev_ValidateDevice(X86 *c) {
+    const uint32_t out = arg(c, 1);
+    if (!this_device9(c) || !out || !gm_valid(out, 4)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    wr32(out, 1);
+    com_ret(c, D3D_OK9);
+}
 D9_STUB(SetPaletteEntries, 3)
-D9_STUB(GetPaletteEntries, 3)
+D9_REFUSE(GetPaletteEntries, {2, 1024})
 D9_STUB(SetCurrentTexturePalette, 2)
-D9_STUB(GetCurrentTexturePalette, 2)
-D9_STUB(GetScissorRect, 2)
+D9_REFUSE(GetCurrentTexturePalette, {1, 4})
+D9_REFUSE(GetScissorRect, {1, 16})
 D9_STUB(SetSoftwareVertexProcessing, 2)
 D9_STUB(GetSoftwareVertexProcessing, 1)
 D9_STUB(SetNPatchMode, 2)
 D9_STUB(GetNPatchMode, 1)
 D9_STUB(ProcessVertices, 6)
-D9_STUB(GetVertexDeclaration, 2)
-D9_STUB(GetVertexShaderConstantF, 4)
+D9_REFUSE(GetVertexDeclaration, {1, 4})
+D9_REFUSE(GetVertexShaderConstantF, {2, constant_bytes(c, 16, 256)})
 D9_STUB(SetVertexShaderConstantI, 4)
-D9_STUB(GetVertexShaderConstantI, 4)
+D9_REFUSE(GetVertexShaderConstantI, {2, constant_bytes(c, 16, 16)})
 D9_STUB(SetVertexShaderConstantB, 4)
-D9_STUB(GetVertexShaderConstantB, 4)
-D9_STUB(GetStreamSource, 5)
-D9_STUB(GetIndices, 2)
-D9_STUB(GetPixelShaderConstantF, 4)
+D9_REFUSE(GetVertexShaderConstantB, {2, constant_bytes(c, 4, 16)})
+D9_REFUSE(GetStreamSource, {2, 4}, {3, 4}, {4, 4})
+D9_REFUSE(GetIndices, {1, 4})
+D9_REFUSE(GetPixelShaderConstantF, {2, constant_bytes(c, 16, 224)})
 D9_STUB(SetPixelShaderConstantI, 4)
-D9_STUB(GetPixelShaderConstantI, 4)
+D9_REFUSE(GetPixelShaderConstantI, {2, constant_bytes(c, 16, 16)})
 D9_STUB(SetPixelShaderConstantB, 4)
-D9_STUB(GetPixelShaderConstantB, 4)
+D9_REFUSE(GetPixelShaderConstantB, {2, constant_bytes(c, 4, 16)})
 D9_STUB(DrawRectPatch, 4)
 D9_STUB(DrawTriPatch, 4)
 D9_STUB(DeletePatch, 2)
@@ -981,6 +1036,7 @@ void Dev_Reset(X86 *c) {
         pl.states_changed();
     } else
         bind_depth_stencil(dev, nullptr);
+    store_present(dev, present);
     LOGW("d3d9: Reset to %ux%u", dev->width, dev->height);
     com_ret(c, D3D_OK9);
 }
@@ -1071,11 +1127,11 @@ void Dev_Clear(X86 *c) {
                    : D3DERR_INVALIDCALL);
 }
 
-// (this, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion). The back
-// buffer goes to the host as a 32-bit frame: the first thing this module puts
-// on screen.
-void Dev_Present(X86 *c) {
-    ComObj *dev = this_device9(c);
+// The back buffer goes to the host as a 32-bit frame: the first thing this
+// module puts on screen. The device's Present and its implicit swap chain's
+// both end here; the rectangles, window override, dirty region and flags are
+// not honoured (the whole back buffer is shown in the host window).
+static uint32_t present_frame(ComObj *dev) {
     ComObj *bb = dev ? device_backbuffer(dev) : nullptr;
     if (bb && gpu_on()) {
         gpu_sync(bb);
@@ -1083,8 +1139,7 @@ void Dev_Present(X86 *c) {
         host_present(nullptr, (int)bb->width, (int)bb->height, 32, nullptr, (int)bb->pitch);
         host_d9_present(bb->id, bb->width, bb->height);
         ddraw_external_present_end();
-        com_ret(c, D3D_OK9);
-        return;
+        return D3D_OK9;
     }
     uint8_t *bbytes = resource_bytes(bb);
     if (bb && bbytes) {
@@ -1104,7 +1159,11 @@ void Dev_Present(X86 *c) {
         host_present(bbytes, (int)bb->width, (int)bb->height, 32, nullptr, (int)bb->pitch);
         ddraw_external_present_end();
     }
-    com_ret(c, D3D_OK9);
+    return D3D_OK9;
+}
+// (this, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion)
+void Dev_Present(X86 *c) {
+    com_ret(c, present_frame(this_device9(c)));
 }
 
 // ---------------------------------------------------------------------------
@@ -2029,24 +2088,35 @@ static void device_forget_buffers(ComObj *dev) {
     dev->d9_auto_depth = 0;
 }
 
-// (this, iSwapChain, iBackBuffer, Type, ppBackBuffer)
+// The one back buffer, referenced, through `out`; every index names it.
+// A refused call writes a null pointer.
+static uint32_t back_buffer_out(ComObj *dev, uint32_t out) {
+    if (!out || !gm_valid(out, 4))
+        return D3DERR_INVALIDCALL;
+    com_out_ptr(out, 0);
+    ComObj *s = dev ? device_backbuffer(dev) : nullptr;
+    if (!s)
+        return D3DERR_INVALIDCALL;
+    uint32_t view_ = d9_api_view(s, IF_D3DSURFACE9);
+    if (!view_)
+        return E_OUTOFMEMORY;
+    com_addref(s);
+    com_out_ptr(out, view_);
+    return D3D_OK9;
+}
+// (this, iSwapChain, iBackBuffer, Type, ppBackBuffer); version 8 has no
+// iSwapChain. Version 9 has the implicit swap chain only.
 void Dev_GetBackBuffer(X86 *c) {
     ComObj *dev = this_device9(c);
-    uint32_t out = arg(c, dev && dev->d3d_version == 8 ? 3 : 4);
-    ComObj *s = dev ? device_backbuffer(dev) : nullptr;
-    if (!s || !out) {
+    const bool version8 = dev && dev->d3d_version == 8;
+    const uint32_t out = arg(c, version8 ? 3 : 4);
+    if (dev && !version8 && arg(c, 1) != 0) {
+        if (out && gm_valid(out, 4))
+            com_out_ptr(out, 0);
         com_ret(c, D3DERR_INVALIDCALL);
         return;
     }
-    com_addref(s);
-    uint32_t view_ = d9_api_view(s, IF_D3DSURFACE9);
-    if (!view_) {
-        com_release(s);
-        com_ret(c, E_OUTOFMEMORY);
-        return;
-    }
-    com_out_ptr(out, view_);
-    com_ret(c, D3D_OK9);
+    com_ret(c, back_buffer_out(dev, out));
 }
 
 // The bound depth-stencil surface (the automatic one until the game sets
@@ -3324,7 +3394,231 @@ void d9_bind_shader(uint32_t device_id, bool pixel, D9ShaderBytes bytes, uint64_
     pl.label = nullptr;
 }
 
+// ---------------------------------------------------------------------------
+// IDirect3DSwapChain9: the device's implicit swap chain
+//
+// GetSwapChain(0) hands out one object per device, made on first ask. The
+// device owns one reference to it for its whole life; each reference the game
+// holds beyond that also holds the device (as Direct3D's child objects do), so
+// the chain stays valid while the game has it, through Reset as well. There
+// are no additional swap chains: CreateAdditionalSwapChain is refused.
+// ---------------------------------------------------------------------------
+static ComObj *this_chain9(X86 *c) {
+    ComObj *o = com_this_arg(c);
+    return o && o->kind == K_D3D9SWAPCHAIN ? o : nullptr;
+}
+static ComObj *chain_device(ComObj *chain) {
+    ComObj *dev = chain ? com_get(chain->dev_d3d) : nullptr;
+    return dev && dev->kind == K_D3D9DEVICE ? dev : nullptr;
+}
+static ComObj *device_swapchain(ComObj *dev) {
+    ComObj *chain = com_get(dev->d9_swapchain);
+    if (!chain) {
+        chain = com_new(K_D3D9SWAPCHAIN);
+        if (!chain)
+            return nullptr;
+        chain->dev_d3d = dev->id;
+        chain->d3d_version = dev->d3d_version;
+        dev->d9_swapchain = chain->id;
+    }
+    return chain;
+}
+static void chain_references(ComObj *chain, int32_t, int32_t after) {
+    const bool retain = after > 1; // more than the device's own reference
+    if (retain == chain->d9_chain_holds_device)
+        return;
+    ComObj *dev = chain_device(chain);
+    if (!dev) {
+        chain->d9_chain_holds_device = false;
+        return;
+    }
+    chain->d9_chain_holds_device = retain;
+    if (retain)
+        com_addref(dev);
+    else
+        com_release(dev);
+}
+// A chain torn down while it holds its device (com_destroy) lets go of it.
+static void chain_destroy(ComObj *chain) {
+    if (!chain->d9_chain_holds_device)
+        return;
+    chain->d9_chain_holds_device = false;
+    ComObj *dev = chain_device(chain);
+    if (dev && dev->d9_swapchain == chain->id)
+        dev->d9_swapchain = 0;
+    if (dev)
+        com_release(dev);
+}
+// The device is going: the chain forgets it, and the device's reference goes.
+// A chain the game still holds (only after a device over-release) answers
+// D3DERR_INVALIDCALL from then on.
+static void device_drop_swapchain(ComObj *dev) {
+    ComObj *chain = com_get(dev->d9_swapchain);
+    dev->d9_swapchain = 0;
+    if (!chain)
+        return;
+    chain->dev_d3d = 0;
+    chain->d9_chain_holds_device = false;
+    com_release(chain);
+}
+
+// D3DDISPLAYMODE of the adapter the chain presents on: the desktop's while
+// windowed, the back buffer's at the asked refresh rate in full screen.
+static void chain_mode(ComObj *dev, uint32_t *w, uint32_t *h, uint32_t *hz) {
+    const uint32_t *p = dev->d9_present;
+    *hz = 60;
+    if (p[8]) { // Windowed
+        uint32_t bpp;
+        win32_display_mode(w, h, &bpp);
+        return;
+    }
+    *w = p[0];
+    *h = p[1];
+    if (p[12])
+        *hz = p[12];
+}
+static uint32_t display_mode_out(ComObj *dev, uint32_t out) {
+    if (!dev || !out || !gm_valid(out, 16))
+        return D3DERR_INVALIDCALL;
+    uint32_t w, h, hz;
+    chain_mode(dev, &w, &h, &hz);
+    put_display_mode(out, w, h);
+    wr32(out + 8, hz);
+    return D3D_OK9;
+}
+// D3DRASTER_STATUS (InVBlank, ScanLine) from the clock: the display's lines
+// plus a twentieth for the blank, swept once a refresh. ScanLine is 0 in
+// the blank, as Direct3D reports it.
+static uint32_t raster_status_out(ComObj *dev, uint32_t out) {
+    if (!dev || !out || !gm_valid(out, 8))
+        return D3DERR_INVALIDCALL;
+    uint32_t w, h, hz;
+    chain_mode(dev, &w, &h, &hz);
+    h = std::max(h, 1u);
+    const uint64_t period = 1000000000ull / std::clamp(hz, 1u, 1000u);
+    const uint64_t lines = h + std::max(h / 20, 1u);
+    const uint64_t line = (os_monotonic_ns() % period) * lines / period;
+    const bool blank = line >= h;
+    wr32(out, blank ? 1 : 0);
+    wr32(out + 4, blank ? 0 : (uint32_t)line);
+    return D3D_OK9;
+}
+// The front buffer into an A8R8G8B8 surface of the device, opaque. The front
+// buffer is the back buffer as last presented: it is read as it stands, so a
+// frame drawn since the last Present shows up early.
+static uint32_t front_buffer_out(ComObj *dev, uint32_t dest) {
+    ComObj *dst = com_this(dest);
+    if (!dev || !dst || dst->kind != K_D3D9SURFACE || dst->rmask != 21 || dst->bpp != 32 ||
+        dst->dev_d3d != dev->id)
+        return D3DERR_INVALIDCALL;
+    ComObj *bb = device_backbuffer(dev);
+    if (!bb || bb->bpp != 32 || bb == dst)
+        return D3DERR_INVALIDCALL;
+    if (!bb->lock_count)
+        gpu_before_lock(bb);
+    if (!dst->lock_count)
+        gpu_before_lock(dst);
+    const uint8_t *from = resource_bytes(bb);
+    uint8_t *to = resource_bytes(dst);
+    if (!from || !to)
+        return D3DERR_INVALIDCALL;
+    const uint32_t w = std::min(bb->width, dst->width), h = std::min(bb->height, dst->height);
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t v;
+            memcpy(&v, from + (size_t)y * bb->pitch + 4u * x, 4);
+            v |= 0xff000000u;
+            memcpy(to + (size_t)y * dst->pitch + 4u * x, &v, 4);
+        }
+    d9_raster_invalidate(dst->id);
+    gpu_after_unlock(dst, 0, (uint32_t)dst->blob.size());
+    return D3D_OK9;
+}
+
+// (this, iSwapChain, ppSwapChain)
+void Dev_GetSwapChain(X86 *c) {
+    ComObj *dev = this_device9(c);
+    const uint32_t out = arg(c, 2);
+    if (!out || !gm_valid(out, 4)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    com_out_ptr(out, 0);
+    if (!dev || arg(c, 1) != 0) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    ComObj *chain = device_swapchain(dev);
+    const uint32_t view = chain ? com_view(chain, IF_D3DSWAPCHAIN9) : 0;
+    if (!view) {
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    com_addref(chain);
+    com_out_ptr(out, view);
+    com_ret(c, D3D_OK9);
+}
+// (this, iSwapChain, pMode)
+void Dev_GetDisplayMode(X86 *c) {
+    com_ret(c, arg(c, 1) ? D3DERR_INVALIDCALL : display_mode_out(this_device9(c), arg(c, 2)));
+}
+// (this, iSwapChain, pRasterStatus)
+void Dev_GetRasterStatus(X86 *c) {
+    com_ret(c, arg(c, 1) ? D3DERR_INVALIDCALL : raster_status_out(this_device9(c), arg(c, 2)));
+}
+// (this, iSwapChain, pDestSurface)
+void Dev_GetFrontBufferData(X86 *c) {
+    com_ret(c, arg(c, 1) ? D3DERR_INVALIDCALL : front_buffer_out(this_device9(c), arg(c, 2)));
+}
+
+// (this, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion, dwFlags)
+static void Chain_Present(X86 *c) {
+    ComObj *dev = chain_device(this_chain9(c));
+    com_ret(c, dev ? present_frame(dev) : D3DERR_INVALIDCALL);
+}
+// (this, pDestSurface)
+static void Chain_GetFrontBufferData(X86 *c) {
+    com_ret(c, front_buffer_out(chain_device(this_chain9(c)), arg(c, 1)));
+}
+// (this, iBackBuffer, Type, ppBackBuffer)
+static void Chain_GetBackBuffer(X86 *c) {
+    com_ret(c, back_buffer_out(chain_device(this_chain9(c)), arg(c, 3)));
+}
+// (this, pRasterStatus)
+static void Chain_GetRasterStatus(X86 *c) {
+    com_ret(c, raster_status_out(chain_device(this_chain9(c)), arg(c, 1)));
+}
+// (this, pMode)
+static void Chain_GetDisplayMode(X86 *c) {
+    com_ret(c, display_mode_out(chain_device(this_chain9(c)), arg(c, 1)));
+}
+// (this, pPresentationParameters)
+static void Chain_GetPresentParameters(X86 *c) {
+    ComObj *dev = chain_device(this_chain9(c));
+    const uint32_t out = arg(c, 1);
+    if (!dev || !out || !gm_valid(out, 56)) {
+        com_ret(c, D3DERR_INVALIDCALL);
+        return;
+    }
+    for (uint32_t i = 0; i < 14; ++i)
+        wr32(out + 4 * i, dev->d9_present[i]);
+    com_ret(c, D3D_OK9);
+}
+
+static const ComMethod g_swapchain9[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"Present", 6, Chain_Present},
+    {"GetFrontBufferData", 2, Chain_GetFrontBufferData},
+    {"GetBackBuffer", 4, Chain_GetBackBuffer},
+    {"GetRasterStatus", 2, Chain_GetRasterStatus},
+    {"GetDisplayMode", 2, Chain_GetDisplayMode},
+    {"GetDevice", 2, Res_GetDevice},
+    {"GetPresentParameters", 2, Chain_GetPresentParameters},
+};
 void d3d9_device_destroy(ComObj *device) {
+    device_drop_swapchain(device);
     if (device->d3d_version != 8) {
         // The bound targets, the depth binding, the automatic depth buffer and
         // the back buffer are the device's references (d3d8.cpp drops a
@@ -3805,6 +4099,15 @@ void d3d9_register() {
     com_set_destructor(K_D3D9PS, shader_destroy);
     com_set_ref_hook(K_D3D9VS, shader_references);
     com_set_ref_hook(K_D3D9PS, shader_references);
+    com_define(IF_D3DSWAPCHAIN9, "d3d9.dll", "IDirect3DSwapChain9", g_swapchain9,
+               std::size(g_swapchain9));
+    com_bind(IF_D3DSWAPCHAIN9, K_D3D9SWAPCHAIN);
+    // {794950F2-ADFC-458a-905E-10A10B0B503B}
+    static const uint8_t swapchain_iid[16] =
+        IID_BYTES(0x794950f2, 0xadfc, 0x458a, 0x90, 0x5e, 0x10, 0xa1, 0x0b, 0x0b, 0x50, 0x3b);
+    com_register_iid(IF_D3DSWAPCHAIN9, swapchain_iid);
+    com_set_ref_hook(K_D3D9SWAPCHAIN, chain_references);
+    com_set_destructor(K_D3D9SWAPCHAIN, chain_destroy);
     com_set_destructor(K_D3D9DEVICE, d3d9_device_destroy);
     for (ComKind k : {K_D3D9TEXTURE, K_D3D9SURFACE, K_D3D9VB, K_D3D9IB})
         com_set_destructor(k, d3d9_resource_destroy);

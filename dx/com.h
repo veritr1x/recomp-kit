@@ -140,6 +140,7 @@ enum ComIface : uint16_t {
     IF_D3DQUERY9,
     IF_D3DVERTEXSHADER9,
     IF_D3DPIXELSHADER9,
+    IF_D3DSWAPCHAIN9, // a Direct3D 9 device's implicit swap chain
     // DirectInput 8: the same objects as DirectInput, reached through the
     // version 8 vtables.
     IF_DINPUT8,
@@ -226,6 +227,7 @@ enum ComKind : uint16_t {
     K_D3D9QUERY,      // an occlusion or event query
     K_D3D9VS,
     K_D3D9PS,
+    K_D3D9SWAPCHAIN, // the implicit swap chain of one K_D3D9DEVICE
 };
 
 // A DirectInput joystick axis's DIPROP_RANGE, DIPROP_DEADZONE and
@@ -270,6 +272,13 @@ struct ComObj {
     uint64_t d9_shader_key = 0;
     uint32_t d9_shader_bindings = 0;
     bool d9_shader_holds_device = false;
+    // Direct3D 9 device: its implicit swap chain (an object id, 0 until asked
+    // for) and the D3DPRESENT_PARAMETERS it was created or last reset with.
+    uint32_t d9_swapchain = 0;
+    uint32_t d9_present[14] = {};
+    // Swap chain: whether it holds a reference on its device (while the game
+    // holds one on the chain).
+    bool d9_chain_holds_device = false;
     // Direct3D 9 device: its automatic depth buffer (CreateDevice/Reset with
     // EnableAutoDepthStencil), which it holds apart from the bound one.
     uint32_t d9_auto_depth = 0;

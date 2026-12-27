@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Direct3D 9: a real implicit swap chain. `GetSwapChain(0)` returns an
+  `IDirect3DSwapChain9` (Present, GetFrontBufferData, GetBackBuffer,
+  GetRasterStatus, GetDisplayMode, GetDevice, GetPresentParameters) that
+  holds its device while the game holds it and survives Reset; other
+  indices and `CreateAdditionalSwapChain` fail with a null pointer. The
+  device's GetDisplayMode, GetRasterStatus, GetFrontBufferData and
+  ValidateDevice are implemented, and its GetBackBuffer checks iSwapChain.
+  Every other unimplemented device slot with an out-pointer now logs once,
+  nulls or zeroes that pointer and returns D3DERR_INVALIDCALL instead of
+  D3D_OK, so a caller never reads an unwritten pointer.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh
