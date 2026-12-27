@@ -330,6 +330,139 @@ static void test_wait_release(X86 *c) {
 }
 
 // ---------------------------------------------------------------------------
+// The wait entry checkpoint. With sched_blocking_wait_entry on, a wait that is about to block
+// skips the scheduling checkpoint in front of it, and one that returns at once keeps it, so a
+// polling loop still yields. A busy worker that checkpoints shows whether the caller yielded.
+static std::atomic<bool> compute_stop{false};
+static bool compute_ran = false; // set by the worker, cleared by the main thread (one baton)
+static void compute(X86 *c) {
+    while (!compute_stop.load()) {
+        compute_ran = true;
+        sched_checkpoint();
+    }
+    set_eax(c, 0);
+}
+static void test_wait_entry_checkpoint(X86 *c, bool rule) {
+    sched_set_blocking_wait_entry(rule);
+    const uint32_t ready = invoke(c, "CreateEventA", {0, 1, 1, 0});
+    const uint32_t never = invoke(c, "CreateEventA", {0, 1, 0, 0});
+    static uint32_t entry = 0;
+    if (!entry)
+        entry = imports_alloc_trampoline("test", "compute", compute, 1);
+    compute_stop = false;
+    const uint32_t busy = invoke(c, "CreateThread", {0, 0, entry, 0, 0, 0});
+    CHECK(busy);
+    for (double t0 = now_s(); now_s() - t0 < 0.010;)
+        sched_checkpoint(); // the worker starts
+    const uint32_t one = heap_alloc(4, true), hostev = invoke(c, "CreateEventA", {0, 0, 0, 0});
+    struct Case {
+        const char *what;
+        std::function<uint32_t()> call;
+        uint32_t want;
+    };
+    auto arr1 = [&](uint32_t h) {
+        wr32(one, h);
+        return one;
+    };
+    const Case cases[] = {
+        {"WFSO ready 0", [&] { return invoke(c, "WaitForSingleObject", {ready, 0}); }, 0},
+        {"WFSO never 0", [&] { return invoke(c, "WaitForSingleObject", {never, 0}); }, 0x102},
+        {"WFSO ready INFINITE",
+         [&] { return invoke(c, "WaitForSingleObject", {ready, 0xffffffffu}); }, 0},
+        {"WFMO ready 0",
+         [&] { return invoke(c, "WaitForMultipleObjects", {1, arr1(ready), 0, 0}); }, 0},
+        {"WFMO never 0",
+         [&] { return invoke(c, "WaitForMultipleObjects", {1, arr1(never), 0, 0}); }, 0x102},
+        {"WFMO ready INFINITE",
+         [&] { return invoke(c, "WaitForMultipleObjects", {1, arr1(ready), 0, 0xffffffffu}); }, 0},
+        {"WFMOEx ready 0",
+         [&] { return invoke(c, "WaitForMultipleObjectsEx", {1, arr1(ready), 0, 0, 0}); }, 0},
+        {"WFMOEx never 0",
+         [&] { return invoke(c, "WaitForMultipleObjectsEx", {1, arr1(never), 0, 0, 0}); }, 0x102},
+        {"WFSO bad handle INFINITE",
+         [&] { return invoke(c, "WaitForSingleObject", {0x7777u, 0xffffffffu}); }, 0xffffffffu},
+        {"WFMO count 0 INFINITE",
+         [&] { return invoke(c, "WaitForMultipleObjects", {0, one, 0, 0xffffffffu}); },
+         0xffffffffu},
+        {"WFMO count 65 INFINITE",
+         [&] { return invoke(c, "WaitForMultipleObjects", {65, one, 0, 0xffffffffu}); },
+         0xffffffffu},
+        // A host signal is pending as the wait starts: the wait does not block, so its
+        // checkpoint runs.
+        {"WFSO host-signalled INFINITE",
+         [&] {
+             signal_from_host_thread(hostev);
+             return invoke(c, "WaitForSingleObject", {hostev, 0xffffffffu});
+         },
+         0},
+    };
+    for (const Case &k : cases) {
+        compute_ran = false;
+        for (double t0 = now_s(); now_s() - t0 < 0.003;) {
+        } // past the 1 ms slice, no checkpoint
+        const uint32_t got = k.call();
+        if (got != k.want || !compute_ran)
+            std::fprintf(stderr, "polling wait (rule %d) %s: got %08x, yielded %d\n", int(rule),
+                         k.what, got, int(compute_ran));
+        CHECK(got == k.want);
+        CHECK(compute_ran);
+    }
+    // A thread that loops on Wait(host event, INFINITE) with a signal pending every time still
+    // ends its slice: a block that comes straight back without handing over does not restart
+    // the slice.
+    compute_ran = false;
+    for (double t0 = now_s(); now_s() - t0 < 0.030;) {
+        signal_from_host_thread(hostev);
+        invoke(c, "WaitForSingleObject", {hostev, 0xffffffffu});
+    }
+    if (!compute_ran)
+        std::fprintf(stderr, "host-signal wait loop (rule %d) never yielded\n", int(rule));
+    CHECK(compute_ran);
+    invoke(c, "CloseHandle", {hostev});
+    compute_stop = true;
+    CHECK(invoke(c, "WaitForSingleObject", {busy, 1000}) == 0);
+    for (uint32_t h : {ready, never, busy})
+        invoke(c, "CloseHandle", {h});
+    sched_set_blocking_wait_entry(false);
+}
+
+// The window the rule closes, made deterministic: the worker sets `asleep` (which releases
+// the main thread, parked on it) and its slice runs out before its next import, the
+// Wait(owns, INFINITE) it parks in. The main thread then sets and resets `owns`, as a front
+// end taking the device back does. If the checkpoint at the wait's entry handed the baton
+// over, the worker was not yet waiting and never wakes; with the rule it parks first, the
+// SetEvent releases it, and the ResetEvent no longer matters.
+static uint32_t gap_asleep, gap_owns;
+static bool gap_woke = false;
+static void gap_worker(X86 *c) {
+    invoke(c, "SetEvent", {gap_asleep});
+    for (double t0 = now_s(); now_s() - t0 < 0.003;) {
+    } // translated code with no import: the slice runs out
+    gap_woke = invoke(c, "WaitForSingleObject", {gap_owns, 0xffffffffu}) == 0;
+    set_eax(c, 0);
+}
+static bool test_wait_entry_gap(X86 *c) {
+    gap_asleep = invoke(c, "CreateEventA", {0, 0, 0, 0});
+    gap_owns = invoke(c, "CreateEventA", {0, 1, 0, 0});
+    gap_woke = false;
+    static uint32_t entry = 0;
+    if (!entry)
+        entry = imports_alloc_trampoline("test", "gap_worker", gap_worker, 1);
+    const uint32_t t = invoke(c, "CreateThread", {0, 0, entry, 0, 0, 0});
+    CHECK(invoke(c, "WaitForSingleObject", {gap_asleep, 1000}) == 0);
+    invoke(c, "SetEvent", {gap_owns});
+    invoke(c, "ResetEvent", {gap_owns});
+    const bool woke = invoke(c, "WaitForSingleObject", {t, 200}) == 0 && gap_woke;
+    if (!woke) { // unblock it so the suite can go on
+        invoke(c, "SetEvent", {gap_owns});
+        CHECK(invoke(c, "WaitForSingleObject", {t, 1000}) == 0);
+    }
+    for (uint32_t h : {t, gap_asleep, gap_owns})
+        invoke(c, "CloseHandle", {h});
+    return woke;
+}
+
+// ---------------------------------------------------------------------------
 // A render-thread hand-off built on four events, replayed as a game drives it:
 //   asleep  auto, unsignalled    set by the worker when it parks after a frame
 //   done    manual, signalled    the last frame handed over has been executed
@@ -552,8 +685,24 @@ int main() {
     }
     CHECK(invoke(c, "WaitForMultipleObjects", {16, many, 1, 4000}) == 0);
     CHECK(passes == 16 * 32 && overlap.load() == 0 && active.load() == 0);
-    test_wait_release(c);
-    test_handoff_replay(c, 0.0, 1000);
+    for (bool rule : {false, true}) {
+        sched_set_blocking_wait_entry(rule);
+        test_wait_release(c);
+        test_wait_entry_checkpoint(c, rule);
+    }
+    sched_set_blocking_wait_entry(true);
+    for (int i = 0; i < 20; ++i)
+        CHECK(test_wait_entry_gap(c));
+    sched_set_blocking_wait_entry(false);
+    // Without the rule the wake-up is lost (the kit's default, kept so scheduling does not
+    // change for games that do not ask for it).
+    CHECK(!test_wait_entry_gap(c));
+    for (bool rule : {false, true}) {
+        sched_set_blocking_wait_entry(rule);
+        test_handoff_replay(c, 0.0, 1000);
+        test_handoff_replay(c, 0.0015, 200); // frames longer than a slice
+    }
+    sched_set_blocking_wait_entry(false);
     sched_set_guest_thread(false);
     std::printf("scheduler: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

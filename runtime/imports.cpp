@@ -37,6 +37,9 @@ struct Tramp {
     uint32_t calls = 0;
     // Entered without a scheduling checkpoint (see atomic_import).
     bool atomic = false;
+    // Runs its own entry checkpoint while sched_blocking_wait_entry() is on
+    // (see own_checkpoint_import).
+    bool own_checkpoint = false;
     // The unknown-argument-count warning has been logged for this one.
     bool argc_warned = false;
     // Held around the shim as well as the baton (imports_serialize_dll).
@@ -50,6 +53,18 @@ struct Tramp {
 // message.
 bool atomic_import(const std::string &key) {
     return key == "user32.dll!CreateWindowExA" || key == "user32.dll!CreateWindowExW";
+}
+
+// The kernel32 waits. With sched_blocking_wait_entry() on they run their entry checkpoint
+// themselves, and only when the wait will not block (kernel32.cpp
+// sched_wait_entry_checkpoint): a wait that blocks hands the baton on anyway, and a
+// checkpoint in front of it could hand it on while the thread is still outside the wait, so
+// an event set and reset meanwhile never reaches it. Off (the default), the dispatcher runs
+// the checkpoint as for any import.
+bool own_checkpoint_import(const std::string &key) {
+    return key == "kernel32.dll!WaitForSingleObject" ||
+           key == "kernel32.dll!WaitForMultipleObjects" ||
+           key == "kernel32.dll!WaitForMultipleObjectsEx";
 }
 
 // Deliberately leaked: an atexit hook (RECOMP_IMPORT_STATS) reads these after
@@ -181,8 +196,8 @@ void leaf_slot_update(uint32_t idx) {
     if (idx >= TRAMP_MAX || idx >= tramps().size())
         return;
     const Tramp &t = tramps()[idx];
-    const bool leaf =
-        t.fn && t.argc != ARGC_UNKNOWN && !t.serial && !t.atomic && leaf_names().count(t.name) != 0;
+    const bool leaf = t.fn && t.argc != ARGC_UNKNOWN && !t.serial && !t.atomic &&
+                      !t.own_checkpoint && leaf_names().count(t.name) != 0;
     g_leaf_slots[idx].argc = t.argc;
     g_leaf_slots[idx].fn = leaf ? t.fn : nullptr;
 }
@@ -273,6 +288,7 @@ uint32_t imports_alloc_trampoline(const char *dll, const char *name, void (*fn)(
 
     Tramp t;
     t.atomic = atomic_import(k);
+    t.own_checkpoint = own_checkpoint_import(k);
     {
         auto si = serialized_dlls().find(lower_dll(dll));
         if (si != serialized_dlls().end())
@@ -796,7 +812,8 @@ static bool imports_dispatch_holding(X86 *c, uint32_t target) {
     // (memory.cpp caches it at first use and it never changes), so no call is made for it
     // on each of the tens of thousands of imports a frame.
     static const bool verbose = log_level() >= 2;
-    if (idx >= table.size() || !table[idx].atomic)
+    if (idx >= table.size() ||
+        (!table[idx].atomic && !(table[idx].own_checkpoint && sched_blocking_wait_entry())))
         sched_checkpoint();
     if (idx >= table.size()) {
         // No shim to say how many arguments to drop, but the return address

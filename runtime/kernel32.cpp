@@ -216,6 +216,8 @@ uint32_t cur_thread_id();
 void sched_sleep_ms(uint32_t ms);
 uint32_t sched_wait_objects(const uint32_t *handles, uint32_t count, bool wait_all,
                             uint32_t timeout_ms);
+void sched_wait_entry_checkpoint(const uint32_t *handles, uint32_t count, bool wait_all,
+                                 uint32_t timeout_ms);
 void sched_enter_critsec(uint32_t cs);
 bool sched_try_critsec(uint32_t cs);
 void sched_leave_critsec(uint32_t cs);
@@ -2049,6 +2051,7 @@ void k_SetEvent(X86 *c) {
 
 void k_WaitForSingleObject(X86 *c) {
     uint32_t h = arg(c, 0);
+    sched_wait_entry_checkpoint(&h, 1, false, arg(c, 1));
     set_eax(c, sched_wait_objects(&h, 1, false, arg(c, 1)));
 }
 
@@ -3652,6 +3655,18 @@ static void scheduling_checkpoint(bool force) {
 void sched_checkpoint() {
     scheduling_checkpoint(false);
 }
+// See sched_wait_entry_checkpoint. Read on every wait import and set only at start or by a
+// host or test between runs of guest code, so a relaxed atomic is enough.
+std::atomic<bool> g_blocking_wait_entry{[] {
+    const char *e = recomp_env("BLOCKING_WAIT_ENTRY");
+    return e && !strcmp(e, "1");
+}()};
+void sched_set_blocking_wait_entry(bool on) {
+    g_blocking_wait_entry.store(on, std::memory_order_relaxed);
+}
+bool sched_blocking_wait_entry() {
+    return g_blocking_wait_entry.load(std::memory_order_relaxed);
+}
 extern "C" void recomp_backedge_poll() {
     // A thread running free has no baton to yield.
     if (t_is_guest && !t_free_run)
@@ -3718,6 +3733,46 @@ void sched_sleep_ms(uint32_t ms) {
     me->deadline = sched_now() + (double)ms / 1000.0;
     g_sched_m.unlock();
     guest_block("sleep");
+}
+
+// The entry checkpoint of the kernel32 wait imports while sched_blocking_wait_entry() is on
+// (imports.cpp own_checkpoint_import; off, the dispatcher runs the ordinary checkpoint and
+// this does nothing). It is the dispatcher's checkpoint, run only when the wait is not about
+// to block. A wait that blocks hands the baton on itself, already registered as a waiter, so
+// an event set while it is parked reaches it (release_waiters_locked). A checkpoint in front
+// of it could hand the baton on while the thread was still outside the wait: a thread that
+// sets one event and then waits on another, with its slice over in between, let the thread
+// it had just woken set and reset the second event before it was waiting, and both blocked
+// for good. Waits that return at once (an object is ready, a zero timeout, bad arguments)
+// keep the checkpoint, so a polling loop still yields.
+//
+// The prediction reads the objects without taking any, under g_sched_m with the baton held,
+// and applies queued host signals first, as sched_wait_objects will. It closes the window
+// only when nothing else checkpoints between the signalling call and the wait: a loop
+// back-edge poll or any other import in between still can hand the baton on, and
+// MsgWaitForMultipleObjects(Ex) keeps the dispatcher's checkpoint.
+void sched_wait_entry_checkpoint(const uint32_t *handles_, uint32_t count, bool wait_all,
+                                 uint32_t timeout_ms) {
+    if (!sched_blocking_wait_entry())
+        return; // the dispatcher ran the ordinary checkpoint already
+    bool blocks = timeout_ms != 0 && count && count <= MAXIMUM_WAIT_OBJECTS_;
+    if (blocks) {
+        GuestThread *me = cur_thread();
+        g_sched_m.lock();
+        if (g_host_signals_pending.load(std::memory_order_acquire) && sched_holds_baton_locked())
+            apply_host_signals_locked();
+        bool any = false, all = true, failed = false;
+        for (uint32_t i = 0; i < count && !failed; ++i) {
+            failed = !handle_any(handles_[i]); // WAIT_FAILED: returns at once
+            const bool ready = !failed && object_available(handles_[i], me->id);
+            any |= ready;
+            all &= ready;
+        }
+        g_sched_m.unlock();
+        blocks = !failed && !(wait_all ? all : any);
+    }
+    if (!blocks)
+        sched_checkpoint();
 }
 
 // WAIT_OBJECT_0 + index, WAIT_TIMEOUT or WAIT_FAILED. Nothing here reports a
@@ -5621,6 +5676,8 @@ void startup_info(X86 *c) {
 void wait_multiple_objects(X86 *c) {
     uint32_t n = arg(c, 0), parr = arg(c, 1), wait_all = arg(c, 2), timeout = arg(c, 3);
     if (!n || n > MAXIMUM_WAIT_OBJECTS_ || !parr || !gm_valid(parr, 4 * n)) {
+        if (sched_blocking_wait_entry())
+            sched_checkpoint(); // returns at once: the entry checkpoint the dispatcher skipped
         set_last_error(87);
         set_eax(c, 0xffffffffu); // WAIT_FAILED
         return;
@@ -5628,6 +5685,7 @@ void wait_multiple_objects(X86 *c) {
     uint32_t handles_[MAXIMUM_WAIT_OBJECTS_];
     for (uint32_t i = 0; i < n; ++i)
         handles_[i] = rd32(parr + 4 * i);
+    sched_wait_entry_checkpoint(handles_, n, wait_all != 0, timeout);
     set_eax(c, sched_wait_objects(handles_, n, wait_all != 0, timeout));
 }
 
