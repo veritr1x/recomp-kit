@@ -6,6 +6,7 @@
 #include "../../runtime/imports.h"
 #include "../../runtime/memory.h"
 #include <fstream>
+#include <chrono>
 #include "../../dx/com.h"
 #include "../../dx/dx.h"
 #include "../../dx/dxtypes.h"
@@ -264,6 +265,24 @@ int main(int argc, char **argv) {
     method(c, device, 2);
     method(c, swap, 2);
     call(c, "USER32.dll", "DestroyWindow", {output_window});
+    // The idle waiter waits out the slice it is given: the scheduler goes back
+    // to the guest right after it, so a waiter that returns at once turns every
+    // guest Sleep into a busy loop. No offline mix here: the wait is checked.
+    {
+        auto t0 = std::chrono::steady_clock::now();
+        audio_idle_wait(0.02);
+        double waited =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        check(waited >= 0.015, "idle waiter waits its slice");
+        t0 = std::chrono::steady_clock::now();
+        audio_idle_wait(0.0);
+        waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        check(waited < 0.01, "a zero slice does not wait");
+        t0 = std::chrono::steady_clock::now();
+        audio_idle_wait(5.0);
+        waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        check(waited < 0.2, "a long slice is capped");
+    }
     printf("%d checks, %d failures\n", checks, failures);
     mem_shutdown();
     return failures ? 1 : 0;

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Headless host: a program's own Win32 console text (ANSI EM_REPLACESEL to an
+  edit control the kit cannot create, so a null handle) is echoed to stderr
+  as `[guest console] ` lines (`win32_console_echo_set`, runtime/win32.h).
+- Headless host: the idle waiter waits out the scheduler's slice (at most
+  50 ms) after pumping the offline mix. It returned at once, so every guest
+  Sleep spun and an idle program held a full core.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh

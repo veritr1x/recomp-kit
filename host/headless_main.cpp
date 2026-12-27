@@ -33,6 +33,9 @@
 //   RECOMP_EXE=PATH         image to load (default the loader's)
 //   RECOMP_NO_ACTIVATE=1    do not synthesise activation (diagnostics)
 //   RECOMP_LOG, RECOMP_IMPORT_STATS  as documented in runtime/README.md
+#include <chrono>
+#include <thread>
+
 #include "audio.h"
 #include "audio_capture.h"
 #include "../platform/os.h"
@@ -464,13 +467,30 @@ void audio_pump() {
 // nothing rendered while it waited, the cursor would wait for the guest and
 // the guest would wait for the cursor, which is a hang the video player finds
 // within six frames.
+//
+// It also has to wait out the slice it is given (at most 50 ms; zero while the
+// guest is waiting for the baton). The scheduler hands its whole idle slice to
+// this waiter and goes back to the guest right after it, so a waiter that
+// returns at once turns every guest Sleep into a spin: a program that sleeps a
+// few milliseconds between frames holds a full core. The windowed hosts wait
+// in their event loop for the same slice.
 int audio_idle_wait(double seconds) {
-    (void)seconds;
-    if (!g_audio_offline)
-        return 0;
-    uint64_t before = g_audio_frames_rendered;
-    audio_pump();
-    return g_audio_frames_rendered != before ? 1 : 0;
+    int rendered = 0;
+    if (g_audio_offline) {
+        uint64_t before = g_audio_frames_rendered;
+        audio_pump();
+        rendered = g_audio_frames_rendered != before ? 1 : 0;
+    }
+    if (seconds > 0)
+        std::this_thread::sleep_for(std::chrono::duration<double>(seconds < 0.05 ? seconds : 0.05));
+    return rendered;
+}
+
+// The guest's console text (win32_console_echo_set): one whole line per call,
+// written in one go so other threads' output cannot split it.
+static void console_echo_to_stderr(const char *line, size_t length) {
+    fwrite(line, 1, length, stderr);
+    fflush(stderr);
 }
 
 void audio_offline_end() {
@@ -637,11 +657,15 @@ int main(int argc, char **argv) {
            g_frames_dir.c_str());
     fflush(stdout);
 
+    // No screen to show a Win32 console window on: its text goes to the log.
+    win32_console_echo_set(console_echo_to_stderr);
+
     // The engine goes into manual rendering mode before the guest starts, so
     // no audio device is ever opened by this host.
     audio_offline_begin();
 
     boot_run();
+    win32_console_echo_flush(); // a last line the guest never ended
 
     audio_offline_end();
 
