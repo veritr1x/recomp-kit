@@ -2797,12 +2797,22 @@ bool critsec_free_wait_take(uint32_t cs, uint32_t tid) {
     return got;
 }
 
+// A suspended thread parked in a wait on objects. On Windows it is not a waiter while
+// suspended: an object signalled meanwhile goes to another waiter or stays signalled, and the
+// thread's wait is decided again once it is resumed (its timeout included). The next
+// scheduling pass after ResumeThread does that here (sched_expire_locked).
+bool suspended_object_wait(const GuestThread *t) {
+    return t->wait_kind == W_OBJECTS && t->suspend_count > 0;
+}
+
 // Caller holds g_sched_m.  Can this blocked thread's wait complete now?  If it
 // can, the wait is taken here and the thread becomes runnable, so one signal
 // releases exactly one waiter.
 bool sched_satisfy_locked(GuestThread *t) {
     if (!t->blocked)
         return true;
+    if (suspended_object_wait(t))
+        return false;
     if (t->wait_kind == W_OBJECTS) {
         if (t->wait_all) {
             for (uint32_t i = 0; i < t->wait_n; ++i)
@@ -2846,8 +2856,9 @@ bool sched_satisfy_locked(GuestThread *t) {
 // parked on a manual-reset event that was set and reset in one slice never woke.
 // sched_satisfy_locked takes the object for each waiter it releases, so an auto-reset event,
 // a free mutex or a one-count semaphore goes to the first waiter in thread order only, and a
-// wait-all is satisfied only once all of its objects are. A released thread is merely
-// runnable: it runs when the baton reaches it.
+// wait-all is satisfied only once all of its objects are. A suspended waiter is skipped
+// (suspended_object_wait). A released thread is merely runnable: it runs when the baton
+// reaches it.
 void release_waiters_locked(uint32_t handle) {
     for (GuestThread *t : threads()) {
         if (!t->blocked || t->wait_kind != W_OBJECTS)
@@ -2884,7 +2895,7 @@ void sched_expire_locked() {
     apply_host_signals_locked();
     double now = sched_now();
     for (GuestThread *t : threads()) {
-        if (!t->blocked)
+        if (!t->blocked || suspended_object_wait(t))
             continue;
         if (sched_satisfy_locked(t))
             continue;
@@ -2913,8 +2924,10 @@ size_t sched_next_runnable_locked(size_t from) {
 // when none of them is timed, in which case only a signal can release them.
 double sched_earliest_deadline_locked() {
     double best = 0.0;
+    // A suspended waiter's deadline is not one: nothing happens to it until it is resumed,
+    // and a deadline already past would turn the idle wait into a spin.
     for (GuestThread *t : threads()) {
-        if (!t->blocked || !t->has_deadline)
+        if (!t->blocked || !t->has_deadline || suspended_object_wait(t))
             continue;
         if (best == 0.0 || t->deadline < best)
             best = t->deadline;
@@ -2922,7 +2935,7 @@ double sched_earliest_deadline_locked() {
     // An INFINITE wait on an armed timer still has a real wake deadline.
     // Include timer objects in both wait-any and wait-all descriptors.
     for (GuestThread *t : threads()) {
-        if (!t->blocked || t->wait_kind != W_OBJECTS)
+        if (!t->blocked || t->wait_kind != W_OBJECTS || suspended_object_wait(t))
             continue;
         for (uint32_t i = 0; i < t->wait_n; ++i) {
             HObj *object = handle_any(t->wait_h[i]);

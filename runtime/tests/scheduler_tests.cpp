@@ -68,7 +68,7 @@ struct EvWaiter {
     double began = 0, ended = 0;
     bool returned = false;
 };
-static EvWaiter evw[2];
+static EvWaiter evw[3];
 static void ev_waiter_body(X86 *c, EvWaiter &w) {
     w.began = now_s();
     w.result = w.ex ? invoke(c, "WaitForMultipleObjectsEx", {w.n, w.handles, w.all, w.timeout, 0})
@@ -82,6 +82,10 @@ static void ev_waiter0(X86 *c) {
 }
 static void ev_waiter1(X86 *c) {
     ev_waiter_body(c, evw[1]);
+    set_eax(c, 0);
+}
+static void ev_waiter2(X86 *c) {
+    ev_waiter_body(c, evw[2]);
     set_eax(c, 0);
 }
 // Until the guest thread `t` is parked in its wait (polled, not a fixed time).
@@ -106,10 +110,11 @@ static uint32_t start_waiter(X86 *c, int k, std::initializer_list<uint32_t> hs, 
         wr32(w.handles + 4 * i++, h);
     w.n = i;
     w.all = all ? 1 : 0;
-    static uint32_t entries[2] = {0, 0};
+    static uint32_t entries[3] = {0, 0, 0};
+    static const char *const names[3] = {"ev_waiter0", "ev_waiter1", "ev_waiter2"};
+    static void (*const bodies[3])(X86 *) = {ev_waiter0, ev_waiter1, ev_waiter2};
     if (!entries[k])
-        entries[k] = imports_alloc_trampoline("test", k ? "ev_waiter1" : "ev_waiter0",
-                                              k ? ev_waiter1 : ev_waiter0, 1);
+        entries[k] = imports_alloc_trampoline("test", names[k], bodies[k], 1);
     const uint32_t t = invoke(c, "CreateThread", {0, 0, entries[k], 0, 0, 0});
     CHECK(wait_until_parked(t));
     return t;
@@ -124,6 +129,12 @@ static void signal_from_host_thread(uint32_t ev) {
         (void *)uintptr_t(ev), 0);
     if (host)
         os_thread_join(host);
+}
+// Where the clock is costly (os_monotonic_is_costly), an import checkpoint reads it only now
+// and then, so a slice may outlast the burns below; the checks that a checkpoint yielded at
+// a slice's end hold only where every checkpoint reads it.
+static bool slice_ends_at_checkpoint() {
+    return !os_monotonic_is_costly();
 }
 static void test_wait_release(X86 *c) {
     // Manual reset: SetEvent then ResetEvent before the waiter is scheduled still releases it.
@@ -289,21 +300,155 @@ static void test_wait_release(X86 *c) {
         invoke(c, "CloseHandle", {t});
         invoke(c, "CloseHandle", {m});
     }
-    // A suspended waiter's wait is still satisfied (and takes the auto-reset signal) when the
-    // event is set; it returns once resumed.
+    // A suspended thread is not a waiter while suspended, as on Windows: the auto-reset
+    // signal goes to the other waiter, or stays signalled with nobody else; once resumed the
+    // thread waits again and the next SetEvent releases it.
     {
         const uint32_t a = invoke(c, "CreateEventA", {0, 0, 0, 0});
         const uint32_t t = start_waiter(c, 0, {a}, false);
+        const uint32_t t1 = start_waiter(c, 1, {a}, false);
         CHECK(invoke(c, "SuspendThread", {t}) == 0);
         invoke(c, "SetEvent", {a});
-        CHECK(invoke(c, "WaitForSingleObject", {a, 0}) == 0x102);
+        CHECK(invoke(c, "WaitForSingleObject", {t1, 1000}) == 0); // the other waiter got it
+        CHECK(evw[1].returned && evw[1].result == 0);
+        invoke(c, "SetEvent", {a});
         CHECK(invoke(c, "WaitForSingleObject", {t, 20}) == 0x102); // still suspended
+        CHECK(!evw[0].returned);
+        CHECK(invoke(c, "WaitForSingleObject", {a, 0}) == 0); // nobody took it
+        CHECK(invoke(c, "ResumeThread", {t}) == 1);
+        CHECK(wait_until_parked(t)); // waiting again
+        invoke(c, "SetEvent", {a});
+        CHECK(invoke(c, "WaitForSingleObject", {t, 1000}) == 0);
+        CHECK(evw[0].returned && evw[0].result == 0);
+        CHECK(invoke(c, "WaitForSingleObject", {a, 0}) == 0x102);
+        for (uint32_t h : {t, t1, a})
+            invoke(c, "CloseHandle", {h});
+    }
+    // A suspended timed waiter is not timed out while suspended either: its wait is decided
+    // once it is resumed, objects first, so an event set meanwhile satisfies it although its
+    // deadline is past; with nothing set it times out then. The idle scheduler does not spin
+    // on the past deadline meanwhile.
+    for (bool set : {true, false}) {
+        const uint32_t m = invoke(c, "CreateEventA", {0, 1, 0, 0});
+        const uint32_t t = start_waiter(c, 0, {m}, false, 10);
+        CHECK(invoke(c, "SuspendThread", {t}) == 0);
+        invoke(c, "Sleep", {30});
+        if (set)
+            invoke(c, "SetEvent", {m});
         CHECK(!evw[0].returned);
         CHECK(invoke(c, "ResumeThread", {t}) == 1);
         CHECK(invoke(c, "WaitForSingleObject", {t, 1000}) == 0);
+        CHECK(evw[0].returned && evw[0].result == (set ? 0u : 0x102u));
+        invoke(c, "CloseHandle", {t});
+        invoke(c, "CloseHandle", {m});
+    }
+    // A semaphore count goes to exactly as many waiters as it has counts.
+    {
+        const uint32_t sem = invoke(c, "CreateSemaphoreA", {0, 0, 5, 0});
+        const uint32_t t0 = start_waiter(c, 0, {sem}, false);
+        const uint32_t t1 = start_waiter(c, 1, {sem}, false);
+        CHECK(invoke(c, "ReleaseSemaphore", {sem, 1, 0}) == 1);
+        for (double s0 = now_s(); !evw[0].returned && !evw[1].returned && now_s() - s0 < 1.0;)
+            sched_checkpoint();
+        CHECK(int(evw[0].returned) + int(evw[1].returned) == 1);
+        CHECK(sched_thread_waiting_for_test(evw[0].returned ? t1 : t0));
+        CHECK(invoke(c, "WaitForSingleObject", {sem, 0}) == 0x102);
+        CHECK(invoke(c, "ReleaseSemaphore", {sem, 1, 0}) == 1);
+        CHECK(invoke(c, "WaitForSingleObject", {t0, 1000}) == 0);
+        CHECK(invoke(c, "WaitForSingleObject", {t1, 1000}) == 0);
+        // Two counts, three waiters: two are released, the third still waits.
+        const uint32_t w[3] = {start_waiter(c, 0, {sem}, false), start_waiter(c, 1, {sem}, false),
+                               start_waiter(c, 2, {sem}, false)};
+        CHECK(invoke(c, "ReleaseSemaphore", {sem, 2, 0}) == 1);
+        CHECK(invoke(c, "WaitForSingleObject", {sem, 0}) == 0x102);
+        for (double s0 = now_s();
+             int(evw[0].returned) + int(evw[1].returned) + int(evw[2].returned) < 2 &&
+             now_s() - s0 < 1.0;)
+            sched_checkpoint();
+        CHECK(int(evw[0].returned) + int(evw[1].returned) + int(evw[2].returned) == 2);
+        int still = 0;
+        for (uint32_t h : w)
+            still += sched_thread_waiting_for_test(h) ? 1 : 0;
+        CHECK(still == 1);
+        CHECK(invoke(c, "ReleaseSemaphore", {sem, 1, 0}) == 1);
+        for (uint32_t h : w)
+            CHECK(invoke(c, "WaitForSingleObject", {h, 1000}) == 0);
+        CHECK(evw[0].result == 0 && evw[1].result == 0 && evw[2].result == 0);
+        for (uint32_t h : {t0, t1, w[0], w[1], w[2], sem})
+            invoke(c, "CloseHandle", {h});
+    }
+    // A recursively owned mutex is handed over only by the release that frees it.
+    {
+        const uint32_t mtx = invoke(c, "CreateMutexA", {0, 1, 0}); // owned once
+        CHECK(invoke(c, "WaitForSingleObject", {mtx, 0}) == 0);    // twice
+        const uint32_t t = start_waiter(c, 0, {mtx}, false);
+        CHECK(invoke(c, "ReleaseMutex", {mtx}) == 1);
+        CHECK(sched_thread_waiting_for_test(t) && !evw[0].returned);
+        CHECK(invoke(c, "WaitForSingleObject", {mtx, 0}) == 0); // still this thread's
+        CHECK(invoke(c, "ReleaseMutex", {mtx}) == 1);
+        CHECK(sched_thread_waiting_for_test(t) && !evw[0].returned);
+        CHECK(invoke(c, "ReleaseMutex", {mtx}) == 1); // free now: the waiter owns it
+        CHECK(invoke(c, "WaitForSingleObject", {mtx, 0}) == 0x102);
+        CHECK(invoke(c, "WaitForSingleObject", {t, 1000}) == 0);
         CHECK(evw[0].returned && evw[0].result == 0);
         invoke(c, "CloseHandle", {t});
+        invoke(c, "CloseHandle", {mtx});
+    }
+    // A wait-all over a free mutex and an unset event owns nothing until both are ready.
+    {
+        const uint32_t mtx = invoke(c, "CreateMutexA", {0, 0, 0});
+        const uint32_t m = invoke(c, "CreateEventA", {0, 1, 0, 0});
+        const uint32_t t = start_waiter(c, 0, {mtx, m}, true);
+        CHECK(invoke(c, "WaitForSingleObject", {mtx, 0}) == 0); // free for this thread
+        CHECK(invoke(c, "ReleaseMutex", {mtx}) == 1);
+        CHECK(sched_thread_waiting_for_test(t) && !evw[0].returned);
+        invoke(c, "SetEvent", {m});
+        CHECK(invoke(c, "WaitForSingleObject", {mtx, 0}) == 0x102); // the wait-all owns it
+        CHECK(invoke(c, "WaitForSingleObject", {t, 1000}) == 0);
+        CHECK(evw[0].returned && evw[0].result == 0);
+        invoke(c, "CloseHandle", {t});
+        invoke(c, "CloseHandle", {mtx});
+        invoke(c, "CloseHandle", {m});
+    }
+    // A signal and a deadline that has just passed: the waiter either is granted (and took
+    // the auto-reset event) or timed out (and the event is still set), never a mix. Inside an
+    // atomic stretch no pass runs before the SetEvent, so it is granted although its deadline
+    // is past; without one, the checkpoint in front of the SetEvent times it out first.
+    for (bool atomic : {true, false}) {
+        const uint32_t a = invoke(c, "CreateEventA", {0, 0, 0, 0});
+        const uint32_t t = start_waiter(c, 0, {a}, false, 20);
+        if (atomic)
+            sched_atomic_enter(c->r[R_ESP]);
+        for (double t0 = now_s(); now_s() - t0 < 0.040;) {
+        } // past its deadline, no checkpoint
+        invoke(c, "SetEvent", {a});
+        if (atomic)
+            sched_atomic_leave();
+        const uint32_t left = invoke(c, "WaitForSingleObject", {a, 0});
+        CHECK(invoke(c, "WaitForSingleObject", {t, 1000}) == 0);
+        CHECK(evw[0].returned);
+        CHECK((evw[0].result == 0 && left == 0x102) || (evw[0].result == 0x102 && left == 0));
+        if (atomic)
+            CHECK(evw[0].result == 0);
+        else if (slice_ends_at_checkpoint())
+            CHECK(evw[0].result == 0x102);
+        invoke(c, "CloseHandle", {t});
         invoke(c, "CloseHandle", {a});
+    }
+    // A mutex whose owner ends while another thread waits on it goes to that waiter with
+    // WAIT_ABANDONED.
+    {
+        const uint32_t mtx = invoke(c, "CreateMutexA", {0, 1, 0}); // owned by this thread
+        const uint32_t ta = start_waiter(c, 0, {mtx}, false);      // takes it, then ends
+        const uint32_t tb = start_waiter(c, 1, {mtx}, false);
+        CHECK(invoke(c, "ReleaseMutex", {mtx}) == 1);
+        CHECK(invoke(c, "WaitForSingleObject", {ta, 1000}) == 0);
+        CHECK(invoke(c, "WaitForSingleObject", {tb, 1000}) == 0);
+        // Whichever got it first ended owning it; the other got it abandoned.
+        CHECK(evw[0].result + evw[1].result == 0x80); // WAIT_OBJECT_0 and WAIT_ABANDONED_0
+        CHECK(evw[0].result == 0 || evw[1].result == 0);
+        for (uint32_t h : {ta, tb, mtx})
+            invoke(c, "CloseHandle", {h});
     }
     // WaitForMultipleObjectsEx: Set then Reset still releases its parked waiter.
     {
@@ -401,11 +546,11 @@ static void test_wait_entry_checkpoint(X86 *c, bool rule) {
         for (double t0 = now_s(); now_s() - t0 < 0.003;) {
         } // past the 1 ms slice, no checkpoint
         const uint32_t got = k.call();
-        if (got != k.want || !compute_ran)
+        if (got != k.want || (!compute_ran && slice_ends_at_checkpoint()))
             std::fprintf(stderr, "polling wait (rule %d) %s: got %08x, yielded %d\n", int(rule),
                          k.what, got, int(compute_ran));
         CHECK(got == k.want);
-        CHECK(compute_ran);
+        CHECK(compute_ran || !slice_ends_at_checkpoint());
     }
     // A thread that loops on Wait(host event, INFINITE) with a signal pending every time still
     // ends its slice: a block that comes straight back without handing over does not restart
@@ -417,7 +562,7 @@ static void test_wait_entry_checkpoint(X86 *c, bool rule) {
     }
     if (!compute_ran)
         std::fprintf(stderr, "host-signal wait loop (rule %d) never yielded\n", int(rule));
-    CHECK(compute_ran);
+    CHECK(compute_ran || !slice_ends_at_checkpoint());
     invoke(c, "CloseHandle", {hostev});
     compute_stop = true;
     CHECK(invoke(c, "WaitForSingleObject", {busy, 1000}) == 0);
@@ -460,6 +605,35 @@ static bool test_wait_entry_gap(X86 *c) {
     for (uint32_t h : {t, gap_asleep, gap_owns})
         invoke(c, "CloseHandle", {h});
     return woke;
+}
+
+// A game's own WaitForSingleObject shim, registered over the kit's: the rule does not apply
+// to it, so the dispatcher's checkpoint still runs in front of it and a polling loop yields.
+static void game_wait_shim(X86 *c) {
+    set_eax(c, 0x102);
+}
+static void test_wait_entry_replaced_shim(X86 *c) {
+    static const ImportShim game_wait[] = {
+        {"KERNEL32.dll", "WaitForSingleObject", 2, game_wait_shim}};
+    imports_register(game_wait, 1);
+    sched_set_blocking_wait_entry(true);
+    static uint32_t entry = 0;
+    if (!entry)
+        entry = imports_alloc_trampoline("test", "compute", compute, 1);
+    compute_stop = false;
+    const uint32_t busy = invoke(c, "CreateThread", {0, 0, entry, 0, 0, 0});
+    for (double t0 = now_s(); now_s() - t0 < 0.010;)
+        sched_checkpoint(); // the worker starts
+    compute_ran = false;
+    for (double t0 = now_s(); now_s() - t0 < 0.003;) {
+    } // past the 1 ms slice, no checkpoint
+    CHECK(invoke(c, "WaitForSingleObject", {busy, 0xffffffffu}) == 0x102);
+    CHECK(compute_ran || !slice_ends_at_checkpoint());
+    compute_stop = true;
+    for (double t0 = now_s(); now_s() - t0 < 0.010;)
+        sched_checkpoint(); // the worker ends
+    sched_set_blocking_wait_entry(false);
+    invoke(c, "CloseHandle", {busy});
 }
 
 // ---------------------------------------------------------------------------
@@ -696,13 +870,16 @@ int main() {
     sched_set_blocking_wait_entry(false);
     // Without the rule the wake-up is lost (the kit's default, kept so scheduling does not
     // change for games that do not ask for it).
-    CHECK(!test_wait_entry_gap(c));
-    for (bool rule : {false, true}) {
-        sched_set_blocking_wait_entry(rule);
-        test_handoff_replay(c, 0.0, 1000);
-        test_handoff_replay(c, 0.0015, 200); // frames longer than a slice
-    }
+    if (slice_ends_at_checkpoint())
+        CHECK(!test_wait_entry_gap(c));
+    // The replay only with the rule on: without it, an OS stall of a slice's length between
+    // the worker's SetEvent(asleep) and its Wait(owns) reopens the window the rule closes.
+    sched_set_blocking_wait_entry(true);
+    test_handoff_replay(c, 0.0, 1000);
+    test_handoff_replay(c, 0.0015, 200); // frames longer than a slice
     sched_set_blocking_wait_entry(false);
+    // Last: it replaces the kit's WaitForSingleObject for the rest of the process.
+    test_wait_entry_replaced_shim(c);
     sched_set_guest_thread(false);
     std::printf("scheduler: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
