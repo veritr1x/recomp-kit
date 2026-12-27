@@ -90,7 +90,8 @@ class Case(object):
     exact bytes are the wrong measure (x87 results)."""
 
     def __init__(self, name, addr, lines, code, setup=None, ignore=(), check=None,
-                 expect_intr=None, entries=()):
+                 expect_intr=None, entries=(), speedups=None, st0_leaves=None,
+                 compare_flags=True):
         self.name = name
         self.addr = addr
         self.lines = lines
@@ -100,6 +101,13 @@ class Case(object):
         self.check = check
         self.expect_intr = expect_intr
         self.entries = entries
+        # [translate.speedups] switches and [translate] st0_leaves entries
+        # this case is translated with (the defaults otherwise).
+        self.speedups = speedups or {}
+        self.st0_leaves = st0_leaves or {}
+        # False: EFLAGS at the final RET are not compared (an st0 leaf's
+        # recipe leaves the flags the leaf's ADC/SBB would set unset).
+        self.compare_flags = compare_flags
 
     def listing(self):
         return "\n".join("%08x  %s" % (self.addr + off, text) for off, text in self.lines) + "\n"
@@ -716,12 +724,21 @@ class Opts(object):
 
 def translate_case(case):
     """The emitted C for one case, or the TranslateError it raised."""
-    tr = T.Translator(NoImage(case), {a for c in CASES for a in (c.addr,) + c.entries}, Opts())
-    insns = T.parse_listing_text(case.listing())
-    fn = T.Function(case.addr, case.name, len(case.code), insns)
-    fn.measure(NoImage())
-    tr.prepare(fn)
-    text = "\n".join(tr.translate(fn, case.entries))
+    saved_s, saved_l = dict(T.SPEEDUPS), dict(T.ST0_LEAVES)
+    T.SPEEDUPS.update(case.speedups)
+    T.ST0_LEAVES.update(case.st0_leaves)
+    try:
+        tr = T.Translator(NoImage(case), {a for c in CASES for a in (c.addr,) + c.entries}, Opts())
+        insns = T.parse_listing_text(case.listing())
+        fn = T.Function(case.addr, case.name, len(case.code), insns)
+        fn.measure(NoImage())
+        tr.prepare(fn)
+        text = "\n".join(tr.translate(fn, case.entries))
+    finally:
+        T.SPEEDUPS.clear()
+        T.SPEEDUPS.update(saved_s)
+        T.ST0_LEAVES.clear()
+        T.ST0_LEAVES.update(saved_l)
     assert "FN(" not in text, "synthetic cases must not call anything"
     return text
 
@@ -738,11 +755,17 @@ def _sse_setup(rng, positive=False, special=False):
             "mem": [(SCRATCH+0x300, struct.pack("<8f", *values))]}
 
 
-def _decoded_case(name, code, setup, **kwargs):
-    import capstone
+def _free_addr():
+    """The first 0x100-byte slot of the code arena no case occupies."""
     addr = CODE_BASE + 0x100
     while any(addr < c.addr + len(c.code) and c.addr < addr + 0x100 for c in CASES):
         addr += 0x100
+    return addr
+
+
+def _decoded_case(name, code, setup, **kwargs):
+    import capstone
+    addr = _free_addr()
     decoder = T.Image.__new__(T.Image)
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
     md.detail = True
@@ -872,7 +895,7 @@ def built():
         # MSVC target takes no -fPIC and exports nothing without dllexport.
         # The instruction semantics are checked on the other runners.
         pytest.skip("the instruction harness builds as a POSIX shared library")
-    errors, parts, ok = {}, ['#include "x86.h"', ""], []
+    errors, parts, ok = {}, ['#include "x86.h"', '#include "x87_leaves.h"', ""], []
     for case in CASES:
         try:
             parts.append("/* %s */\n%s\n" % (case.name, translate_case(case)))
@@ -976,7 +999,127 @@ CASES.append(_decoded_case(
     check=check_x87_run))
 
 
-def run_once(case, native, emu, rng):
+# ---- The x87 speedups [translate.speedups] leaves off by default -----------
+#
+# x87_carry keeps a function's x87 stack in locals across its labels and
+# branches; x87_st0_leaves hands ST(0) at a CALL of a [translate] st0_leaves
+# address straight to runtime/x87_leaves.h's recipe. Both against Unicorn
+# here; test_translate_x87_fuzz.py runs random branchy programs the same way.
+X87_SPEEDUPS = {"x87_carry": True, "x87_st0_leaves": True}
+X87_SW_COMPARED = 0x0100 | 0x0400 | 0x4000 | 0x3800   # C0 C2 C3 TOP
+
+
+def check_x87_save_at(offset):
+    """An FNSAVE image at SCRATCH+offset: control word, condition codes and
+    TOP, tag word and every register in use. Not the exception bits: Unicorn
+    raises neither IE for an invalid conversion nor PE (the runtime models IE
+    only)."""
+    def check(native, emu):
+        area = SCRATCH + offset
+        n, u = bytes(native[area:area + 108]), bytes(emu[area:area + 108])
+        assert n[0:2] == u[0:2], "FNSAVE control word: native %s unicorn %s" % (n[0:2].hex(), u[0:2].hex())
+        sw = [struct.unpack("<H", x[4:6])[0] & X87_SW_COMPARED for x in (n, u)]
+        assert sw[0] == sw[1], "FNSAVE status word: native %04x unicorn %04x" % tuple(sw)
+        assert n[8:10] == u[8:10], "FNSAVE tag word: native %s unicorn %s" % (n[8:10].hex(), u[8:10].hex())
+        tag, top = struct.unpack("<H", u[8:10])[0], (sw[1] >> 11) & 7
+        for i in range(8):
+            if (tag >> (2 * ((top + i) & 7))) & 3 != 3:
+                assert n[28 + 10 * i:38 + 10 * i] == u[28 + 10 * i:38 + 10 * i], "FNSAVE ST(%d)" % i
+    return check
+
+
+def x87_loop_setup(rng):
+    values = [rng.choice([-3.0, -0.5, 0.25, 1.0, 2.0, 6.0, 1.5]) for _ in range(8)]
+    return {"regs": rand_regs(rng, ESI=SCRATCH + 0x300, EDI=SCRATCH + 0x100, ECX=rng.randint(1, 8)),
+            "mem": [(SCRATCH + 0x300, struct.pack("<8f", *values))]}
+
+
+# FLD1; FLDZ; L: FADD dword [ESI]; FXCH ST1; FMUL dword [ESI]; FXCH ST1;
+# ADD ESI,4; DEC ECX; JNZ L; FSTP dword [EDI]; FST dword [EDI+4];
+# FNSAVE [EDI+0x40]; RET. Two accumulators round a back edge.
+CASES.append(_decoded_case(
+    "x87_carry: a loop carries two accumulators round its back edge",
+    "d9e8 d9ee d806 d9c9 d80e d9c9 83c604 49 75f2 d91f d95704 dd7740 c3",
+    x87_loop_setup, ignore=((SCRATCH + 0x140, 108),), check=check_x87_save_at(0x140),
+    speedups=X87_SPEEDUPS))
+# The default-switch case above, carried: a branch into the middle of a run,
+# joins of different depths, a compare and an exact integer.
+CASES.append(_decoded_case(
+    "x87_carry: a run across a branch and joins of different depths",
+    "d906 d94604 d8c1 d9c9 d91f 85c0 7404 d9e8 dec9 d85608 dd7f04"
+    " db460c d9c0 dec1 d9c9 dd7740 c3",
+    x87_run_setup, ignore=((SCRATCH + 0x140, 108),), check=check_x87_save_at(0x140),
+    speedups=X87_SPEEDUPS))
+# FLD; FCOMI ST1 (flags from the x87); JBE: one side pushes, the other pops,
+# both store; the join sees depth 1 or 3.
+CASES.append(_decoded_case(
+    "x87_carry: FCOMI flags pick paths that leave different depths",
+    "d906 d94604 dbf1 7609 d9e8 d84e08 d9c0 eb02 ddd8 d91f dd7740 c3",
+    x87_loop_setup, ignore=((SCRATCH + 0x140, 108),), check=check_x87_save_at(0x140),
+    speedups=X87_SPEEDUPS))
+
+# MSVC's _ftol2 as the CRT's ftol2.asm writes it (encoded from the published
+# algorithm): ST(0) to EDX:EAX toward zero, popped, ECX = the remainder's
+# adjusted float bits. The caller sets a rounding mode, loads a value (FLD
+# qword or an exact FILD qword), calls the leaf at +0x40 and keeps EDX:EAX,
+# ECX and an FNSAVE image. Under x87_st0_leaves the call is the recipe; the
+# leaf's own bytes run only in Unicorn.
+FTOL2_HEX = ("558bec83ec2083e4f0d9c0d9542418df7c2410df6c24108b5424188b44241085c00f8446000000dee985d20f89"
+             "21000000d91c248b0c2481f10000008081c1ffffff7f83d0008b54241483d200e933000000d91c248b0c24"
+             "81c1ffffff7f83d8008b54241483da00e9180000008b542414f7c2ffffff7f0f85aaffffffd95c2418d95c"
+             "2418c9c3")
+FTOL2_VALUES = [2.5, -2.5, 3.5, -3.5, 3.7, -3.7, 0.5, -0.5, 0.0, -0.0, 7.0, -7.0, 1e12 + 0.5,
+                -1e12 - 0.25, 4294967296.75, -4294967296.75, 2147483648.5, -2147483648.5,
+                9.3e18, -9.3e18, 4503599627370495.5, -4503599627370495.5, 1e-30, -1e-30,
+                float("inf"), float("-inf")]
+
+
+def ftol2_setup(rng, rc):
+    value = rng.choice(FTOL2_VALUES)
+    big = rng.choice([2 ** 62 + 12345, -(2 ** 62) - 777, 2 ** 53 + 1, -(2 ** 53) - 3, 0, 1, -1,
+                      rng.randrange(-2 ** 63, 2 ** 63)])
+    cw = 0x037F | (rc if rc is not None else rng.randrange(4)) << 10
+    return {"regs": rand_regs(rng, ESI=SCRATCH + 0x300, EDI=SCRATCH + 0x100),
+            "mem": [(SCRATCH + 0x300, struct.pack("<dHHi q", value, cw, 0x037F, 0, big))]}
+
+
+def _ftol2_case(name, caller_hex, rc):
+    """A caller (decoded) followed at +0x40 by the leaf (bytes only)."""
+    import capstone
+    caller = bytes.fromhex(caller_hex.replace(" ", ""))
+    addr = _free_addr()
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    md.detail = True
+    decoder = T.Image.__new__(T.Image)
+    lines = []
+    for ci in md.disasm(caller, addr):
+        ins = decoder.to_insn(ci)
+        lines.append((ins.addr - addr, ins.mnem + (" " + ",".join(ins.ops) if ins.ops else "")))
+    code = caller + b"\xcc" * (0x40 - len(caller)) + bytes.fromhex(FTOL2_HEX)
+    return Case(name, addr, lines, code.hex(), lambda r: ftol2_setup(r, rc),
+                ignore=((SCRATCH + 0x140, 108), (STACK_BASE, ESP_INIT - STACK_BASE)),
+                check=check_x87_save_at(0x140), speedups=X87_SPEEDUPS,
+                st0_leaves={addr + 0x40: "ftol2"}, compare_flags=False)
+
+
+# FLDCW [ESI+8]; FLD qword [ESI] | FILD qword [ESI+0x10]; CALL +0x40;
+# MOV [EDI],EAX; MOV [EDI+4],EDX; MOV [EDI+8],ECX; FLDCW [ESI+0xa];
+# FNSAVE [EDI+0x40]; RET
+_CALLER = "d96e08 %s e8%s 8907 895704 894f08 d96e0a dd7740 c3"
+CASES.append(_ftol2_case("x87_st0_leaves: _ftol2 of a double, round to nearest",
+                         _CALLER % ("dd06", "36000000"), 0))
+CASES.append(_ftol2_case("x87_st0_leaves: _ftol2 of an exact 64-bit FILD",
+                         _CALLER % ("df6e10", "35000000"), 0))
+# Another rounding mode: EDX:EAX only. The runtime rounds x87 arithmetic to
+# nearest whatever RC says (x86.h x87_set_cw), so the leaf's FSUBP may give
+# the remainder's zero the other sign, which reaches ECX alone.
+CASES.append(_ftol2_case("x87_st0_leaves: _ftol2 under every rounding mode",
+                         (_CALLER % ("dd06", "36000000")).replace("894f08", "33c990"), None))
+
+
+def run_once(case, native, emu, rng, flags=True):
+    """`flags=False` leaves EFLAGS at the final RET out of the comparison:
+    where nothing reads them there the translation need not store them."""
     state = case.setup(rng)
     regs = dict(rand_regs(rng), **state.get("regs", {}))
     args = state.get("args", [])
@@ -1010,7 +1153,7 @@ def run_once(case, native, emu, rng):
             problems.append("%s: native %08x unicorn %08x" % (name, c.r[i], u))
     nf = native.lib.harness_eflags(C.byref(c)) & EFLAGS_COMPARED
     uf = emu.u.reg_read(UC_X86_REG_EFLAGS) & EFLAGS_COMPARED
-    if nf != uf:
+    if flags and nf != uf:
         problems.append("EFLAGS: native %03x unicorn %03x" % (nf, uf))
     for base, size, what in ((STACK_BASE, STACK_SIZE, "stack"), (SCRATCH, SCRATCH_SIZE, "scratch")):
         n, u = bytearray(native.read(base, size)), bytearray(emu.u.mem_read(base, size))
@@ -1053,7 +1196,7 @@ def test_case(case, built):
     rng = random.Random(0x4D616A ^ case.addr)
     for _ in range(40):
         try:
-            run_once(case, native, emu, rng)
+            run_once(case, native, emu, rng, flags=case.compare_flags)
         except UcError as e:
             pytest.fail("unicorn: %s" % e)
 
@@ -1100,3 +1243,25 @@ def test_segment_register_loads_do_not_reach_the_flat_model():
     text = "\n".join(tr.translate(fn))
     assert "recomp_int(c, 6u);" in text
     assert "0x23u" not in text and "wr" not in text.split("MOV DS,AX")[1].split("\n")[0]
+
+
+def test_the_x87_speedup_cases_take_the_speedups():
+    """The x87 speedup cases above mean something only if their labels keep
+    the x87 stack and their leaf calls become the recipe."""
+    for case in CASES:
+        if not case.speedups:
+            continue
+        text = translate_case(case)
+        if case.st0_leaves:
+            assert "recomp_x87_ftol2(c, " in text, case.name
+        else:
+            # The carry changed the body (the loop keeps its accumulators in
+            # locals; joins of different depths write back on their edges).
+            saved, case.speedups = case.speedups, {}
+            try:
+                default = translate_case(case)
+            finally:
+                case.speedups = saved
+            assert text != default, case.name
+            if "loop" in case.name:
+                assert text.count("c->st[") < default.count("c->st["), case.name

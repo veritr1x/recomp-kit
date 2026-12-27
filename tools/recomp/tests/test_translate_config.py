@@ -38,6 +38,25 @@ class ConfigureTests(unittest.TestCase):
         self.assertEqual(translate.EXTRA_ENTRY_POINTS, frozenset({0x10001234}))
         translate.configure(game_config.load(ROOT / "games/stub"))
 
+    @unittest.expectedFailure  # configure_module keeps the executable's st0_leaves
+    def test_st0_leaves_name_the_executable_only(self):
+        """[translate] st0_leaves are executable addresses: an auxiliary module
+        keeps the speedup switches but never inlines a leaf by address."""
+        cfg = game_config.load(ROOT / "games/stub")
+        cfg["translate"]["st0_leaves"] = [{"at": 0x00401000, "recipe": "ftol2"}]
+        cfg["translate"]["speedups"] = dict(cfg["translate"]["speedups"], x87_st0_leaves=True)
+        try:
+            translate.configure(cfg)
+            self.assertEqual(translate.ST0_LEAVES, {0x00401000: "ftol2"})
+            cfg["aux_modules"] = [{"key": "aux", "listings_path": Path("analysis/aux"),
+                                  "path": Path("original/aux.dll"), "function_alignment": 16,
+                                  "entry_points": []}]
+            translate.configure_module(cfg, "aux")
+            self.assertTrue(translate.SPEEDUPS["x87_st0_leaves"])
+            self.assertEqual(translate.ST0_LEAVES, {})
+        finally:
+            translate.configure(game_config.load(ROOT / "games/stub"))
+
     def test_function_alignment_follows_the_loaded_game(self):
         cfg = game_config.load(ROOT / "games/stub")
         cfg["translate"]["function_alignment"] = 4
