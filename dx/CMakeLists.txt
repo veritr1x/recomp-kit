@@ -3,6 +3,7 @@ set(POP_DX_SOURCES
   d3dx10.cpp dsound.cpp dshow.cpp mp3_source.cpp dinput.cpp dinput_joystick.cpp xinput.cpp qmixer.cpp
   mss32.cpp redbook.cpp avi.cpp waveout.cpp fmod.cpp soundlib.cpp galaxy_stub.cpp riff.cpp bink.cpp video_frame.cpp mf_media.cpp openal.cpp vorbisfile.cpp
   mf.cpp weanetr.cpp d3d9.cpp d3d9_ffp.cpp d3d9_raster.cpp d3d9_shader.cpp d3d9_shadergen.cpp
+  dsound_capture.cpp
   host_d9_default.cpp
   d3dx9.cpp d3d8.cpp d3d8_program.cpp d3d8_fixed.cpp)
 
@@ -29,6 +30,12 @@ target_compile_options(openal_tests PRIVATE ${POP_WARN_HOST})
 pop_test_binary(openal_tests)
 add_test(NAME openal_tests COMMAND openal_tests WORKING_DIRECTORY ${POP_ROOT})
 set_tests_properties(openal_tests PROPERTIES LABELS nogame TIMEOUT 30)
+add_executable(dsound_capture_tests tests/dsound_capture_tests.cpp ${POP_ROOT}/runtime/tests/stub_recomp_call.cpp)
+target_link_libraries(dsound_capture_tests PRIVATE recomp_platform recomp_dx recomp_runtime)
+target_compile_options(dsound_capture_tests PRIVATE ${POP_WARN_HOST})
+pop_test_binary(dsound_capture_tests)
+add_test(NAME dsound_capture_tests COMMAND dsound_capture_tests WORKING_DIRECTORY ${POP_ROOT})
+set_tests_properties(dsound_capture_tests PROPERTIES LABELS nogame TIMEOUT 30)
 add_executable(vorbisfile_tests tests/vorbisfile_tests.cpp ${POP_ROOT}/runtime/tests/stub_recomp_call.cpp)
 target_link_libraries(vorbisfile_tests PRIVATE recomp_platform recomp_dx recomp_runtime)
 target_compile_options(vorbisfile_tests PRIVATE ${POP_WARN_HOST})

@@ -157,6 +157,9 @@ enum ComIface : uint16_t {
     IF_D3DSURFACE8,
     IF_D3DVERTEXBUFFER8,
     IF_D3DINDEXBUFFER8,
+    // DirectSound capture (dsound_capture.cpp): a recording device and its buffers.
+    IF_DSCAPTURE,
+    IF_DSCAPTUREBUFFER,
     IF_COUNT
 };
 
@@ -226,6 +229,8 @@ enum ComKind : uint16_t {
     K_D3D9QUERY,      // an occlusion or event query
     K_D3D9VS,
     K_D3D9PS,
+    K_DSCAPTURE, // IDirectSoundCapture: the silent recording device
+    K_DSCBUFFER, // one IDirectSoundCaptureBuffer of it
 };
 
 // A DirectInput joystick axis's DIPROP_RANGE, DIPROP_DEADZONE and

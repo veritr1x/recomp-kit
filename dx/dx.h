@@ -32,6 +32,7 @@ void d3d9_register();
 void d3d8_register();
 void d3dx9_register();
 void dsound_register();
+void dsound_capture_register();
 void dshow_register();
 void dinput_register();
 void xinput_register();
@@ -76,6 +77,7 @@ void d3d8_reset();
 void d3d8_resource_destroy(ComObj *object);
 void d3dx9_reset();
 void dsound_reset();
+void dsound_capture_reset();
 void dshow_reset();
 void dinput_reset();
 void bink_reset();
@@ -87,6 +89,9 @@ void soundlib_reset();
 void bink_shutdown();
 // -1 restores the port's configured record layout; only for ABI regressions.
 void bink_record_sdk_for_test(int mode);
+// A silent recording device (DirectSound capture and the waveIn count) on (1)
+// or off (0) whatever `[audio] capture` says; -1 restores the configured answer.
+void dsound_capture_enable_for_test(int mode);
 
 // The host calls this after feeding new input through host_input_state. It
 // signals the notification event of every DirectInput device that registered

@@ -315,6 +315,15 @@ def load(game_dir):
     tracks = cfg.setdefault("media", {}).setdefault("cd_tracks", [])
     if not isinstance(tracks, list) or not all(isinstance(v, str) for v in tracks):
         raise ValueError("%s: [media] cd_tracks must be a list of strings" % source)
+    # [audio] capture: whether a recording device exists. "none" (the default):
+    # DirectSoundCaptureCreate says DSERR_NODRIVER and waveInGetNumDevs 0, as on a
+    # machine without one. "silent": one device that records silence, for a game
+    # that cannot start without one (dx/dsound_capture.cpp). The host microphone
+    # is never opened either way.
+    audio = cfg.setdefault("audio", {})
+    if (not isinstance(audio, dict) or set(audio) - {"capture"}
+            or audio.setdefault("capture", "none") not in ("none", "silent")):
+        raise ValueError('%s: [audio] capture must be "none" or "silent"' % source)
     hooks = cfg.setdefault("hooks", {})
     # [hooks] free_run: translated functions whose guest code runs without the scheduler's
     # baton (runtime/win32.h sched_free_run_enter); rendered as RECOMP_HOOK_FREE_RUN.

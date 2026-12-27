@@ -8,6 +8,12 @@
   that took it, so a game that paces its own frames can lock them to the
   display. `RECOMP_PACING_LOG=1` prints the performance overlay's numbers once
   a second on stderr.
+- DirectSound capture (`dx/dsound_capture.cpp`): `DirectSoundCaptureCreate`
+  and `DirectSoundCaptureCreate8` return `DSERR_NODRIVER` with a NULL
+  interface, where they returned success without writing one. `[audio] capture = "silent"` in game.toml instead provides one
+  device that records silence at the requested PCM format, its positions
+  advancing on the guest clock, for a game that cannot start without one
+  (docs/audio-compat.md). The host microphone is never opened.
 - Import command stream: `ID3DXEffect::SetTechnique` with an encoded handle is
   queued (the technique the game thread selected is kept beside the worker's),
   and the IDirectSoundBuffer calls of a streaming mixer no longer wait for the

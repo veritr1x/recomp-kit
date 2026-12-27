@@ -597,6 +597,7 @@ void dx_register_shims() {
     dinput_register();
     xinput_register();
     dsound_register();
+    dsound_capture_register();
     dshow_register();
     qmixer_register();
     mss32_register();
@@ -638,6 +639,7 @@ void dx_reset() {
     d3d8_reset();
     d3dx9_reset();
     dsound_reset();
+    dsound_capture_reset();
     dshow_reset();
     dinput_reset();
     bink_reset();
