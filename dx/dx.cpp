@@ -625,6 +625,9 @@ void dx_register_shims() {
 }
 
 void dx_reset() {
+    // No call queued on the import command stream (Direct3D 9 and D3DX effect state) may run
+    // against the objects discarded below.
+    imports_cs_wait_idle();
     // Module state first: these tables hold guest addresses and object ids
     // from the generation com_reset is about to discard, and com_reset
     // rebuilds the vtables, so nothing may still be pointing at the old ones.

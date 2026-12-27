@@ -10,6 +10,7 @@
 // directory holding the loaded EXE (original/gog by default). Lookups are
 // case-insensitive and '\' is translated to '/'.
 #include "imports.h"
+#include "imports_cs.h"
 #include "kernel32_internal.h"
 #include "windows_version.h"
 #include "mods_seam.h"
@@ -4272,6 +4273,9 @@ void k_SetThreadPriority(X86 *c) {
 
 void k_ExitProcess(X86 *c) {
     LOGW("ExitProcess(%u)", arg(c, 0));
+    // kernel32 does not wait for the import command stream; calls the game queued before it
+    // asked to exit still run first, as they would have on Windows, not during the teardown.
+    imports_cs_wait_idle();
     if (request_process_exit(arg(c, 0)))
         return; // never returns
     publish_process_exit(arg(c, 0));
@@ -4286,6 +4290,7 @@ void k_ExitProcess(X86 *c) {
 
 void k_TerminateProcess(X86 *c) {
     LOGW("TerminateProcess(%u)", arg(c, 1));
+    imports_cs_wait_idle(); // as ExitProcess
     if (request_process_exit(arg(c, 1)))
         return; // never returns
     publish_process_exit(arg(c, 1));

@@ -17,6 +17,7 @@
 #include "../../dx/d3d9_shader.h"
 #include "../../platform/ab_phase.h"
 #include "../../platform/os.h"
+#include "../../runtime/imports_cs.h"
 #include "../d3d_render.h"
 #include "gpu.h"
 
@@ -896,6 +897,9 @@ void host_d9_present(uint32_t backbuffer, uint32_t width, uint32_t height) {
     t->count_present(os_monotonic_ns() - t0);
 }
 int host_d9_read_presented(uint8_t *rgb, uint32_t cap, uint32_t *w, uint32_t *h) {
+    // Called by the host outside any import (a scripted frame dump), when the command stream's
+    // worker may still be adding the game's queued calls to the batch this would submit.
+    imports_cs_wait_idle();
     RenderThread *t = render_thread();
     return t && t->sync([&] { return backend()->read_presented(rgb, cap, w, h); }) ? 1 : 0;
 }
@@ -945,6 +949,7 @@ bool host_d9_use_backend_for_test(D9Backend *b) {
     return b != nullptr;
 }
 void host_d9_probe_next_frame(const char *tag) {
+    imports_cs_wait_idle(); // as host_d9_read_presented: this appends to the same batch
     RenderThread *t = render_thread();
     if (!t)
         return;

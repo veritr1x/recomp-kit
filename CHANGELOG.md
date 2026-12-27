@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Import command stream fixes: the ring keeps room for a wrap marker in its
+  last 8 bytes (its size field was written past the ring); ExitProcess,
+  TerminateProcess, `dx_reset` and the host's frame read and probe wait for
+  the queued calls (`imports_cs_wait_idle`); each side spins for a fixed time
+  (50 us, `RECOMP_CS_SPIN_US`) with a pause hint before it sleeps, in place of
+  a load count that shrank on faster cores. New suite `imports_cs_tests`.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh

@@ -14,7 +14,9 @@
 #include "../platform/os.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -54,11 +56,16 @@ std::atomic<uint64_t> g_head{0}; // consumed (run) bytes
 std::atomic<uint64_t> g_tail{0}; // produced bytes
 uint32_t g_scratch = 0;          // guest block the worker builds frames in
 std::thread *g_worker = nullptr;
-std::mutex g_m;
-std::condition_variable g_cv;      // the worker sleeps here when the ring is empty
-std::condition_variable g_idle_cv; // a drain sleeps here
+// Never destroyed: the worker is still parked on them when the process exits, and glibc's
+// pthread_cond_destroy, run by the exit handlers, waits for its waiters, so a program
+// returning from main after the stream started would hang there.
+std::mutex &g_m = *new std::mutex;
+// The worker sleeps here when the ring is empty.
+std::condition_variable &g_cv = *new std::condition_variable;
+// A drain sleeps here.
+std::condition_variable &g_idle_cv = *new std::condition_variable;
 std::atomic<bool> g_sleeping{false};
-std::atomic<bool> g_draining{false};
+std::atomic<int> g_draining{0}; // threads waiting for the worker to empty the ring
 void (*g_drain_hook)() = nullptr;
 thread_local bool t_worker = false;
 
@@ -68,6 +75,42 @@ bool enabled_by_env() {
         return !(e && *e == '0');
     }();
     return on;
+}
+
+// How long the worker spins for more work before it sleeps, and a drain spins for the worker
+// before it sleeps: about what one sleep and wake-up costs (tens of microseconds), so a gap
+// shorter than that never pays for one on either side, and a longer one costs at most about
+// twice the ideal. Timed, not counted, so it does not shrink on a faster core.
+// RECOMP_CS_SPIN_US=<n> sets it for a run (0: sleep at once).
+uint64_t spin_ns() {
+    static const uint64_t ns = [] {
+        const char *e = recomp_env("CS_SPIN_US");
+        return (e && *e ? strtoull(e, nullptr, 10) : 50ull) * 1000ull;
+    }();
+    return ns;
+}
+
+inline void cpu_relax() {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+}
+
+// Spins until done() or spin_ns() has passed; true when done.
+template <typename Done> bool spin_until(Done done) {
+    const uint64_t limit = spin_ns();
+    if (!limit)
+        return done();
+    const uint64_t until = os_monotonic_ns() + limit;
+    for (uint32_t spin = 1;; ++spin) {
+        if (done())
+            return true;
+        cpu_relax();
+        if ((spin & 63) == 0 && os_monotonic_ns() >= until)
+            return done();
+    }
 }
 
 void run_entry(const Header &h, const uint8_t *copy) {
@@ -95,13 +138,12 @@ void worker_main() {
     for (;;) {
         uint64_t tail = g_tail.load(std::memory_order_acquire);
         if (head == tail) {
-            if (g_draining.load(std::memory_order_seq_cst)) {
+            if (g_draining.load(std::memory_order_seq_cst) > 0) {
                 std::lock_guard<std::mutex> lock(g_m);
                 g_idle_cv.notify_all();
             }
-            // A short spin first: a frame's calls come in bursts.
-            for (int spin = 0; spin < 4000 && head == tail; ++spin)
-                tail = g_tail.load(std::memory_order_acquire);
+            // A spin first: a frame's calls come in bursts.
+            spin_until([&] { return (tail = g_tail.load(std::memory_order_acquire)) != head; });
             if (head == tail) {
                 std::unique_lock<std::mutex> lock(g_m);
                 g_sleeping.store(true, std::memory_order_seq_cst);
@@ -121,7 +163,10 @@ void worker_main() {
 }
 
 void start() {
-    g_ring = new uint8_t[RING_BYTES];
+    // Slack of one Header past the end: an entry that does not fit before the end leaves a wrap
+    // marker (fn, size) where it would have gone, and that gap can be as small as 8 bytes (every
+    // entry is 8-aligned), less than the marker itself.
+    g_ring = new uint8_t[RING_BYTES + sizeof(Header)];
     g_scratch = heap_alloc(SCRATCH_BYTES, true, 16);
     g_worker = new std::thread(worker_main);
     LOGW("imports: command stream on: deferrable shims run on their own thread (RECOMP_CS=0 turns "
@@ -229,18 +274,43 @@ bool imports_cs_drain() {
     const uint64_t tail = g_tail.load(std::memory_order_acquire);
     const bool waited = g_head.load(std::memory_order_acquire) != tail;
     if (waited) {
-        for (int spin = 0; spin < 2000; ++spin)
-            if (g_head.load(std::memory_order_acquire) == tail)
-                break;
-        if (g_head.load(std::memory_order_acquire) != tail) {
-            g_draining.store(true, std::memory_order_seq_cst);
+        if (!spin_until([&] { return g_head.load(std::memory_order_acquire) == tail; })) {
+            g_draining.fetch_add(1, std::memory_order_seq_cst);
             std::unique_lock<std::mutex> lock(g_m);
             g_cv.notify_one();
             g_idle_cv.wait(lock, [&] { return g_head.load(std::memory_order_acquire) == tail; });
-            g_draining.store(false, std::memory_order_relaxed);
+            g_draining.fetch_sub(1, std::memory_order_seq_cst);
         }
     }
     if (g_drain_hook)
         g_drain_hook();
     return waited;
 }
+
+void imports_cs_wait_idle() {
+    if (t_worker)
+        return;
+    // Nothing was ever queued before the worker starts, so an unstarted stream returns here.
+    const uint64_t want = g_tail.load(std::memory_order_acquire);
+    if (g_head.load(std::memory_order_acquire) >= want)
+        return;
+    g_draining.fetch_add(1, std::memory_order_seq_cst);
+    {
+        std::unique_lock<std::mutex> lock(g_m);
+        g_cv.notify_one();
+        // Timed: from a thread that is not the producer, the guest may keep queueing, and the
+        // worker signals only when the ring is empty.
+        while (g_head.load(std::memory_order_acquire) < want)
+            g_idle_cv.wait_for(lock, std::chrono::milliseconds(1));
+    }
+    g_draining.fetch_sub(1, std::memory_order_seq_cst);
+}
+
+#ifdef POPM_TESTING
+uint64_t imports_cs_tail_for_test() {
+    return g_tail.load(std::memory_order_acquire);
+}
+uint64_t imports_cs_ring_bytes_for_test() {
+    return RING_BYTES;
+}
+#endif

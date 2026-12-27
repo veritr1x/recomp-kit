@@ -1,4 +1,5 @@
 // imports_cs.h - the import command stream (on by default; RECOMP_CS=0 turns it off).
+// Each side spins briefly before it sleeps on the other (RECOMP_CS_SPIN_US, default 50).
 //
 // A shim marked deferrable (imports_cs_register) is not run by the guest thread that calls it:
 // its arguments, and the memory one pointer argument names, are copied into a queue, the call
@@ -60,3 +61,13 @@ bool imports_cs_defer(X86 *c, int spec, void (*fn)(X86 *), uint8_t argc);
 // Waits until the worker has run everything queued. Holding the baton; cheap when idle. True
 // when it had to wait.
 bool imports_cs_drain();
+// Waits until the worker has run everything queued so far, without the drain hook: for code that
+// must not run beside a queued call but is not an import that drains (process exit, a device
+// reset, a host thread reading the render queue). Any thread but the worker; cheap when idle.
+void imports_cs_wait_idle();
+
+#ifdef POPM_TESTING
+// Bytes queued since the start (the ring's write position, unwrapped), and the ring's size.
+uint64_t imports_cs_tail_for_test();
+uint64_t imports_cs_ring_bytes_for_test();
+#endif
