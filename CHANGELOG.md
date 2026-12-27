@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Direct3D 9: `IDirect3DQuery9::GetData` passes `dwGetDataFlags` to the host.
+  With `D3DGETDATA_FLUSH`, the Metal, Vulkan and WebGPU renderers commit the
+  open command buffer when the polled occlusion query is still in it, so a
+  poll loop before the first Present completes; a poll without the flag never
+  splits the frame.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh

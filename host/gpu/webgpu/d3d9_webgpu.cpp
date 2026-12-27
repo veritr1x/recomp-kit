@@ -954,7 +954,7 @@ class WebGpuRenderer final : public D9Backend {
         query_ = 0;
         queries_[id].ended = true;
     }
-    int query_result(uint32_t id, uint32_t *count) override {
+    int query_result(uint32_t id, uint32_t *count, bool flush_open) override {
         auto it = queries_.find(id);
         if (it == queries_.end() || !it->second.ended)
             return -1;
@@ -963,8 +963,18 @@ class WebGpuRenderer final : public D9Backend {
             *count = 1;
             return 1;
         }
-        if (!q.slots.empty())
+        if (!q.slots.empty()) {
+            // D3DGETDATA_FLUSH, as on Windows: a query still recorded in the
+            // open encoder is submitted so its counts can arrive without a
+            // present. A poll without the flag only looks.
+            if (flush_open && encoder_)
+                for (const auto &s : q.slots)
+                    if (s.first == serial_) {
+                        submit();
+                        break;
+                    }
             return 0;
+        }
         *count = (uint32_t)std::min<uint64_t>(q.counted, 0xffffffffu);
         return 1;
     }

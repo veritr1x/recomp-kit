@@ -1002,7 +1002,7 @@ class VkRenderer final : public D9Backend {
         query_ = 0;
         queries_[id].ended = true;
     }
-    int query_result(uint32_t id, uint32_t *count) override {
+    int query_result(uint32_t id, uint32_t *count, bool flush_open) override {
         auto it = queries_.find(id);
         if (it == queries_.end() || !it->second.ended)
             return -1;
@@ -1012,6 +1012,16 @@ class VkRenderer final : public D9Backend {
             return 1;
         }
         poll();
+        // D3DGETDATA_FLUSH, as on Windows: a query still recorded in the open
+        // command buffer is submitted so it can complete without a present. A
+        // poll without the flag only looks.
+        if (flush_open && cur_)
+            for (const auto &s : q.slots)
+                if (s.serial == cur_->serial) {
+                    flush();
+                    poll();
+                    break;
+                }
         if (!q.slots.empty())
             return 0; // its frame has not finished on the GPU
         *count = (uint32_t)std::min<uint64_t>(q.counted, 0xffffffffu);

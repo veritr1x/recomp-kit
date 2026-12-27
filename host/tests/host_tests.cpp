@@ -10025,7 +10025,7 @@ static void test_d3d9_gpu_renderer() {
     // triangle, all 64 per draw for a nearer one that covers the target.
     // Neither is ready before its frame has run.
     uint32_t count = 99;
-    CHECK_EQ(host_d9_query_result(1, &count), -1);
+    CHECK_EQ(host_d9_query_result(1, &count, 0), -1);
     host_d9_query_begin(1);
     host_d9_draw(&d); // the far triangle again
     host_d9_query_end(1);
@@ -10038,15 +10038,15 @@ static void test_d3d9_gpu_renderer() {
     d.inline_vertices = (const uint8_t *)near2_tri;
     host_d9_draw(&d);
     host_d9_query_end(2);
-    CHECK_EQ(host_d9_query_result(2, &count), 0);
+    CHECK_EQ(host_d9_query_result(2, &count, 0), 0);
     d9_pixel(RT, 3, 3, p); // runs the frame
-    CHECK_EQ(host_d9_query_result(1, &count), 1);
+    CHECK_EQ(host_d9_query_result(1, &count, 0), 1);
     CHECK_EQ(count, 0u);
-    CHECK_EQ(host_d9_query_result(2, &count), 1);
+    CHECK_EQ(host_d9_query_result(2, &count, 0), 1);
     CHECK_EQ(count, 128u);
     host_d9_query_drop(1);
     host_d9_query_drop(2);
-    CHECK_EQ(host_d9_query_result(1, &count), -1);
+    CHECK_EQ(host_d9_query_result(1, &count, 0), -1);
 
     // Additive blending.
     pl.rs[7] = 0;
@@ -10174,6 +10174,97 @@ static void test_d3d9_gpu_renderer() {
     host_d9_texture_drop(DEPTH);
 }
 
+// GetData's D3DGETDATA_FLUSH. A query polled with FLUSH finishes with no
+// present and no read-back - a renderer may spin on GetData(FLUSH) before it
+// has presented anything - even while a second query is still open on a
+// multisampled target. A poll without FLUSH only looks: it never commits the
+// frame early (the command-buffer count stays put).
+static void test_d3d9_query_flush_gpu() {
+    const uint32_t MS = 90201, MSZ = 90202, Q1 = 201, Q2 = 202;
+    HostD9TextureDesc md{MS, HOST_D9_TEX_2D, 8, 8, 1, 21, HOST_D9_USAGE_RENDERTARGET, 4};
+    HostD9TextureDesc mz{MSZ, HOST_D9_TEX_2D, 8, 8, 1, 75, HOST_D9_USAGE_DEPTH, 4};
+    host_d9_texture_define(&md);
+    host_d9_texture_define(&mz);
+    HostD9Target target{};
+    target.color[0] = {MS, 0, 0};
+    target.depth = {MSZ, 0, 0};
+    int32_t vp[4] = {0, 0, 8, 8};
+    host_d9_clear(&target, vp, 0, nullptr, 7, 0xff000000u, 1.0f, 0);
+    std::vector<uint8_t> vs =
+        d9_words({0xFFFE0101u, 0x0000001Fu, 0x80000000u, 0x900F0000u, 0x00000001u, 0xC00F0000u,
+                  0x90E40000u, 0x00000001u, 0xD00F0000u, 0xA0E40000u, 0x0000FFFFu});
+    std::vector<uint8_t> ps =
+        d9_words({0xFFFF0101u, 0x00000001u, 0x800F0000u, 0x90E40000u, 0x0000FFFFu});
+    const uint8_t decl[16] = {0, 0, 0, 0, 2, 0, 0, 0, 0xff, 0, 0, 0, 17, 0, 0, 0};
+    D9Pipeline pl;
+    pl.rs[7] = 0;  // ZENABLE off: every covered sample passes
+    pl.rs[22] = 1; // CULLMODE none
+    const float cover[9] = {-1, 1, 0.5f, 3, 1, 0.5f, -1, -3, 0.5f};
+    const float red[4] = {1, 0, 0, 1};
+    HostD9Draw d{};
+    d.target = target;
+    memcpy(d.viewport, vp, sizeof vp);
+    d.depth_range[1] = 1.0f;
+    d.vs = vs.data();
+    d.vs_size = (uint32_t)vs.size();
+    d.ps = ps.data();
+    d.ps_size = (uint32_t)ps.size();
+    d.vconst = red;
+    d.vconst_count = 1;
+    d.decl = decl;
+    d.decl_size = sizeof decl;
+    d.decl_id = 1;
+    d.stream[0].stride = 12;
+    d.inline_vertices = (const uint8_t *)cover;
+    d.inline_bytes = sizeof cover;
+    d.primitive = 4;
+    d.primitive_count = 1;
+    d.sampler_state = &pl.sampler_state[0][0];
+    d.render_state = pl.rs;
+    d.render_state_set = (const uint8_t *)pl.rs_set;
+
+    host_d9_query_begin(Q1);
+    host_d9_draw(&d);
+    host_d9_query_end(Q1);
+    host_d9_query_begin(Q2); // still open while Q1 is polled
+    host_d9_draw(&d);
+    uint32_t count = 99;
+    const uint64_t before = host_d9_command_buffers_for_test();
+    for (int i = 0; i < 20; ++i)
+        CHECK_EQ(host_d9_query_result(Q1, &count, 0), 0); // looks only
+    CHECK_EQ(host_d9_command_buffers_for_test(), before);
+    int r = 0;
+    for (int i = 0; i < 5000 && r == 0; ++i) {
+        r = host_d9_query_result(Q1, &count, 1); // D3DGETDATA_FLUSH
+        if (r == 0)
+            os_sleep_us(1000);
+    }
+    CHECK_EQ(r, 1);
+    const uint32_t full = count; // every sample of the 8x8 4x target
+    CHECK(full >= 64u);
+    CHECK_EQ(host_d9_command_buffers_for_test(), before + 1); // one split, not one per poll
+    // The open query carries on in the next command buffer and counts both halves.
+    host_d9_draw(&d);
+    host_d9_query_end(Q2);
+    r = 0;
+    for (int i = 0; i < 5000 && r == 0; ++i) {
+        r = host_d9_query_result(Q2, &count, 1);
+        if (r == 0)
+            os_sleep_us(1000);
+    }
+    CHECK_EQ(r, 1);
+    CHECK_EQ(count, 2 * full);
+    // A finished query answers without committing anything more.
+    const uint64_t after = host_d9_command_buffers_for_test();
+    CHECK_EQ(host_d9_query_result(Q1, &count, 1), 1);
+    CHECK_EQ(count, full);
+    CHECK_EQ(host_d9_command_buffers_for_test(), after);
+    host_d9_query_drop(Q1);
+    host_d9_query_drop(Q2);
+    host_d9_texture_drop(MS);
+    host_d9_texture_drop(MSZ);
+}
+
 // What a draw handed the backend: its constant registers and label.
 struct D9SeenDraw {
     std::vector<float> v, p;
@@ -10213,7 +10304,7 @@ struct D9CaptureBackend final : D9Backend {
     }
     void query_begin(uint32_t) override {}
     void query_end(uint32_t) override {}
-    int query_result(uint32_t, uint32_t *) override {
+    int query_result(uint32_t, uint32_t *, bool) override {
         return -1;
     }
     void query_drop(uint32_t) override {}
@@ -10331,6 +10422,7 @@ int main(int argc, char **argv) {
         }
         auto render = [] {
             test_d3d9_gpu_renderer();
+            test_d3d9_query_flush_gpu();
             test_d3d9_ps11_texm3x2();
             test_d3d8_fixed_gpu();
             test_d3d9_instancing_gpu();

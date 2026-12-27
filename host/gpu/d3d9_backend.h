@@ -46,8 +46,14 @@ class D9Backend {
     virtual void query_begin(uint32_t id) = 0;
     virtual void query_end(uint32_t id) = 0;
     // 1 with *count set, 0 while its frame is still running, -1 for no result.
-    virtual int query_result(uint32_t id, uint32_t *count) = 0;
+    // `flush` is D3DGETDATA_FLUSH: commit the open commands when the query is
+    // still among them. Without it a poll never splits the frame.
+    virtual int query_result(uint32_t id, uint32_t *count, bool flush) = 0;
     virtual void query_drop(uint32_t id) = 0;
+    // Tests: command buffers committed by the renderer's flush so far.
+    virtual uint64_t committed_for_test() const {
+        return 0;
+    }
 
     virtual void probe_next(const char *tag) = 0;
 };

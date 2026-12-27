@@ -93,6 +93,8 @@ void host_d3d_collect_present_targets();
 // Test only: run the Direct3D 9 GPU renderer (d3d9_metal.mm) on `device`.
 // False when the device is not Metal.
 bool host_d9_use_device_for_test(gpu::Device *device);
+// Command buffers the renderer has committed mid-frame (its flushes) so far.
+uint64_t host_d9_command_buffers_for_test();
 
 class D3DRenderer {
   public:
