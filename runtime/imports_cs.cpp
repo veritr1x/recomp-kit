@@ -121,7 +121,10 @@ void worker_main() {
 }
 
 void start() {
-    g_ring = new uint8_t[RING_BYTES];
+    // Slack of one Header past the end: an entry that does not fit before the end leaves a wrap
+    // marker (fn, size) where it would have gone, and that gap can be as small as 8 bytes (every
+    // entry is 8-aligned), less than the marker itself.
+    g_ring = new uint8_t[RING_BYTES + sizeof(Header)];
     g_scratch = heap_alloc(SCRATCH_BYTES, true, 16);
     g_worker = new std::thread(worker_main);
     LOGW("imports: command stream on: deferrable shims run on their own thread (RECOMP_CS=0 turns "
@@ -244,3 +247,12 @@ bool imports_cs_drain() {
         g_drain_hook();
     return waited;
 }
+
+#ifdef POPM_TESTING
+uint64_t imports_cs_tail_for_test() {
+    return g_tail.load(std::memory_order_acquire);
+}
+uint64_t imports_cs_ring_bytes_for_test() {
+    return RING_BYTES;
+}
+#endif

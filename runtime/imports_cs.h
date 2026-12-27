@@ -60,3 +60,9 @@ bool imports_cs_defer(X86 *c, int spec, void (*fn)(X86 *), uint8_t argc);
 // Waits until the worker has run everything queued. Holding the baton; cheap when idle. True
 // when it had to wait.
 bool imports_cs_drain();
+
+#ifdef POPM_TESTING
+// Bytes queued since the start (the ring's write position, unwrapped), and the ring's size.
+uint64_t imports_cs_tail_for_test();
+uint64_t imports_cs_ring_bytes_for_test();
+#endif
