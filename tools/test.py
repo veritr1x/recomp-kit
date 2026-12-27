@@ -45,6 +45,7 @@ PORTABLE_TESTS = [
     "tools/recomp/tests/test_translate_noreturn.py",
     "tools/recomp/tests/test_translate_flags_fuzz.py",
     "tools/recomp/tests/test_translate_flag_plan.py",
+    "tools/recomp/tests/test_translate_x87_fuzz.py",
 ]
 
 
