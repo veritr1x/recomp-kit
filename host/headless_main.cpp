@@ -486,6 +486,13 @@ int audio_idle_wait(double seconds) {
     return rendered;
 }
 
+// The guest's console text (win32_console_echo_set): one whole line per call,
+// written in one go so other threads' output cannot split it.
+static void console_echo_to_stderr(const char *line, size_t length) {
+    fwrite(line, 1, length, stderr);
+    fflush(stderr);
+}
+
 void audio_offline_end() {
     if (!g_audio_offline)
         return;
@@ -650,11 +657,15 @@ int main(int argc, char **argv) {
            g_frames_dir.c_str());
     fflush(stdout);
 
+    // No screen to show a Win32 console window on: its text goes to the log.
+    win32_console_echo_set(console_echo_to_stderr);
+
     // The engine goes into manual rendering mode before the guest starts, so
     // no audio device is ever opened by this host.
     audio_offline_begin();
 
     boot_run();
+    win32_console_echo_flush(); // a last line the guest never ended
 
     audio_offline_end();
 

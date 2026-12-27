@@ -5,8 +5,11 @@
 #include "memory.h"
 #include "gdi_image.h"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
+#include <mutex>
+#include <string>
 
 namespace user32 {
 uint32_t wide_units(const std::string &s) {
@@ -60,7 +63,48 @@ uint32_t deliver_message(X86 *c, uint32_t hwnd, uint32_t msg, uint32_t wp, uint3
     heap_free(tmp);
     return result;
 }
+namespace {
+// win32_console_echo_set (win32.h): the sink, and a partial line held for it.
+std::mutex g_echo_mutex; // guards g_echo_line and every call of the sink
+std::atomic<void (*)(const char *, size_t)> g_echo_sink{nullptr};
+std::string g_echo_line;
+constexpr size_t kEchoMaxLine = 4096; // a partial line longer than this is written out
+
+// One line, one sink call, so a line is never split by other output written
+// between its pieces. Caller holds the mutex.
+void echo_line_locked(void (*sink)(const char *, size_t)) {
+    if (g_echo_line.empty())
+        return;
+    std::string out = "[guest console] " + g_echo_line + "\n";
+    sink(out.data(), out.size());
+    g_echo_line.clear();
+}
+
+void console_echo(const std::string &text) {
+    std::lock_guard<std::mutex> lock(g_echo_mutex);
+    auto sink = g_echo_sink.load();
+    if (!sink)
+        return;
+    for (char c : text) {
+        unsigned char ch = static_cast<unsigned char>(c);
+        if (ch == '\r')
+            continue;
+        if (ch == '\n') {
+            echo_line_locked(sink);
+            continue;
+        }
+        g_echo_line += (ch < 0x20 && ch != '\t') ? '?' : c;
+        if (g_echo_line.size() >= kEchoMaxLine)
+            echo_line_locked(sink);
+    }
+}
+} // namespace
+
 void send_message(X86 *c, bool wide) {
+    // EM_REPLACESEL to a handle that is no window: the text of an edit control
+    // the kit could not create (win32_console_echo_set).
+    if (!wide && arg(c, 1) == 0xc2 && g_echo_sink.load() && arg(c, 3) && !find_window(arg(c, 0)))
+        console_echo(gm_str(arg(c, 3)));
     set_eax(c, deliver_message(c, arg(c, 0), arg(c, 1), arg(c, 2), arg(c, 3), wide));
 }
 void display_rect(uint32_t out) {
@@ -565,4 +609,16 @@ void user32_wide_register() {
                 break;
             }
     }
+}
+
+void win32_console_echo_set(void (*sink)(const char *, size_t)) {
+    std::lock_guard<std::mutex> lock(user32::g_echo_mutex);
+    user32::g_echo_sink.store(sink);
+    user32::g_echo_line.clear();
+}
+
+void win32_console_echo_flush() {
+    std::lock_guard<std::mutex> lock(user32::g_echo_mutex);
+    if (auto sink = user32::g_echo_sink.load())
+        user32::echo_line_locked(sink);
 }

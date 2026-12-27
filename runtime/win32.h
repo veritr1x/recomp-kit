@@ -122,6 +122,20 @@ std::vector<uint32_t> win32_return_chain(uint32_t ebp, size_t max);
 // If `value` points at an object whose vtable carries MSVC RTTI, the class's
 // mangled name; otherwise an empty string.
 std::string win32_describe_pointer(uint32_t value);
+// The guest's console text, for a host with no screen (pop_headless). A Win32
+// program's own console window often writes into an edit control by
+// EM_REPLACESEL; the kit does not model the system "edit" class, so its
+// CreateWindowExA fails, the program keeps a null handle and the text is lost.
+// With `sink` set, the text of every ANSI EM_REPLACESEL sent to a handle that
+// is no window reaches `sink` one line at a time: "[guest console] <line>\n" in
+// a single call ('\r' dropped, other bytes below 0x20 except tab shown as '?',
+// empty lines skipped, a partial line held until its end or 4 KB). nullptr (the
+// default) turns it off and drops a held partial line. The guest sees no
+// difference either way. The sink is called with an internal lock held.
+void win32_console_echo_set(void (*sink)(const char *line, size_t length));
+// Hands a held partial line to the sink (the host's normal end); nothing when
+// none is held or no sink is set.
+void win32_console_echo_flush();
 // Forget the command line handed out so far (tests change RECOMP_GUEST_ARGS).
 void win32_reset_command_line_for_test();
 // Dwords on the stack from `esp` over `bytes` that lie in [lo, hi) and sit right

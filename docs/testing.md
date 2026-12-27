@@ -115,7 +115,8 @@ event timers without a message loop, callback cancellation/replacement,
 worker exit/restart, periodic cadence, pinned time and shutdown.
 
 `message_tests` checks window ownership, thread-specific quit messages,
-PostThreadMessageA/W and a helper's empty GetMessage loop without host ticks.
+PostThreadMessageA/W, a helper's empty GetMessage loop without host ticks,
+and the console echo of EM_REPLACESEL text sent to no window.
 `startup_tests` checks allocation granularity, name/temp buffer sizing,
 shell32 quoting and LocalFree ownership, dotless file searches and the entire
 shim capacity. Quoting golden cases were verified with Windows shell32.
