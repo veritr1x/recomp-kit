@@ -1,7 +1,9 @@
 // imports_cs_tests.cpp - the import command stream (imports_cs.h) without an original image.
 //
 // Deferred calls run in order on the worker from a copy of their pointer data; the ring wraps
-// with a wrap marker in its last bytes.
+// with a wrap marker in its last bytes; imports_cs_wait_idle waits for the worker from the
+// guest thread and from a host thread. With `exit` as the argument: a call still queued when
+// the guest calls ExitProcess runs before the process ends (ctest matches its output).
 #include "../guest.h"
 #include "../imports.h"
 #include "../imports_cs.h"
@@ -34,6 +36,7 @@ struct Seen {
 };
 static std::vector<Seen> g_seen; // written by whichever thread runs the shim, one at a time
 static std::atomic<int> g_slow_ms{0};
+static std::atomic<uint32_t> g_ran{0};
 
 // (a, pointer to n words, n): records a and the first word.
 static void set_shim(X86 *c) {
@@ -44,13 +47,24 @@ static void set_shim(X86 *c) {
     s.first = arg(c, 2) ? rd32(arg(c, 1)) : 0;
     s.on_worker = imports_cs_on_worker();
     g_seen.push_back(s);
+    g_ran.fetch_add(1, std::memory_order_release);
+    if (s.a == 0xe0005417u) {
+        std::printf("imports_cs: the queued call ran\n");
+        std::fflush(stdout);
+    }
     set_eax(c, 0);
 }
 static void get_shim(X86 *c) {
     set_eax(c, (uint32_t)g_seen.size());
 }
 
-int main() {
+static void *wait_idle_from_host(void *) {
+    imports_cs_wait_idle();
+    return nullptr;
+}
+
+int main(int argc, char **argv) {
+    const bool exit_mode = argc > 1 && !strcmp(argv[1], "exit");
     mem_init();
     imports_init();
     win32_init(".");
@@ -63,6 +77,18 @@ int main() {
     const uint32_t set = imports_alloc_trampoline("d3dtest.dll", "Dev::Set", set_shim, 3);
     const uint32_t get = imports_alloc_trampoline("d3dtest.dll", "Dev::Get", get_shim, 0);
     const uint32_t data = heap_alloc(256, true);
+
+    if (exit_mode) {
+        // Queued, slow, then ExitProcess (kernel32 does not wait for the queue as a d3d call
+        // would): the call must still run before the process ends.
+        g_slow_ms = 100;
+        const uint32_t args[] = {0xe0005417u, data, 1};
+        guest_call(c, set, args, 3);
+        const uint32_t code[] = {0};
+        guest_call(c, imports_resolve("kernel32.dll", "ExitProcess"), code, 1);
+        std::printf("imports_cs: ExitProcess returned\n");
+        return 1;
+    }
 
     // Deferred: S_OK at once, run on the worker, in order, from a copy of the pointer data.
     for (uint32_t i = 0; i < 3; ++i) {
@@ -129,6 +155,28 @@ int main() {
         for (uint32_t i = 0; ordered && i < next; ++i)
             ordered = g_seen[i].a == i && g_seen[i].first == 0x5000u + i;
         CHECK(ordered);
+    }
+
+    // imports_cs_wait_idle: everything queued has run when it returns, on the guest thread
+    // and on a host thread (a frame read outside an import), without the guest draining.
+    {
+        g_slow_ms = 30;
+        const uint32_t base = g_ran.load();
+        const uint32_t args[] = {1, data, 1};
+        guest_call(c, set, args, 3);
+        guest_call(c, set, args, 3);
+        imports_cs_wait_idle();
+        CHECK(g_ran.load(std::memory_order_acquire) == base + 2);
+
+        guest_call(c, set, args, 3);
+        guest_call(c, set, args, 3);
+        OsThread *t = os_thread_create(wait_idle_from_host, nullptr, 0);
+        CHECK(t);
+        if (t)
+            os_thread_join(t);
+        CHECK(g_ran.load(std::memory_order_acquire) == base + 4);
+        imports_cs_wait_idle(); // idle: returns at once
+        g_slow_ms = 0;
     }
 
     std::printf("imports_cs: %d checks, %d failures\n", checks, failures);

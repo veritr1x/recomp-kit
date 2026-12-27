@@ -138,6 +138,10 @@ pop_optimize(imports_cs_tests 1)
 pop_test_binary(imports_cs_tests)
 add_test(NAME imports_cs_tests COMMAND imports_cs_tests WORKING_DIRECTORY ${POP_ROOT})
 set_tests_properties(imports_cs_tests PROPERTIES LABELS nogame TIMEOUT 30 ENVIRONMENT RECOMP_CS=1)
+# A call still queued when the guest calls ExitProcess runs before the process ends.
+add_test(NAME imports_cs_exit_tests COMMAND imports_cs_tests exit WORKING_DIRECTORY ${POP_ROOT})
+set_tests_properties(imports_cs_exit_tests PROPERTIES LABELS nogame TIMEOUT 30 ENVIRONMENT RECOMP_CS=1
+  PASS_REGULAR_EXPRESSION "the queued call ran")
 add_executable(loader_module_tests tests/loader_module_tests.cpp tests/stub_recomp_call.cpp)
 target_link_libraries(loader_module_tests PRIVATE recomp_platform recomp_runtime_testing)
 target_compile_options(loader_module_tests PRIVATE ${POP_WARN_HOST})

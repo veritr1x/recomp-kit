@@ -60,6 +60,10 @@ bool imports_cs_defer(X86 *c, int spec, void (*fn)(X86 *), uint8_t argc);
 // Waits until the worker has run everything queued. Holding the baton; cheap when idle. True
 // when it had to wait.
 bool imports_cs_drain();
+// Waits until the worker has run everything queued so far, without the drain hook: for code that
+// must not run beside a queued call but is not an import that drains (process exit, a device
+// reset, a host thread reading the render queue). Any thread but the worker; cheap when idle.
+void imports_cs_wait_idle();
 
 #ifdef POPM_TESTING
 // Bytes queued since the start (the ring's write position, unwrapped), and the ring's size.

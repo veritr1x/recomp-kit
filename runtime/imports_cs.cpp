@@ -14,6 +14,7 @@
 #include "../platform/os.h"
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
@@ -58,7 +59,7 @@ std::mutex g_m;
 std::condition_variable g_cv;      // the worker sleeps here when the ring is empty
 std::condition_variable g_idle_cv; // a drain sleeps here
 std::atomic<bool> g_sleeping{false};
-std::atomic<bool> g_draining{false};
+std::atomic<int> g_draining{0}; // threads waiting for the worker to empty the ring
 void (*g_drain_hook)() = nullptr;
 thread_local bool t_worker = false;
 
@@ -95,7 +96,7 @@ void worker_main() {
     for (;;) {
         uint64_t tail = g_tail.load(std::memory_order_acquire);
         if (head == tail) {
-            if (g_draining.load(std::memory_order_seq_cst)) {
+            if (g_draining.load(std::memory_order_seq_cst) > 0) {
                 std::lock_guard<std::mutex> lock(g_m);
                 g_idle_cv.notify_all();
             }
@@ -236,16 +237,35 @@ bool imports_cs_drain() {
             if (g_head.load(std::memory_order_acquire) == tail)
                 break;
         if (g_head.load(std::memory_order_acquire) != tail) {
-            g_draining.store(true, std::memory_order_seq_cst);
+            g_draining.fetch_add(1, std::memory_order_seq_cst);
             std::unique_lock<std::mutex> lock(g_m);
             g_cv.notify_one();
             g_idle_cv.wait(lock, [&] { return g_head.load(std::memory_order_acquire) == tail; });
-            g_draining.store(false, std::memory_order_relaxed);
+            g_draining.fetch_sub(1, std::memory_order_seq_cst);
         }
     }
     if (g_drain_hook)
         g_drain_hook();
     return waited;
+}
+
+void imports_cs_wait_idle() {
+    if (t_worker)
+        return;
+    // Nothing was ever queued before the worker starts, so an unstarted stream returns here.
+    const uint64_t want = g_tail.load(std::memory_order_acquire);
+    if (g_head.load(std::memory_order_acquire) >= want)
+        return;
+    g_draining.fetch_add(1, std::memory_order_seq_cst);
+    {
+        std::unique_lock<std::mutex> lock(g_m);
+        g_cv.notify_one();
+        // Timed: from a thread that is not the producer, the guest may keep queueing, and the
+        // worker signals only when the ring is empty.
+        while (g_head.load(std::memory_order_acquire) < want)
+            g_idle_cv.wait_for(lock, std::chrono::milliseconds(1));
+    }
+    g_draining.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 #ifdef POPM_TESTING
