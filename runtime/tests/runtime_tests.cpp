@@ -52,6 +52,24 @@ static bool check(bool ok, const char *fmt, ...) {
     return ok;
 }
 
+// Whether the mapped image's resource directory has an entry of this integer
+// type. Not every executable ships every resource type (some have no
+// RT_VERSION), so checks that read the game's own version block skip there.
+static bool image_has_resource_type(uint32_t type) {
+    uint32_t image = loader_image_base();
+    if (!image || !gm_valid(image, 0x40))
+        return false;
+    uint32_t opt = image + rd32(image + 0x3c) + 24;
+    uint32_t root = image + rd32(opt + 112), size = rd32(opt + 116);
+    if (!size || !gm_valid(root, 16))
+        return false;
+    uint32_t named = rd16(root + 12), ids = rd16(root + 14);
+    for (uint32_t k = named; k < named + ids; ++k)
+        if (gm_valid(root + 16 + 8 * k, 8) && rd32(root + 16 + 8 * k) == type)
+            return true;
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Shim call helper: pushes args and a return address, then dispatches.
 // ---------------------------------------------------------------------------
@@ -5440,12 +5458,22 @@ static void test_kernel32_wide() {
           "WaitForMultipleObjectsEx uses the existing wait body");
     call_import(&c, "KERNEL32.dll", "CloseHandle", {event});
     section("kernel32 wide resources");
+    const bool has_version = image_has_resource_type(16);
+    auto version_check = [&](bool ok, const char *what) {
+        if (has_version)
+            check(ok, "%s", what);
+        else {
+            printf("  [skip] image has no RT_VERSION resource: %s\n", what);
+            ++g_skips;
+        }
+    };
     uint32_t r = call_import(&c, "KERNEL32.dll", "FindResourceW", {0, 1, 16});
-    check(r != 0, "FindResourceW(VS_VERSION_INFO)");
+    version_check(r != 0, "FindResourceW(VS_VERSION_INFO)");
     uint32_t size = call_import(&c, "KERNEL32.dll", "SizeofResource", {0, r});
     uint32_t data = call_import(&c, "KERNEL32.dll", "LoadResource", {0, r});
-    check(size > 0x34 && data != 0 && gm_valid(data, size) && rd32(data + 40) == 0xfeef04bdu,
-          "the loaded resource is a VS_VERSIONINFO (size %u)", size);
+    version_check(size > 0x34 && data != 0 && gm_valid(data, size) &&
+                      rd32(data + 40) == 0xfeef04bdu,
+                  "the loaded resource is a VS_VERSIONINFO");
 
     check(call_import(&c, "KERNEL32.dll", "LockResource", {data}) == data,
           "LockResource preserves the guest address");
@@ -5453,20 +5481,20 @@ static void test_kernel32_wide() {
           "FreeResource leaves image-backed resources loaded");
     gm_put_wstr(s, "#16", 64);
     gm_put_wstr(s + 128, "#1", 64);
-    check(r && call_import(&c, "KERNEL32.dll", "FindResourceW",
-                           {loader_image_base(), s + 128, s}) == r,
-          "resource integer strings resolve like IDs");
+    version_check(r && call_import(&c, "KERNEL32.dll", "FindResourceW",
+                                   {loader_image_base(), s + 128, s}) == r,
+                  "resource integer strings resolve like IDs");
     check(call_import(&c, "KERNEL32.dll", "FindResourceW", {0, 0xffff, 16}) == 0,
           "missing resource returns zero");
     uint32_t resource_cb =
         imports_alloc_trampoline("test", "resource_enum", resource_enum_callback, 4);
     g_resource_names.clear();
-    check(call_import(&c, "KERNEL32.dll", "EnumResourceNamesW", {0, 16, resource_cb, 0x1234}) ==
-                  1 &&
-              std::find(g_resource_names.begin(), g_resource_names.end(), "#1") !=
-                  g_resource_names.end() &&
-              g_resource_type == 16 && g_resource_param == 0x1234,
-          "EnumResourceNamesW passes names, type and caller data to the guest");
+    version_check(
+        call_import(&c, "KERNEL32.dll", "EnumResourceNamesW", {0, 16, resource_cb, 0x1234}) == 1 &&
+            std::find(g_resource_names.begin(), g_resource_names.end(), "#1") !=
+                g_resource_names.end() &&
+            g_resource_type == 16 && g_resource_param == 0x1234,
+        "EnumResourceNamesW passes names, type and caller data to the guest");
     // Replace only guest-memory directory bytes temporarily, then restore them.
     // The real image stays pinned on disk; this fixture exercises names and
     // corrupt offsets that need not occur in a particular game's resources.
@@ -6907,17 +6935,22 @@ static void test_delphi_dlls() {
                       {hk, s + 0x500, 0, 0, s + 0x700, s + 0x600}) == 0 &&
               gm_str(s + 0x700) == "value",
           "RegQueryValueExA reads what RegSetValueExW wrote");
-    // version.dll W over the image's own resource.
-    gm_put_wstr(s, RECOMP_EXECUTABLE, 128);
-    uint32_t size = call_import(&c, "VERSION.dll", "GetFileVersionInfoSizeW", {s, 0});
-    check(size > 0, "GetFileVersionInfoSizeW = %u", size);
-    check(call_import(&c, "VERSION.dll", "GetFileVersionInfoW", {s, 0, size, s + 0x1000}) == 1,
-          "GetFileVersionInfoW");
-    gm_put_wstr(s + 0x800, "\\", 8);
-    check(call_import(&c, "VERSION.dll", "VerQueryValueW",
-                      {s + 0x1000, s + 0x800, s + 0x900, s + 0x904}) == 1 &&
-              rd32(rd32(s + 0x900)) == 0xfeef04bdu,
-          "VerQueryValueW(\\) finds VS_FIXEDFILEINFO");
+    // version.dll W over the image's own resource, when the image has one.
+    if (image_has_resource_type(16)) {
+        gm_put_wstr(s, RECOMP_EXECUTABLE, 128);
+        uint32_t size = call_import(&c, "VERSION.dll", "GetFileVersionInfoSizeW", {s, 0});
+        check(size > 0, "GetFileVersionInfoSizeW = %u", size);
+        check(call_import(&c, "VERSION.dll", "GetFileVersionInfoW", {s, 0, size, s + 0x1000}) == 1,
+              "GetFileVersionInfoW");
+        gm_put_wstr(s + 0x800, "\\", 8);
+        check(call_import(&c, "VERSION.dll", "VerQueryValueW",
+                          {s + 0x1000, s + 0x800, s + 0x900, s + 0x904}) == 1 &&
+                  rd32(rd32(s + 0x900)) == 0xfeef04bdu,
+              "VerQueryValueW(\\) finds VS_FIXEDFILEINFO");
+    } else {
+        printf("  [skip] image has no RT_VERSION resource: version.dll over the image\n");
+        ++g_skips;
+    }
     // The rest answer as documented for a machine with nothing attached.
     wr32(s + 0xa00, 0);
     check(call_import(&c, "WINSPOOL.DRV", "EnumPrintersW", {2, 0, 2, 0, 0, s + 0xa04, s + 0xa00}) ==
