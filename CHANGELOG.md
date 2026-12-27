@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Win32 waits: `SetEvent`, `ReleaseSemaphore`, `ReleaseMutex`, the runtime's
+  own event signal and a host-thread signal satisfy the threads already parked
+  on the object inside the call, as Windows does. A `ResetEvent`, or a
+  zero-timeout wait by the releaser, right after the call no longer takes the
+  object back before a waiter runs; a manual-reset event set and reset in one
+  slice used to leave its waiter blocked for good.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh

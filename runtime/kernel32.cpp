@@ -511,8 +511,14 @@ bool win32_reset_event(uint32_t handle) {
 }
 
 namespace {
-void pulse_event(HObj *o); // with the scheduler, below
+void pulse_event(HObj *o);           // with the scheduler, below
+void set_event(HObj *o, uint32_t h); // with the scheduler, below
+void release_waiters(uint32_t h);    // with the scheduler, below
 } // namespace
+// The runtime's own SetEvent / PulseEvent (timer callbacks). Call it only on the thread that
+// holds the baton (a guest thread inside a shim) and without g_sched_m held: it touches the
+// handle table and takes the scheduler lock itself. A host thread signals with
+// guest_event_signal_from_host instead.
 bool win32_signal_event(uint32_t handle, bool pulse) {
     HObj *o = handle_get(handle, H_EVENT);
     if (!o)
@@ -520,7 +526,7 @@ bool win32_signal_event(uint32_t handle, bool pulse) {
     if (pulse)
         pulse_event(o);
     else
-        o->signalled = true;
+        set_event(o, handle);
     return true;
 }
 
@@ -1983,6 +1989,7 @@ void k_ReleaseSemaphore(X86 *c) {
         return;
     }
     o->count += n;
+    release_waiters(arg(c, 0));
     set_eax(c, 1);
 }
 
@@ -2012,7 +2019,7 @@ void k_ReleaseMutex(X86 *c) {
         --o->owner_recursion;
     if (!o->owner_recursion) {
         o->owner_tid = 0;
-        sched_wake_all();
+        release_waiters(arg(c, 0));
     }
     set_eax(c, 1);
 }
@@ -2035,10 +2042,8 @@ void k_PulseEvent(X86 *c) {
 
 void k_SetEvent(X86 *c) {
     HObj *o = handle_get(arg(c, 0), H_EVENT);
-    if (o) {
-        o->signalled = true;
-        sched_wake_all();
-    }
+    if (o)
+        set_event(o, arg(c, 0));
     set_eax(c, o ? 1 : 0);
 }
 
@@ -2433,6 +2438,13 @@ void sched_forget_guest_entry() {
     g_guest_entry_begun = false;
     g_sched_m.unlock();
 }
+bool sched_thread_waiting_for_test(uint32_t thread_handle) {
+    std::lock_guard<std::mutex> held(g_sched_m);
+    for (const GuestThread *t : threads())
+        if (t->handle == thread_handle)
+            return t->blocked && t->wait_kind == W_OBJECTS;
+    return false;
+}
 #endif
 
 void sched_registry_lock() {
@@ -2824,22 +2836,47 @@ bool sched_satisfy_locked(GuestThread *t) {
     return true;
 }
 
-// Caller holds g_sched_m.  Releases every blocked thread whose wait can now
-// complete or whose deadline has passed.
+// Caller holds g_sched_m and the baton (or nobody holds the baton). Satisfies, there and
+// then, the blocked threads whose wait includes `handle` and can now complete. Windows does
+// this inside SetEvent, ReleaseSemaphore and ReleaseMutex; leaving it to the next scheduling
+// pass let the releaser reset or re-take the object before the waiter ran, and a waiter
+// parked on a manual-reset event that was set and reset in one slice never woke.
+// sched_satisfy_locked takes the object for each waiter it releases, so an auto-reset event,
+// a free mutex or a one-count semaphore goes to the first waiter in thread order only, and a
+// wait-all is satisfied only once all of its objects are. A released thread is merely
+// runnable: it runs when the baton reaches it.
+void release_waiters_locked(uint32_t handle) {
+    for (GuestThread *t : threads()) {
+        if (!t->blocked || t->wait_kind != W_OBJECTS)
+            continue;
+        bool waits_here = false;
+        for (uint32_t i = 0; i < t->wait_n && !waits_here; ++i)
+            waits_here = t->wait_h[i] == handle;
+        if (waits_here)
+            sched_satisfy_locked(t);
+    }
+}
+
 // Caller holds g_sched_m AND the baton, so touching the handle table is safe:
-// no other guest thread is running guest code.
+// no other guest thread is running guest code. Each queued host signal is a SetEvent: it
+// releases the threads parked on the event at once (release_waiters_locked), or a ResetEvent
+// by the guest before the next pass would lose it.
 void apply_host_signals_locked() {
     if (g_host_signals.empty())
         return;
     for (uint32_t h : g_host_signals) {
         HObj *o = handle_get(h, H_EVENT);
-        if (o)
+        if (o) {
             o->signalled = true;
+            release_waiters_locked(h);
+        }
     }
     g_host_signals.clear();
     g_host_signals_pending.store(false, std::memory_order_release);
 }
 
+// Caller holds g_sched_m.  Releases every blocked thread whose wait can now
+// complete or whose deadline has passed.
 void sched_expire_locked() {
     apply_host_signals_locked();
     double now = sched_now();
@@ -3640,6 +3677,28 @@ void pulse_event(HObj *o) {
         if (t->blocked && t->wait_kind == W_OBJECTS)
             sched_satisfy_locked(t);
     o->signalled = false;
+    sched_notify_object_locked();
+    g_sched_m.unlock();
+}
+
+// SetEvent's body (k_SetEvent, win32_signal_event): the threads already waiting on the event
+// are satisfied now, every one of them for a manual-reset event, the first for an auto-reset
+// one, which that wait takes.
+void set_event(HObj *o, uint32_t handle) {
+    g_sched_m.lock();
+    o->signalled = true;
+    release_waiters_locked(handle);
+    sched_notify_object_locked();
+    g_sched_m.unlock();
+}
+
+// ReleaseSemaphore / ReleaseMutex, after the count or the owner has changed: the object goes
+// to the threads already parked on it (a semaphore to as many waiters as it has counts, a
+// free mutex to one waiter, which then owns it), so the releaser's own zero-timeout wait
+// right after cannot take it back from them.
+void release_waiters(uint32_t handle) {
+    g_sched_m.lock();
+    release_waiters_locked(handle);
     sched_notify_object_locked();
     g_sched_m.unlock();
 }

@@ -305,6 +305,9 @@ void sched_nest_leave();
 // Compiled ONLY into a test binary: it resets a safety latch, and a latch that
 // production code can reset is not one. A real run enters the guest once.
 void sched_forget_guest_entry();
+// True while the guest thread with this handle is parked in a Wait* on objects. A test
+// polls it to know a waiter has registered before it signals.
+bool sched_thread_waiting_for_test(uint32_t thread_handle);
 #endif
 // The scheduler's own mutex, taken for a registry mutation only. Nothing may
 // call a mod callback or run guest code while holding it.
