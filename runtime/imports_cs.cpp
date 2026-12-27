@@ -56,9 +56,14 @@ std::atomic<uint64_t> g_head{0}; // consumed (run) bytes
 std::atomic<uint64_t> g_tail{0}; // produced bytes
 uint32_t g_scratch = 0;          // guest block the worker builds frames in
 std::thread *g_worker = nullptr;
-std::mutex g_m;
-std::condition_variable g_cv;      // the worker sleeps here when the ring is empty
-std::condition_variable g_idle_cv; // a drain sleeps here
+// Never destroyed: the worker is still parked on them when the process exits, and glibc's
+// pthread_cond_destroy, run by the exit handlers, waits for its waiters, so a program
+// returning from main after the stream started would hang there.
+std::mutex &g_m = *new std::mutex;
+// The worker sleeps here when the ring is empty.
+std::condition_variable &g_cv = *new std::condition_variable;
+// A drain sleeps here.
+std::condition_variable &g_idle_cv = *new std::condition_variable;
 std::atomic<bool> g_sleeping{false};
 std::atomic<int> g_draining{0}; // threads waiting for the worker to empty the ring
 void (*g_drain_hook)() = nullptr;
