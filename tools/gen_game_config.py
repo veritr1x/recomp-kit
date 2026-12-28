@@ -110,6 +110,7 @@ def render_header(cfg):
     lines.append("#define RECOMP_FLIP_WAITS_FOR_REFRESH %d" % (1 if wait else 0))
     lines.append("#define RECOMP_FLIP_HZ %du" % (wait if type(wait) is int and not isinstance(wait, bool) else 0))
     lines.append("#define RECOMP_BUNDLE_EXCLUDE %s" % c_string_list(cfg["bundle"]["exclude"]))
+    lines.append("#define RECOMP_D3D_LEGACY_WRITEBACK %d" % (1 if cfg["direct3d"]["legacy_writeback"] else 0))
     for key, value in sorted(cfg.get("hooks", {}).items()):
         macro = "RECOMP_HOOK_" + key.upper()
         if isinstance(value, list):

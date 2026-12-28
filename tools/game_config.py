@@ -408,6 +408,13 @@ def load(game_dir):
             raise ValueError("%s: [translate] overrides names no file: %s" % (source, path))
         cfg["overrides_header"] = path
     cfg["aux_modules"] = load_aux_modules(cfg, game_dir, source)
+    # Every Direct3D draw is written back into the guest's surface memory
+    # before a CPU read (the RECOMP_LEGACY_WRITEBACK=1 path) by default: for a
+    # game that presents by blitting its 3D back buffer to the primary
+    # (NetImmerse's windowed-style present), which the GPU-resident path
+    # shows as black.
+    if not isinstance(d3d.setdefault("legacy_writeback", False), bool):
+        raise ValueError("%s: [direct3d] legacy_writeback must be true or false" % source)
     return cfg
 
 
