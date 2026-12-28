@@ -98,11 +98,13 @@ def export_listings(ghidra, java_home, annotations, cfg):
     output.mkdir(parents=True, exist_ok=True)
     command = [
         ghidra / "support/analyzeHeadless", project, cfg["game"]["app_name"],
-        "-import", cfg["developer_exe_path"], "-noanalysis", "-deleteProject",
+        "-import", cfg["developer_exe_path"], "-deleteProject",
         "-scriptPath", ROOT / "tools",
     ]
+    # Annotations carry their own function list, so Ghidra's auto-analysis is
+    # skipped; without them it is what discovers the functions.
     if annotations is not None:
-        command += ["-postScript", "ImportAnnotations.java", annotations]
+        command += ["-noanalysis", "-postScript", "ImportAnnotations.java", annotations]
     command += ["-postScript", "ExportProgram.java", output]
     run(command, env=env)
     index = listings / "functions.tsv"

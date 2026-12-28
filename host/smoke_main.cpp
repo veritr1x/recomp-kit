@@ -176,16 +176,19 @@ double nonblack_ratio(const uint8_t *rgb, int w, int h) {
     return n ? (double)lit / (double)n : 0.0;
 }
 
-// The script's pointer steps are in display-mode space, which they assume does
-// not move under them. Compare the mode with the mode: g_last_w/h is the size
-// of the last frame the device presented, and a Direct3D 9 device renders at
-// the window's own scale, so the two differ by design wherever a game draws
-// larger than the mode it reports.
+// The script's pointer steps are in display-mode space. Compare the mode with
+// the mode: g_last_w/h is the size of the last frame the device presented, and
+// a Direct3D 9 device renders at the window's own scale, so the two differ by
+// design wherever a game draws larger than the mode it reports. A game may
+// change mode while the script runs (films at the desktop's size, then its
+// own mode); later pointer steps are in the new mode, and the change is said.
 void pointer_space(uint32_t *w, uint32_t *h) {
     uint32_t bpp = 0;
     win32_display_mode(w, h, &bpp);
     static uint32_t mode_w = 0, mode_h = 0;
-    assert((!mode_w && !mode_h) || (*w == mode_w && *h == mode_h));
+    if ((mode_w || mode_h) && (*w != mode_w || *h != mode_h))
+        fprintf(stderr, "[smoke] display mode %ux%u -> %ux%u: pointer steps follow it\n", mode_w,
+                mode_h, *w, *h);
     mode_w = *w;
     mode_h = *h;
 }
