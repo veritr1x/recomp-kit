@@ -493,7 +493,15 @@ HostGuestPointer host_guest_pointer_resolve(const uint8_t *arena, uint32_t size,
     return p;
 }
 
+// The guest moved the cursor itself (SetCursorPos, with [system]
+// follow_cursor_warps): the pointer is there now, and motion continues from it.
+void pointer_warped(int32_t x, int32_t y) {
+    g_cursor_x = clamp_to(x, g_mode_w - 1);
+    g_cursor_y = clamp_to(y, g_mode_h - 1);
+}
+
 void host_pointer_set_mode(int w, int h) {
+    host_set_cursor_warp_hook(pointer_warped);
     if (w > 0)
         g_mode_w = w;
     if (h > 0)

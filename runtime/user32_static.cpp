@@ -127,5 +127,6 @@ void ensure_system_classes() {
     wc.atom = 0xc000 + uint32_t(classes().size());
     classes()["static"] = wc;
     classes()["#atom" + std::to_string(wc.atom)] = wc;
+    register_control_classes();
 }
 } // namespace user32

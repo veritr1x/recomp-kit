@@ -341,6 +341,13 @@ def load(game_dir):
         raise ValueError("%s: [settings] rows may name only %s, not %s"
                          % (source, ", ".join(SETTINGS_ROWS), ", ".join(map(repr, unknown))))
     settings["rows"] = rows
+    # [input] own_cursor: the game draws its own pointer into its frames and
+    # sets no cursor of its own, so the host hides the system pointer over the
+    # game while the guest's cursor is none (host/sdl/main.cpp, web player).
+    input_cfg = cfg.setdefault("input", {})
+    if (not isinstance(input_cfg, dict) or set(input_cfg) - {"own_cursor"}
+            or not isinstance(input_cfg.setdefault("own_cursor", False), bool)):
+        raise ValueError("%s: [input] own_cursor must be true or false" % source)
     launcher = cfg.setdefault("launcher", {})
     launcher.setdefault("title", game["name"])
     launcher.setdefault("store", "")
@@ -385,6 +392,10 @@ def load(game_dir):
             raise ValueError("%s: [translate] overrides names no file: %s" % (source, path))
         cfg["overrides_header"] = path
     cfg["aux_modules"] = load_aux_modules(cfg, game_dir, source)
+    # The guest's SetCursorPos moves the pointer for good (runtime/user32.cpp):
+    # for a game that reads relative motion by re-centring the cursor.
+    if not isinstance(cfg["system"].setdefault("follow_cursor_warps", False), bool):
+        raise ValueError("%s: [system] follow_cursor_warps must be true or false" % source)
     return cfg
 
 

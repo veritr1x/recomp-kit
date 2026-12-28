@@ -615,6 +615,15 @@ double metric(const char *name, int32_t entity_id = -1) {
         return g_audio_plays;
     if (!strcmp(name, "audio_peak"))
         return g_audio_peak;
+    // [input] own_cursor: 1 while the windowed hosts would hide the system
+    // pointer over the game (the guest's cursor is none and it has presented
+    // frames); the window-side half (focus, the settings page) is theirs.
+    if (!strcmp(name, "own_cursor")) {
+#ifndef RECOMP_OWN_CURSOR
+#define RECOMP_OWN_CURSOR 0
+#endif
+        return RECOMP_OWN_CURSOR && host_cursor_handle() == 0 && g_presents > 0 ? 1.0 : 0.0;
+    }
     // The best any frame the device produced ever reached, not the best a dump
     // happened to catch.
     if (!strcmp(name, "scene_nonblack"))
@@ -705,7 +714,17 @@ void post(uint32_t msg, uint32_t wparam, uint32_t lparam) {
         host_post_message(hwnd, msg, wparam, lparam);
 }
 
+// [system] follow_cursor_warps: the guest moved the cursor, so the script's
+// pointer is there now and the next move starts from it.
+void script_pointer_warped(int32_t x, int32_t y) {
+    uint32_t width, height;
+    pointer_space(&width, &height);
+    g_pointer_x = int32_t(std::clamp<int64_t>(x, 0, width - 1));
+    g_pointer_y = int32_t(std::clamp<int64_t>(y, 0, height - 1));
+}
+
 void move_by(int32_t dx, int32_t dy) {
+    host_set_cursor_warp_hook(script_pointer_warped);
     // The absolute position the host reports is clamped to the guest's frame,
     // because that is what a cursor position means; the delta is not, because
     // that is what a mouse actually produced. A script pins the game's own

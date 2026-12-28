@@ -49,6 +49,9 @@ struct Window {
     // know whether it is empty, which is what UpdateWindow and BeginPaint act
     // on. Showing a window invalidates it, painting it validates it.
     bool update_pending = false;
+    // Whether that region also wants its background erased: BeginPaint sends
+    // WM_ERASEBKGND first. Showing a window and InvalidateRect(.., TRUE) set it.
+    bool erase_pending = false;
     // SetLayeredWindowAttributes: LWA_COLORKEY (1) makes every pixel of that
     // colour transparent, LWA_ALPHA (2) applies one opacity to the whole
     // window. Both are honoured where the window surfaces are composited.
@@ -86,6 +89,16 @@ void pump_window_timers();
 // Whether some visible window has an update region a paint would answer.
 bool paint_pending();
 void window_created(uint32_t hwnd);
+// ShowWindow's activation: showing a top-level window activates it, hiding the
+// active one hands activation to its owner. Both sides get WM_ACTIVATE.
+void window_visibility_changed(X86 *c, uint32_t hwnd, bool shown, bool activate);
+// SetFocus: the keyboard to `hwnd` (0 for none), with WM_KILLFOCUS and WM_SETFOCUS.
+void focus_window(X86 *c, uint32_t hwnd);
+// A brush's colour, system colour brushes (COLOR_* + 1, GetSysColorBrush) included.
+bool any_brush_color(uint32_t brush, uint32_t *pixel);
+// WH_CBT hooks hear HCBT_CREATEWND for a window being made, before its
+// WM_NCCREATE; true when one refuses it. MFC attaches its C++ windows here.
+bool cbt_create_refused(X86 *c, uint32_t hwnd, uint32_t createstruct);
 // Siblings in back-to-front stacking order, respecting WS_EX_TOPMOST.
 std::vector<uint32_t> window_z_order(uint32_t parent);
 void reorder_window(uint32_t hwnd, uint32_t after);
@@ -93,10 +106,28 @@ void pump_mouse_input(X86 *c);
 void forget_window_services(uint32_t hwnd);
 bool destroy_window(X86 *c, uint32_t hwnd);
 void client_origin(uint32_t hwnd, int32_t *x, int32_t *y);
+// The runtime-drawn menu bar of a top-level window with a menu (0 without one),
+// drawn over the composited screen; see user32_vcl.cpp.
+int menu_bar_height(const Window *w);
+void draw_menu_bars(uint32_t *argb, int w, int h, int32_t origin_x, int32_t origin_y);
+// A message box or dialog the runtime draws is up: a frame has to go out to
+// show it even when no window has drawn anything yet.
+bool modal_overlay_shown();
+bool menu_key_escape();
+// MessageBox shown over the game until answered; 0 when there is no host.
+// A modal dialog's static text, set by its procedure; false for other windows.
+bool dialog_set_text(uint32_t hwnd, uint32_t id, const std::string &text);
+uint32_t message_box_modal(X86 *c, const std::string &title, const std::string &text,
+                           uint32_t type);
 void display_rect(uint32_t out);
 void alias_ansi(X86 *c, const char *name);
 // Registers the system control classes (STATIC) on first use.
 void ensure_system_classes();
+// BUTTON, EDIT, COMBOBOX and the combo box's list (user32_controls.cpp), with them.
+void register_control_classes();
+// A menu from the module's resources by ID (non-zero) or by name, or 0: what
+// LoadMenuA builds, and what a window class names for its top-level windows.
+uint32_t load_menu_resource(uint32_t id, const std::string &name);
 } // namespace user32
 void user32_wide_register();
 

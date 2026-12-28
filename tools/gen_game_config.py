@@ -61,6 +61,7 @@ def render_header(cfg):
     lines.append("#define RECOMP_DESKTOP_WIDTH %du" % width)
     lines.append("#define RECOMP_DESKTOP_HEIGHT %du" % height)
     lines.append("#define RECOMP_MEMORY_MB %du" % cfg["system"]["memory_mb"])
+    lines.append("#define RECOMP_OWN_CURSOR %d" % (1 if cfg["input"]["own_cursor"] else 0))
     adapter = cfg["d3d9"]["adapter"]
     for key in ("vendor_id", "device_id", "video_memory_mb"):
         lines.append("#define RECOMP_ADAPTER_%s %du" % (key.upper(), adapter[key]))
@@ -104,6 +105,7 @@ def render_header(cfg):
     lines.append("#define RECOMP_LAUNCHER_MIN_FREE_MB %du" % launcher["min_free_mb"])
     lines.append("#define RECOMP_REQUIRED_DIRS %s" % c_string_list(cfg["setup"]["required_dirs"]))
     lines.append("#define RECOMP_BUNDLE_EXCLUDE %s" % c_string_list(cfg["bundle"]["exclude"]))
+    lines.append("#define RECOMP_FOLLOW_CURSOR_WARPS %d" % (1 if cfg["system"]["follow_cursor_warps"] else 0))
     for key, value in sorted(cfg.get("hooks", {}).items()):
         macro = "RECOMP_HOOK_" + key.upper()
         if isinstance(value, list):

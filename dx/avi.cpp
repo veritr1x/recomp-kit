@@ -480,6 +480,14 @@ void close_codec(X86 *c) {
     set_eax(c, uint32_t(-8));
 }
 #endif
+// AVIStreamOpenFromFileA(stream*, file, type, param, mode, handler): the
+// one-call open, and the frame decompressor behind AVIStreamGetFrame, are not
+// here yet: the open fails cleanly, so a game draws without that film.
+void open_stream_from_file(X86 *c) {
+    if (arg(c, 0) && gm_valid(arg(c, 0), 4))
+        wr32(arg(c, 0), 0);
+    set_eax(c, bad);
+}
 #define AVI(name, n, fn) {"AVIFIL32.dll", #name, n, fn}
 const ImportShim shims[] = {AVI(AVIFileInit, 0, noop),
                             AVI(AVIFileExit, 0, noop),
@@ -495,6 +503,10 @@ const ImportShim shims[] = {AVI(AVIFileInit, 0, noop),
                             AVI(AVIStreamFindSample, 3, find_sample),
                             AVI(AVIStreamSampleToTime, 2, sample_to_time),
                             AVI(AVIStreamTimeToSample, 2, time_to_sample),
+                            AVI(AVIStreamOpenFromFileA, 6, open_stream_from_file),
+                            AVI(AVIStreamGetFrameOpen, 2, nullptr),
+                            AVI(AVIStreamGetFrame, 2, nullptr),
+                            {"MSVFW32.dll", "ICImageDecompress", 5, nullptr},
                             {"MSVFW32.dll", "ICLocate", 5, locate},
                             {"MSVFW32.dll", "ICDecompress", ARGC_CDECL, decompress},
                             {"MSVFW32.dll", "ICSendMessage", 4, send_message},
