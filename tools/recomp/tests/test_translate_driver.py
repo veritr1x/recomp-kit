@@ -797,6 +797,8 @@ def test_except_calls_push_decoded_returns_after_short_jump(tmp_path, monkeypatc
     ("50 58 5a ff e2", True),                     # balanced push/pop before return
     ("66 50 66 58 5a ff e2", True),               # 16-bit stack slots
     ("55 89 e5 83 ec 08 c9 5a ff e2", True),      # LEAVE restores entry ESP
+    ("c8 08 00 00 c9 5a ff e2", True),            # ENTER's frame, then LEAVE
+    ("6a 00 07 5a ff e2", True),                  # POP ES takes the 32-bit slot PUSH made
     ("5a 8b 64 24 2c 31 c0 ff e2", True),         # unknown ESP preserves EDX
     ("5a 75 01 90 ff e2", True),                  # agreeing control-flow paths
     ("ba 00 11 60 00 ff e2", False),              # ordinary computed jump

@@ -639,6 +639,17 @@ CASES += [
          "df28 df3a d9e8 df7a08 c3", integer_copy_setup),
 ]
 CASES += [
+    Case("PUSHA and POPA with the operand-size prefix move 16-bit words", 0x0D02FE00,
+         [(0x0, "PUSHA"), (0x2, "MOV dword ptr [ECX],ESP"), (0x4, "MOV EAX,0xffffffff"),
+          (0x9, "MOV EBX,0xffffffff"), (0xe, "POPA"), (0x10, "RET")],
+         "66 60  89 21  B8 FF FF FF FF  BB FF FF FF FF  66 61  C3",
+         lambda rng: {"regs": rand_regs(rng, ECX=SCRATCH + 0x40)}),
+    Case("ENTER builds a frame that LEAVE takes down", 0x0D02FF00,
+         [(0x0, "ENTER 0x10,0x0"), (0x4, "MOV dword ptr [EBP + -0x4],ECX"),
+          (0x7, "MOV EAX,dword ptr [EBP + -0x4]"), (0xa, "MOV EDX,EBP"), (0xc, "LEAVE"), (0xd, "RET")],
+         "C8 10 00 00  89 4D FC  8B 45 FC  89 EA  C9  C3", lambda rng: {"regs": rand_regs(rng)}),
+]
+CASES += [
     Case("FILD %s sign extends into qword" % size, 0x0D02C000 + i * 0x100,
          [(0, "FILD %s ptr [EAX]" % size), (2, "FISTP qword ptr [EDX]"), (4, "RET")],
          opcode + " df3a c3", integer_copy_setup)

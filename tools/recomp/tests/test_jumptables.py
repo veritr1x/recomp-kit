@@ -188,6 +188,28 @@ def test_and_mask_bound_with_a_hole_in_slot_zero():
     decode(lines, table({0: GARBAGE, 1: FN + 0x10, 2: FN + 0x20, 3: FN + 0x30}), strict=True)
 
 
+def test_mask_hole_naming_another_table_of_the_function_is_not_a_case():
+    # Windows 2000/XP msvcrt.dll: CopyUnAlignVec's slot 0 holds the address of
+    # TrailUpVec, the next table, which lives in .text and disassembles. The
+    # address another JMP of the same function indexes is table storage.
+    trail = FN + 0x80
+    lines = [(0x00, "AND EAX,0x3"), (0x03, "ADD ECX,EAX"),
+             (0x05, "JMP dword ptr [EAX*0x4 + 0x%x]" % TABLE),
+             (0x0c, "JMP dword ptr [ECX*0x4 + 0x%x]" % trail),
+             (0x10, "RET"), (0x20, "RET"), (0x30, "RET")]
+    dwords = table({0: trail, 1: FN + 0x10, 2: FN + 0x20, 3: FN + 0x30})
+    dwords[trail] = FN + 0x10
+    listing = "\n".join("%08x  %s" % (FN + off, text) for off, text in lines) + "\n"
+    insns = T.parse_listing_text(listing)
+    fn = T.Function(FN, "case", 0x100, insns)
+    # The table bytes look like code to every test the decoder has.
+    image = FakeImage([i.addr for i in insns] + [trail], dwords)
+    fn.measure(image)
+    tr = T.Translator(image, {FN}, Opts())
+    tr.prepare(fn)
+    assert sorted(tr.jumptables.get((FN, FN + 0x05), ())) == [FN + 0x10, FN + 0x20, FN + 0x30]
+
+
 def test_guard_branching_to_the_jump_after_sub_gives_a_negative_range():
     # TrailUpVec through `SUB ECX,4 / JC`: at the jump ECX is -4..-1, so the
     # entries sit below the displacement.
