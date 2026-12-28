@@ -424,6 +424,10 @@ void host_set_client_size(uint32_t hwnd, int32_t w, int32_t h);
 void host_set_client_cursor_pos(uint32_t hwnd, int32_t x, int32_t y);
 void host_set_key_state(int vk, bool down); // feeds GetAsyncKeyState
 void host_set_cursor_pos(int32_t x, int32_t y);
+// With [system] follow_cursor_warps, called when the guest moves the cursor
+// (SetCursorPos), in client pixels: the host moves its own pointer there so
+// later motion continues from it.
+void host_set_cursor_warp_hook(void (*fn)(int32_t x, int32_t y));
 // Installs the host's event-loop pump. GetMessageA calls it each time round
 // its wait, and the contract is deliberately narrow:
 //

@@ -6,6 +6,7 @@
 // them out through PeekMessageA/GetMessageA exactly as it would on Win32.
 #include "codepage.h"
 #include "user32_internal.h"
+#include "game_config.h"
 #include "gdi_image.h"
 #include "win32.h"
 #include "../platform/os.h"
@@ -43,6 +44,10 @@ uint32_t g_next_gdi = 0x00028004;
 uint32_t g_main_hwnd = 0;
 uint32_t g_cursor = 0;
 int32_t g_cursor_x = 0, g_cursor_y = 0;
+// [system] follow_cursor_warps: the host's own pointer is told when the guest
+// moves the cursor (host_set_cursor_warp_hook), as SetCursorPos moves the real
+// one on Windows.
+void (*g_cursor_warp_hook)(int32_t x, int32_t y) = nullptr;
 int32_t g_cursor_show = 0;
 // Changes whenever the guest's pointer does (host_cursor_generation).
 uint32_t g_cursor_generation = 1;
@@ -194,6 +199,9 @@ void host_set_key_state(int vk, bool down) {
 void host_set_cursor_pos(int32_t x, int32_t y) {
     g_cursor_x = x;
     g_cursor_y = y;
+}
+void host_set_cursor_warp_hook(void (*fn)(int32_t x, int32_t y)) {
+    g_cursor_warp_hook = fn;
 }
 void host_set_client_cursor_pos(uint32_t hwnd, int32_t x, int32_t y) {
     int32_t origin_x = 0, origin_y = 0;
@@ -1507,9 +1515,29 @@ void u_SetCursor(X86 *c) {
         ++g_cursor_generation;
     set_eax(c, prev);
 }
+// A game that reads relative motion by warping the cursor back to the middle
+// of its window every frame (LEGO Alpha Team's DDMouse: GetCursorPos, then
+// SetCursorPos to the centre) needs the next motion to continue from the
+// warp, as a real cursor's would. The host's pointer is what later motion
+// starts from, so with [system] follow_cursor_warps the warp is handed to it
+// (in client pixels, as the host's input is). Without that the cursor jumps
+// back to the host's position at the next motion or mouse message, and the
+// host's pointer runs into the frame's edge long before the game's does.
 void u_SetCursorPos(X86 *c) {
-    g_cursor_x = (int32_t)arg(c, 0);
-    g_cursor_y = (int32_t)arg(c, 1);
+    const int32_t x = (int32_t)arg(c, 0), y = (int32_t)arg(c, 1);
+    g_cursor_x = x;
+    g_cursor_y = y;
+    if (RECOMP_FOLLOW_CURSOR_WARPS && g_cursor_warp_hook) {
+        const uint32_t hwnd = host_main_window();
+        int32_t origin_x = 0, origin_y = 0;
+        const Window *w = find_window(hwnd);
+        if (w && w->shown && w->w > 0 && w->h > 0) {
+            client_origin(hwnd, &origin_x, &origin_y);
+            origin_y -= menu_bar_height(w);
+        }
+        g_cursor_warp_hook(int32_t(uint32_t(x) - uint32_t(origin_x)),
+                           int32_t(uint32_t(y) - uint32_t(origin_y)));
+    }
     set_eax(c, 1);
 }
 void u_GetCursorPos(X86 *c) {

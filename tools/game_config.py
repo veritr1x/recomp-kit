@@ -392,6 +392,10 @@ def load(game_dir):
             raise ValueError("%s: [translate] overrides names no file: %s" % (source, path))
         cfg["overrides_header"] = path
     cfg["aux_modules"] = load_aux_modules(cfg, game_dir, source)
+    # The guest's SetCursorPos moves the pointer for good (runtime/user32.cpp):
+    # for a game that reads relative motion by re-centring the cursor.
+    if not isinstance(cfg["system"].setdefault("follow_cursor_warps", False), bool):
+        raise ValueError("%s: [system] follow_cursor_warps must be true or false" % source)
     return cfg
 
 
