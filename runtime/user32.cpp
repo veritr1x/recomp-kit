@@ -536,6 +536,33 @@ void u_SetWindowPos(X86 *c) {
                        int32_t(arg(c, 5)), arg(c, 6));
     set_eax(c, 1);
 }
+// MoveWindow(window, x, y, width, height, repaint): SetWindowPos without
+// changing the stacking or activation.
+void u_MoveWindow(X86 *c) {
+    Window *w = find_window(arg(c, 0));
+    if (!w) {
+        set_last_error(1400); // ERROR_INVALID_WINDOW_HANDLE
+        set_eax(c, 0);
+        return;
+    }
+    set_window_pos(c, w, 0, int32_t(arg(c, 1)), int32_t(arg(c, 2)), int32_t(arg(c, 3)),
+                   int32_t(arg(c, 4)), 0x0014 /* SWP_NOZORDER | SWP_NOACTIVATE */);
+    set_eax(c, 1);
+}
+// BeginDeferWindowPos / DeferWindowPos / EndDeferWindowPos: each deferred
+// move is made at once, so the end has nothing left to do.
+void u_BeginDeferWindowPos(X86 *c) {
+    set_eax(c, 0x00074001u);
+}
+void u_DeferWindowPos(X86 *c) {
+    if (Window *w = find_window(arg(c, 1)))
+        set_window_pos(c, w, arg(c, 2), int32_t(arg(c, 3)), int32_t(arg(c, 4)), int32_t(arg(c, 5)),
+                       int32_t(arg(c, 6)), arg(c, 7));
+    set_eax(c, arg(c, 0));
+}
+void u_EndDeferWindowPos(X86 *c) {
+    set_eax(c, 1);
+}
 // The bounds a window had before a display took it over, by handle.
 std::map<uint32_t, std::array<int32_t, 4>> &covered_bounds() {
     static std::map<uint32_t, std::array<int32_t, 4>> m;
@@ -1381,6 +1408,14 @@ void u_DestroyIcon(X86 *c) {
 void u_LoadIconA(X86 *c) {
     set_eax(c, 0x00029001);
 }
+// Accelerator tables: a handle so the game's message loop goes on, and no
+// keystroke is ever an accelerator (WM_KEYDOWN reaches the window instead).
+void u_LoadAcceleratorsA(X86 *c) {
+    set_eax(c, 0x0002a001);
+}
+void u_TranslateAcceleratorA(X86 *c) {
+    set_eax(c, 0);
+}
 void u_SetCursor(X86 *c) {
     uint32_t prev = g_cursor;
     g_cursor = arg(c, 0);
@@ -1606,6 +1641,18 @@ void u_wvsprintfA(X86 *c) {
     set_eax(c, (uint32_t)res.size());
 }
 
+// wsprintfA(out, fmt, ...): cdecl, the caller pops. The variadic arguments
+// follow the format on the stack, which is the array wvsprintfA walks.
+void u_wsprintfA(X86 *c) {
+    X86 t = *c;
+    t.r[R_ESP] = c->r[R_ESP] - 64;
+    wr32(t.r[R_ESP] + 4, arg(c, 0));
+    wr32(t.r[R_ESP] + 8, arg(c, 1));
+    wr32(t.r[R_ESP] + 12, c->r[R_ESP] + 12);
+    u_wvsprintfA(&t);
+    set_eax(c, t.r[R_EAX]);
+}
+
 } // namespace user32
 
 void win32_refresh_display_window(X86 *c, uint32_t hwnd, uint32_t w, uint32_t h, uint32_t bpp) {
@@ -1811,6 +1858,12 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "ShowWindow", 2, u_ShowWindow},
     {"USER32.dll", "UpdateWindow", 1, u_UpdateWindow},
     {"USER32.dll", "SetWindowPos", 7, u_SetWindowPos},
+    {"USER32.dll", "MoveWindow", 6, u_MoveWindow},
+    {"USER32.dll", "BeginDeferWindowPos", 1, u_BeginDeferWindowPos},
+    {"USER32.dll", "DeferWindowPos", 8, u_DeferWindowPos},
+    {"USER32.dll", "EndDeferWindowPos", 1, u_EndDeferWindowPos},
+    {"USER32.dll", "InvalidateRgn", 3,
+     u_InvalidateRect}, // the whole window, as InvalidateRect does
     {"USER32.dll", "GetWindowRect", 2, u_GetWindowRect},
     {"USER32.dll", "GetClientRect", 2, u_GetClientRect},
     {"USER32.dll", "SystemParametersInfoA", 4, u_SystemParametersInfoA},
@@ -1838,6 +1891,8 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "BeginPaint", 2, u_BeginPaint},
     {"USER32.dll", "EndPaint", 2, u_EndPaint},
     {"USER32.dll", "LoadIconA", 2, u_LoadIconA},
+    {"USER32.dll", "LoadAcceleratorsA", 2, u_LoadAcceleratorsA},
+    {"USER32.dll", "TranslateAcceleratorA", 3, u_TranslateAcceleratorA},
     {"USER32.dll", "LoadCursorA", 2, u_LoadCursorA},
     {"USER32.dll", "ValidateRect", 2, u_ValidateRect},
     {"USER32.dll", "GetUpdateRect", 3, u_GetUpdateRect},
@@ -1859,6 +1914,7 @@ const ImportShim g_user32_shims[] = {
     {"USER32.dll", "MessageBoxA", 4, u_MessageBoxA},
     {"USER32.dll", "MessageBoxW", 4, u_MessageBoxW},
     {"USER32.dll", "wvsprintfA", 3, u_wvsprintfA},
+    {"USER32.dll", "wsprintfA", ARGC_CDECL, u_wsprintfA},
     // Not imported by D3DPopTB.exe, but registered so GetProcAddress and the
     // host layer can reach them.
     {"USER32.dll", "SendMessageA", 4, u_SendMessageA},

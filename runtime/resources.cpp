@@ -3,6 +3,7 @@
 #include "../platform/os.h"
 
 namespace {
+const LoaderModule *resource_module_image(uint32_t module);
 bool fail(std::string *why, const char *message) {
     if (why)
         *why = message;
@@ -12,7 +13,7 @@ bool fail(std::string *why, const char *message) {
 // Every directory-relative offset, count and payload RVA is checked before a
 // guest read. PE resource strings carry a WORD length, not a NUL terminator.
 struct Directory {
-    uint32_t image = 0, image_size = 0, root = 0, size = 0;
+    uint32_t module = 0, image = 0, image_size = 0, root = 0, size = 0;
     std::string *why;
     explicit Directory(std::string *reason) : why(reason) {
         if (why)
@@ -27,6 +28,13 @@ struct Directory {
     bool open() {
         image = loader_image_base();
         image_size = loader_image_size();
+        if (module && module != image) {
+            const LoaderModule *m = resource_module_image(module);
+            if (!m)
+                return fail(why, "no loaded module at that handle");
+            image = m->base;
+            image_size = m->size;
+        }
         if (!image || !gm_valid(image, image_size) || image_size < 64 || rd16(image) != 0x5a4d)
             return fail(why, "no loaded PE image");
         uint32_t nt = rd32(image + 0x3c);
@@ -113,7 +121,14 @@ struct Directory {
     }
 };
 
-bool identifier(uint32_t p, ResourceName &out, std::string *why) {
+// The mapped DLL a module handle names: its exact base, and attached, as
+// FindResource and LoadString see a DLL only while it is loaded.
+const LoaderModule *resource_module_image(uint32_t module) {
+    const LoaderModule *m = loader_module_containing(module);
+    return m && m->base == module && m->attached ? m : nullptr;
+}
+
+bool identifier(uint32_t p, ResourceName &out, std::string *why, bool ansi = false) {
     out = {};
     if (p <= 0xffff) {
         out.id = p;
@@ -121,7 +136,7 @@ bool identifier(uint32_t p, ResourceName &out, std::string *why) {
     }
     if (!gm_valid(p, 2))
         return fail(why, "invalid resource identifier address");
-    std::string text = gm_wstr(p);
+    std::string text = ansi ? gm_str(p) : gm_wstr(p);
     if (!text.empty() && text[0] == '#') {
         if (text.size() == 1)
             return fail(why, "empty numeric resource identifier");
@@ -142,11 +157,20 @@ bool identifier(uint32_t p, ResourceName &out, std::string *why) {
 }
 } // namespace
 
-uint32_t resource_find(uint32_t type_id_or_name, uint32_t name_id_or_name, std::string *why) {
+bool resource_module_known(uint32_t module) {
+    return !module || module == loader_image_base() || resource_module_image(module);
+}
+uint32_t resource_find(uint32_t type_id_or_name, uint32_t name_id_or_name, std::string *why,
+                       bool ansi) {
+    return resource_find_in(0, type_id_or_name, name_id_or_name, why, ansi);
+}
+uint32_t resource_find_in(uint32_t module, uint32_t type_id_or_name, uint32_t name_id_or_name,
+                          std::string *why, bool ansi) {
     Directory dir(why);
+    dir.module = module;
     ResourceName type, name;
-    if (!dir.open() || !identifier(type_id_or_name, type, why) ||
-        !identifier(name_id_or_name, name, why))
+    if (!dir.open() || !identifier(type_id_or_name, type, why, ansi) ||
+        !identifier(name_id_or_name, name, why, ansi))
         return 0;
     uint32_t type_dir, name_dir, first, count;
     if (!dir.child(0, type, type_dir) || !dir.child(type_dir, name, name_dir) ||
@@ -165,16 +189,25 @@ uint32_t resource_find(uint32_t type_id_or_name, uint32_t name_id_or_name, std::
     return dir.data(entry, nullptr) ? entry : 0;
 }
 uint32_t resource_data(uint32_t entry, uint32_t *size, std::string *why) {
+    return resource_data_in(0, entry, size, why);
+}
+uint32_t resource_data_in(uint32_t module, uint32_t entry, uint32_t *size, std::string *why) {
     if (size)
         *size = 0;
     Directory dir(why);
+    dir.module = module;
     return dir.open() ? dir.data(entry, size) : 0;
 }
 bool resource_names(uint32_t type_id_or_name, std::vector<ResourceName> *names, std::string *why) {
+    return resource_names_in(0, type_id_or_name, names, why);
+}
+bool resource_names_in(uint32_t module, uint32_t type_id_or_name, std::vector<ResourceName> *names,
+                       std::string *why) {
     if (!names)
         return fail(why, "missing resource-name output");
     names->clear();
     Directory dir(why);
+    dir.module = module;
     ResourceName type;
     uint32_t type_dir, first, count;
     if (!dir.open() || !identifier(type_id_or_name, type, why) || !dir.child(0, type, type_dir) ||

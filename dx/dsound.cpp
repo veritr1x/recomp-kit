@@ -1749,6 +1749,10 @@ static ComObj *dsound_create() {
 const ImportShim g_dsound_exports[] = {
     {"DSOUND.dll", "ord1", 3, DirectSoundCreate},
     {"DSOUND.dll", "DirectSoundCreate", 3, DirectSoundCreate},
+    // DirectSoundCreate8, by ordinal 11: the same object, which already has
+    // IDirectSound8's one extra method (VerifyCertification).
+    {"DSOUND.dll", "ord11", 3, DirectSoundCreate},
+    {"DSOUND.dll", "DirectSoundCreate8", 3, DirectSoundCreate},
 };
 
 // A DirectSound object also answers to IDirectSound3DListener, and a buffer to

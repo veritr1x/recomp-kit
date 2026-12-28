@@ -236,7 +236,9 @@ void find_ex_w(X86 *c) {
 // RT_STRING blocks contain sixteen WORD-length-prefixed UTF-16 strings.
 void load_string(X86 *c) {
     uint32_t id = arg(c, 1) & 0xffff, out = arg(c, 2), cap = arg(c, 3), bytes = 0;
-    uint32_t p = resource_data(resource_find(6, (id >> 4) + 1), &bytes), end = p + bytes;
+    uint32_t module = arg(c, 0);
+    uint32_t p = resource_data_in(module, resource_find_in(module, 6, (id >> 4) + 1), &bytes),
+             end = p + bytes;
     for (uint32_t i = 0; p && i < 16; ++i) {
         if (end - p < 2)
             break;
@@ -267,7 +269,8 @@ void load_string(X86 *c) {
     set_eax(c, 0);
 }
 void load_bitmap(X86 *c) {
-    uint32_t bytes = 0, p = resource_data(resource_find(2, arg(c, 1)), &bytes);
+    uint32_t bytes = 0,
+             p = resource_data_in(arg(c, 0), resource_find_in(arg(c, 0), 2, arg(c, 1)), &bytes);
     GdiImage image;
     set_eax(c, p && gdi_decode_image(p, bytes, &image) ? gdi_image_bitmap(image) : 0);
 }
@@ -276,12 +279,14 @@ void load_icon(X86 *c) {
         alias_ansi(c, "LoadIconA");
         return;
     }
-    uint32_t bytes = 0, p = resource_data(resource_find(14, arg(c, 1)), &bytes);
+    const uint32_t module = arg(c, 0);
+    uint32_t bytes = 0,
+             p = resource_data_in(module, resource_find_in(module, 14, arg(c, 1)), &bytes);
     if (!p || bytes < 20 || !rd16(p + 4)) {
         set_eax(c, 0);
         return;
     }
-    p = resource_data(resource_find(3, rd16(p + 18)), &bytes);
+    p = resource_data_in(module, resource_find_in(module, 3, rd16(p + 18)), &bytes);
     GdiImage image;
     // Icon DIB heights include the AND mask. Decode the XOR plane at half height.
     if (!p || bytes < 40 || rd32(p) < 40) {
@@ -429,6 +434,9 @@ void key_name(X86 *c) {
 void layout_name(X86 *c) {
     set_eax(c, put_text(arg(c, 0), 9, "00000409", true) == 8);
 }
+void layout_name_a(X86 *c) {
+    set_eax(c, put_text(arg(c, 0), 9, "00000409", false) == 8);
+}
 void load_layout(X86 *c) {
     set_eax(c, 0x04090409);
 }
@@ -472,6 +480,82 @@ void enum_settings_w(X86 *c) {
 }
 void enum_settings_a(X86 *c) {
     enum_settings(c, false);
+}
+// One Windows-1252 character in upper case: ASCII, the accented letters
+// (except the division sign) and the three letters whose capital sits lower.
+static uint8_t upper_1252(uint8_t ch) {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 0xe0 && ch <= 0xfe && ch != 0xf7))
+        return uint8_t(ch - 0x20);
+    switch (ch) {
+    case 0x9a:
+        return 0x8a; // š
+    case 0x9c:
+        return 0x8c; // œ
+    case 0x9e:
+        return 0x8e; // ž
+    case 0xff:
+        return 0x9f; // ÿ
+    default:
+        return ch;
+    }
+}
+// CharUpperA(text or one character in the low word): upper-cases in place.
+void char_upper_a(X86 *c) {
+    uint32_t p = arg(c, 0);
+    if (p < 0x10000) {
+        set_eax(c, upper_1252(uint8_t(p)));
+        return;
+    }
+    for (uint32_t i = 0; gm_valid(p + i, 1) && g_mem[p + i]; ++i)
+        g_mem[p + i] = upper_1252(g_mem[p + i]);
+    set_eax(c, p);
+}
+// CharToOemA/OemToCharA(src, dst): between the ANSI code page (1252) and the
+// OEM one GetOEMCP reports (437), as Windows converts them; a character the
+// other page lacks becomes '?'. Adi 5 keeps its texts in OEM bytes (DOS-era
+// dBase tables) and converts them before drawing them in ANSI fonts. src and
+// dst may be the same buffer.
+static const uint8_t k_oem437_to_1252[128] = {
+    0xc7, 0xfc, 0xe9, 0xe2, 0xe4, 0xe0, 0xe5, 0xe7, 0xea, 0xeb, 0xe8, 0xef, 0xee, 0xec, 0xc4, 0xc5,
+    0xc9, 0xe6, 0xc6, 0xf4, 0xf6, 0xf2, 0xfb, 0xf9, 0xff, 0xd6, 0xdc, 0xa2, 0xa3, 0xa5, 0x3f, 0x83,
+    0xe1, 0xed, 0xf3, 0xfa, 0xf1, 0xd1, 0xaa, 0xba, 0xbf, 0x3f, 0xac, 0xbd, 0xbc, 0xa1, 0xab, 0xbb,
+    0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f,
+    0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f,
+    0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f,
+    0x3f, 0xdf, 0x3f, 0x3f, 0x3f, 0x3f, 0xb5, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f,
+    0x3f, 0xb1, 0x3f, 0x3f, 0x3f, 0x3f, 0xf7, 0x3f, 0xb0, 0x3f, 0xb7, 0x3f, 0x3f, 0xb2, 0x3f, 0xa0};
+static const uint8_t k_1252_to_oem437[128] = {
+    0x3f, 0x3f, 0x3f, 0x9f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f,
+    0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f,
+    0xff, 0xad, 0x9b, 0x9c, 0x3f, 0x9d, 0x3f, 0x3f, 0x3f, 0x3f, 0xa6, 0xae, 0xaa, 0x3f, 0x3f, 0x3f,
+    0xf8, 0xf1, 0xfd, 0x3f, 0x3f, 0xe6, 0x3f, 0xfa, 0x3f, 0x3f, 0xa7, 0xaf, 0xac, 0xab, 0x3f, 0xa8,
+    0x3f, 0x3f, 0x3f, 0x3f, 0x8e, 0x8f, 0x92, 0x80, 0x3f, 0x90, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f,
+    0x3f, 0xa5, 0x3f, 0x3f, 0x3f, 0x3f, 0x99, 0x3f, 0x3f, 0x3f, 0x3f, 0x3f, 0x9a, 0x3f, 0x3f, 0xe1,
+    0x85, 0xa0, 0x83, 0x3f, 0x84, 0x86, 0x91, 0x87, 0x8a, 0x82, 0x88, 0x89, 0x8d, 0xa1, 0x8c, 0x8b,
+    0x3f, 0xa4, 0x95, 0xa2, 0x93, 0x3f, 0x94, 0xf6, 0x3f, 0x97, 0xa3, 0x96, 0x81, 0x3f, 0x3f, 0x98};
+void char_oem_convert(X86 *c, const uint8_t *table) {
+    uint32_t src = arg(c, 0), dst = arg(c, 1);
+    if (!src || !dst) {
+        set_eax(c, 0);
+        return;
+    }
+    std::string text = gm_str(src);
+    for (char &ch : text)
+        if (uint8_t(ch) >= 0x80)
+            ch = char(table[uint8_t(ch) - 0x80]);
+    gm_put_str(dst, text.c_str(), uint32_t(text.size()) + 1);
+    set_eax(c, 1);
+}
+void char_to_oem(X86 *c) {
+    char_oem_convert(c, k_1252_to_oem437);
+}
+void oem_to_char(X86 *c) {
+    char_oem_convert(c, k_oem437_to_1252);
+}
+// ChangeDisplaySettingsA(mode, flags): the host window takes whatever mode a
+// game asks for, so every change succeeds (DISP_CHANGE_SUCCESSFUL).
+void change_settings_a(X86 *c) {
+    set_eax(c, 0);
 }
 void enum_devices(X86 *c) {
     uint32_t p = arg(c, 2);
@@ -517,6 +601,8 @@ const ImportShim shims[] = {
     W("SendMessageTimeoutW", 7, send_timeout),
     W("GetClassLongW", 2, get_class_long),
     W("SetClassLongW", 3, set_class_long),
+    W("GetClassLongA", 2, get_class_long),
+    W("SetClassLongA", 3, set_class_long),
     W("GetWindowTextW", 3, get_text),
     W("SetWindowTextW", 2, set_text),
     W("GetClassNameW", 3, class_name),
@@ -537,10 +623,15 @@ const ImportShim shims[] = {
     W("MapVirtualKeyW", 2, map_key),
     W("GetKeyNameTextW", 3, key_name),
     W("GetKeyboardLayoutNameW", 1, layout_name),
+    W("GetKeyboardLayoutNameA", 1, layout_name_a),
     W("LoadKeyboardLayoutW", 2, load_layout),
     W("SystemParametersInfoW", 4, spi_w),
     W("EnumDisplaySettingsW", 3, enum_settings_w),
     W("EnumDisplaySettingsA", 3, enum_settings_a),
+    W("ChangeDisplaySettingsA", 2, change_settings_a),
+    W("CharToOemA", 2, char_to_oem),
+    W("CharUpperA", 1, char_upper_a),
+    W("OemToCharA", 2, oem_to_char),
     W("EnumDisplayDevicesW", 4, enum_devices),
     W("GetMonitorInfoW", 2, monitor_info),
     W("IsDialogMessageW", 2, dialog_message),

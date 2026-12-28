@@ -667,6 +667,11 @@ void fputs_(X86 *c) {
     auto f = stream(c, arg(c, 1));
     set_eax(c, f && write(*f, gm_ptr(arg(c, 0)), n) == n ? 0 : UINT32_MAX);
 }
+// _commit(fd): descriptor writes reach the host file at once, so there is
+// nothing left to flush; only the descriptor is checked.
+void commit_(X86 *c) {
+    set_eax(c, file(c, arg(c, 0)) ? 0 : UINT32_MAX);
+}
 template <bool WidePath = false, bool Rename = false> void remove_(X86 *c) {
     const auto from = path(arg(c, 0), WidePath, Rename ? WIN32_FILE_RENAME_SRC : WIN32_FILE_DELETE);
     if (from.empty()) {
@@ -1041,6 +1046,7 @@ void register_stdio() {
                                   E("fwprintf", file_print<true, false, true>),
                                   E("vfwprintf", file_print<true, true, true>),
                                   E("_open", fd_open<>),
+                                  E("_commit", commit_),
                                   E("_wopen", fd_open<true>),
                                   E("fopen", fopen_<>),
                                   E("_wfopen", fopen_<true>),

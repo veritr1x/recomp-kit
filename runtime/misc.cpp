@@ -2,6 +2,7 @@
 // ole32, IMM32, WSOCK32 and the non-audio half of WINMM (the millisecond
 // clock, multimedia timers and mmio file access). MIDI and aux output are
 // logging-only here; real audio belongs to the audio task.
+#include "guest.h"
 #include "imports.h"
 #include "game_config.h"
 #include "layout.h"
@@ -21,6 +22,16 @@
 #include <string>
 #include <set>
 #include <vector>
+
+// kernel32.cpp: a guest path relative to the game's root, lower case and '/'
+// separated ([processes] names programs this way).
+std::string normalised_relative(const std::string &guest_path);
+static std::string lower_ascii(std::string s) {
+    for (char &ch : s)
+        if (ch >= 'A' && ch <= 'Z')
+            ch = char(ch - 'A' + 'a');
+    return s;
+}
 
 // ---------------------------------------------------------------------------
 // Clock
@@ -835,6 +846,106 @@ void a_RegCreateKeyExW(X86 *c) {
 void a_RegQueryValueExA(X86 *c) {
     reg_query(c, gm_str(arg(c, 1), 256), false);
 }
+// SHLWAPI's registry helpers: open (or create) the key, read or write one
+// value and close it, through the ADVAPI32 calls above on a scratch frame.
+static uint32_t reg_call(X86 *c, void (*fn)(X86 *), std::initializer_list<uint32_t> args) {
+    X86 t = *c;
+    t.r[R_ESP] = c->r[R_ESP] - 96;
+    uint32_t at = t.r[R_ESP] + 4;
+    for (uint32_t a : args) {
+        wr32(at, a);
+        at += 4;
+    }
+    fn(&t);
+    return t.r[R_EAX];
+}
+void a_RegOpenKeyExA(X86 *c);
+void a_RegCloseKey(X86 *c);
+void a_RegSetValueExA(X86 *c);
+// SHGetValueA(hkey, subkey, value, &type, data, &size)
+void s_SHGetValueA(X86 *c) {
+    uint32_t key = heap_alloc(4, true);
+    uint32_t rc = key ? reg_call(c, a_RegOpenKeyExA, {arg(c, 0), arg(c, 1), 0, 0x20019u, key}) : 8;
+    if (rc == 0) {
+        rc = reg_call(c, a_RegQueryValueExA,
+                      {rd32(key), arg(c, 2), 0, arg(c, 3), arg(c, 4), arg(c, 5)});
+        reg_call(c, a_RegCloseKey, {rd32(key)});
+    }
+    if (key)
+        heap_free(key);
+    set_eax(c, rc);
+}
+// SHSetValueA(hkey, subkey, value, type, data, size)
+void s_SHSetValueA(X86 *c) {
+    uint32_t key = heap_alloc(4, true);
+    uint32_t rc =
+        key ? reg_call(c, a_RegCreateKeyExA, {arg(c, 0), arg(c, 1), 0, 0, 0, 0xf003fu, 0, key, 0})
+            : 8;
+    if (rc == 0) {
+        rc = reg_call(c, a_RegSetValueExA,
+                      {rd32(key), arg(c, 2), 0, arg(c, 3), arg(c, 4), arg(c, 5)});
+        reg_call(c, a_RegCloseKey, {rd32(key)});
+    }
+    if (key)
+        heap_free(key);
+    set_eax(c, rc);
+}
+// SHLWAPI's path helpers on a guest string, edited in place as Windows does.
+void s_PathFileExistsA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    set_eax(c, p && !win32_host_path_op(gm_str(p), WIN32_FILE_READ).empty() ? 1 : 0);
+}
+void s_PathRemoveArgsA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    if (!p)
+        return;
+    std::string s = gm_str(p);
+    bool quoted = false;
+    size_t i = 0;
+    for (; i < s.size(); ++i) {
+        if (s[i] == '"')
+            quoted = !quoted;
+        else if (s[i] == ' ' && !quoted)
+            break;
+    }
+    while (i > 0 && s[i - 1] == ' ')
+        --i;
+    wr8(p + uint32_t(i), 0);
+}
+void s_PathRemoveFileSpecA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    std::string s = p ? gm_str(p) : std::string();
+    size_t slash = s.find_last_of('\\');
+    if (slash == std::string::npos) {
+        set_eax(c, s.empty() ? 0 : (wr8(p, 0), 1));
+        return;
+    }
+    // Keep the root's backslash: "C:\x" becomes "C:\", "\x" becomes "\".
+    size_t cut = (slash == 2 && s.size() > 1 && s[1] == ':') || slash == 0 ? slash + 1 : slash;
+    if (cut >= s.size()) {
+        set_eax(c, 0);
+        return;
+    }
+    wr8(p + uint32_t(cut), 0);
+    set_eax(c, 1);
+}
+void s_PathUnquoteSpacesA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    std::string s = p ? gm_str(p) : std::string();
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"')
+        gm_put_str(p, s.substr(1, s.size() - 2).c_str(), uint32_t(s.size()));
+}
+void s_PathRemoveExtensionA(X86 *c) {
+    uint32_t p = arg(c, 0);
+    std::string s = p ? gm_str(p) : std::string();
+    size_t dot = s.find_last_of('.'), slash = s.find_last_of('\\');
+    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
+        wr8(p + uint32_t(dot), 0);
+}
+void k_GetProcessVersion(X86 *c) {
+    set_eax(c, 0x00040000); // Windows 4.0, which the games of the time expect
+}
+
 void a_RegQueryValueExW(X86 *c) {
     reg_query(c, gm_wstr(arg(c, 1)), true);
 }
@@ -905,6 +1016,74 @@ void a_RegEnumValueW(X86 *c) {
     uint32_t hr = reg_write_name(value->first, arg(c, 2), arg(c, 3));
     if (!hr)
         hr = reg_read_value(value->second, true, arg(c, 5), arg(c, 6), arg(c, 7));
+    set_eax(c, hr);
+}
+// The ANSI enumerations: the same children and values, their names as
+// bytes. `have` counts characters with room for the terminator.
+uint32_t reg_write_name_a(const std::string &name, uint32_t out, uint32_t have, uint32_t len) {
+    const uint32_t need = uint32_t(name.size());
+    if (len)
+        wr32(len, need);
+    if (!out || have <= need)
+        return 234; // ERROR_MORE_DATA
+    if (!gm_valid(out, need + 1))
+        return 87;
+    gm_put_str(out, name.c_str(), need + 1);
+    return 0;
+}
+void reg_enum_key_a(X86 *c, uint32_t out, uint32_t have, uint32_t len) {
+    std::string path = key_path(arg(c, 0), "");
+    if (path.empty()) {
+        set_eax(c, 6);
+        return;
+    }
+    auto names = reg_children(path);
+    if (arg(c, 1) >= names.size()) {
+        set_eax(c, 259); // ERROR_NO_MORE_ITEMS
+        return;
+    }
+    set_eax(c, reg_write_name_a(names[arg(c, 1)], out, have, len));
+}
+// RegEnumKeyA(key, index, name, size): size is a value, not a pointer.
+void a_RegEnumKeyA(X86 *c) {
+    reg_enum_key_a(c, arg(c, 2), arg(c, 3), 0);
+}
+void a_RegEnumKeyExA(X86 *c) {
+    const uint32_t len = arg(c, 3);
+    if (!len || !gm_valid(len, 4)) {
+        set_eax(c, 87);
+        return;
+    }
+    reg_enum_key_a(c, arg(c, 2), rd32(len), len);
+    if (!c->r[R_EAX] && arg(c, 6) && gm_valid(arg(c, 6), 4)) {
+        if (arg(c, 5) && rd32(arg(c, 6)))
+            wr8(arg(c, 5), 0);
+        wr32(arg(c, 6), 0);
+    }
+    if (!c->r[R_EAX] && arg(c, 7) && gm_valid(arg(c, 7), 8))
+        wr64(arg(c, 7), 0);
+}
+void a_RegEnumValueA(X86 *c) {
+    std::string path = key_path(arg(c, 0), "");
+    if (path.empty()) {
+        set_eax(c, 6);
+        return;
+    }
+    auto it = regstore().find(path);
+    if (it == regstore().end() || arg(c, 1) >= it->second.size()) {
+        set_eax(c, 259);
+        return;
+    }
+    const uint32_t len = arg(c, 3);
+    if (!len || !gm_valid(len, 4)) {
+        set_eax(c, 87);
+        return;
+    }
+    auto value = it->second.begin();
+    std::advance(value, arg(c, 1));
+    uint32_t hr = reg_write_name_a(value->first, arg(c, 2), rd32(len), len);
+    if (!hr)
+        hr = reg_read_value(value->second, false, arg(c, 5), arg(c, 6), arg(c, 7));
     set_eax(c, hr);
 }
 void a_RegQueryInfoKeyW(X86 *c) {
@@ -988,13 +1167,6 @@ void a_RegDenied(X86 *c) {
 // -------------------------------------------------------------------------
 void g_GetStockObject(X86 *c) {
     set_eax(c, 0x00031000 + arg(c, 0));
-}
-void g_GetSystemPaletteEntries(X86 *c) {
-    // There is no host palette behind these DCs. Reporting zero entries is the
-    // documented "no palette" answer; the DirectDraw shims own real palettes.
-    log_once("GetSystemPaletteEntries",
-             "GetSystemPaletteEntries: no host palette, returning 0 entries");
-    set_eax(c, 0);
 }
 
 // -------------------------------------------------------------------------
@@ -1368,6 +1540,144 @@ void m_timeGetDevCaps(X86 *c) {
     set_eax(c, 0);
 }
 
+// No multiplayer, joystick or child processes: each reports "not there" with the
+// documented failure value, so a game takes its no-device path with the stack
+// balanced.
+void m_keybd_event(X86 *c) {
+    set_eax(c, 0);
+}
+
+void m_DirectPlayCreate(X86 *c) {
+    uint32_t out = arg(c, 1);
+    if (out && gm_valid(out, 4))
+        wr32(out, 0);
+    set_eax(c, 0x8877010Eu); // DPERR_UNAVAILABLE
+}
+
+// DirectPlayEnumerateA(callback, context): the TCP/IP service provider every
+// Windows of the period had, so a game that counts providers at startup
+// (and refuses to start with none) goes on. Creating a session still
+// fails, with DPERR_UNAVAILABLE, in DirectPlayCreate above.
+void m_DirectPlayEnumerateA(X86 *c) {
+    static uint32_t guid = 0, name = 0;
+    if (!guid) {
+        // DPSPGUID_TCPIP {36E95EE0-8577-11CF-960C-0080C7534E82}
+        static const uint8_t tcpip[16] = {0xe0, 0x5e, 0xe9, 0x36, 0x77, 0x85, 0xcf, 0x11,
+                                          0x96, 0x0c, 0x00, 0x80, 0xc7, 0x53, 0x4e, 0x82};
+        static const char label[] = "Internet TCP/IP Connection For DirectPlay";
+        guid = heap_alloc(16 + sizeof label, true);
+        if (guid) {
+            memcpy(gm_ptr(guid), tcpip, 16);
+            name = guid + 16;
+            memcpy(gm_ptr(name), label, sizeof label);
+        }
+    }
+    const uint32_t cb = arg(c, 0), ctx = arg(c, 1);
+    if (cb && guid) {
+        const uint32_t args[5] = {guid, name, 5, 0, ctx}; // DirectX 5
+        guest_call(c, cb, args, 5);
+    }
+    set_eax(c, 0); // DP_OK
+}
+
+void m_joy_unplugged(X86 *c) {
+    set_eax(c, 167); // JOYERR_UNPLUGGED
+}
+
+void m_WinExec(X86 *c) {
+    set_eax(c, 2); // ERROR_FILE_NOT_FOUND
+}
+
+// [processes] (game.toml): pairs of a program path, lower case and '/'
+// separated, and how the kit answers for it.
+#ifndef RECOMP_PROCESSES
+#define RECOMP_PROCESSES {0}
+#endif
+static const char *const k_processes[] = RECOMP_PROCESSES;
+// Exit codes of the answered processes, by process handle.
+static std::map<uint32_t, uint32_t> &answered_processes() {
+    static std::map<uint32_t, uint32_t> m;
+    return m;
+}
+static const char *process_answer(const std::string &program) {
+    const std::string rel = lower_ascii(normalised_relative(program));
+    for (size_t i = 0; k_processes[i] && k_processes[i + 1]; i += 2)
+        if (rel == lower_ascii(normalised_relative(k_processes[i])))
+            return k_processes[i + 1];
+    return nullptr;
+}
+
+// CreateProcessA(application, command line, ..., startup info, process info):
+// no program but the game runs here. A program game.toml lists in
+// [processes] is answered without running: "first_argument" hands back a
+// process that has already exited (its handles are signalled events, so a
+// wait returns at once) with the first number on its command line as the
+// exit code. Anything else fails as a missing file, and the log says what
+// the game wanted to run.
+void m_CreateProcessA(X86 *c) {
+    const std::string app = arg(c, 0) ? gm_str(arg(c, 0)) : "";
+    const std::string line = arg(c, 1) ? gm_str(arg(c, 1)) : "";
+    std::string program = app, rest;
+    {
+        size_t at = 0;
+        while (at < line.size() && line[at] == ' ')
+            ++at;
+        size_t end;
+        std::string first;
+        if (at < line.size() && line[at] == '"') {
+            end = line.find('"', at + 1);
+            first =
+                line.substr(at + 1, end == std::string::npos ? std::string::npos : end - at - 1);
+            end = end == std::string::npos ? line.size() : end + 1;
+        } else {
+            end = line.find(' ', at);
+            if (end == std::string::npos)
+                end = line.size();
+            first = line.substr(at, end - at);
+        }
+        if (program.empty())
+            program = first;
+        rest = line.substr(end);
+    }
+    const char *how = program.empty() ? nullptr : process_answer(program);
+    const uint32_t info = arg(c, 9);
+    if (how && !strcmp(how, "first_argument") && info && gm_valid(info, 16)) {
+        uint32_t code = 0;
+        size_t d = rest.find_first_of("0123456789");
+        if (d != std::string::npos)
+            code = (uint32_t)strtoul(rest.c_str() + d, nullptr, 10);
+        const uint32_t process = win32_create_event(true, true);
+        const uint32_t thread = win32_create_event(true, true);
+        answered_processes()[process] = code;
+        static uint32_t next_id = 0x400;
+        wr32(info, process);
+        wr32(info + 4, thread);
+        wr32(info + 8, next_id);
+        wr32(info + 12, next_id + 4);
+        next_id += 8;
+        LOGW("CreateProcessA(\"%s\"): [processes] answers it without running it: "
+             "exited with %u",
+             line.c_str(), code);
+        set_eax(c, 1);
+        return;
+    }
+    LOGW("CreateProcessA(\"%s\", \"%s\"): no other programs run here", app.c_str(), line.c_str());
+    set_last_error(2); // ERROR_FILE_NOT_FOUND
+    set_eax(c, 0);
+}
+
+// No process is ever started (WinExec fails), so no handle names one.
+void m_GetExitCodeProcess(X86 *c) {
+    auto it = answered_processes().find(arg(c, 0));
+    if (it != answered_processes().end() && arg(c, 1) && gm_valid(arg(c, 1), 4)) {
+        wr32(arg(c, 1), it->second);
+        set_eax(c, 1);
+        return;
+    }
+    set_last_error(6); // ERROR_INVALID_HANDLE
+    set_eax(c, 0);
+}
+
 void m_timeBeginPeriod(X86 *c) {
     set_eax(c, 0);
 }
@@ -1375,11 +1685,19 @@ void m_timeEndPeriod(X86 *c) {
     set_eax(c, 0);
 }
 
-// mmio: a thin wrapper over the same case-insensitive file layer as CreateFileA.
+// mmio: a file on the same case-insensitive file layer as CreateFileA, or a
+// block of guest memory (FOURCC_MEM, how a game reads a wave it already
+// loaded from its own archive). Both are read at a position the handle keeps,
+// so RIFF chunks (mmioDescend/mmioAscend) and the buffered reads a guest does
+// through mmioGetInfo/mmioAdvance/mmioSetInfo work on either.
 struct MmioFile {
     FILE *fp = nullptr;
     std::string path;
     bool writable = false;
+    bool mem = false; // FOURCC_MEM: the bytes are at mem_base
+    uint32_t mem_base = 0, mem_size = 0;
+    uint32_t pos = 0;                            // where the next read or write starts
+    uint32_t buf = 0, buf_size = 0, buf_off = 0; // guest I/O buffer (files)
 };
 std::map<uint32_t, MmioFile> &mmios() {
     static std::map<uint32_t, MmioFile> m;
@@ -1387,18 +1705,81 @@ std::map<uint32_t, MmioFile> &mmios() {
 }
 uint32_t g_next_mmio = 0x00040004;
 
+constexpr uint32_t kMmioInfoSize = 72;       // MMIOINFO
+constexpr uint32_t kFourccMem = 0x204d454du; // 'MEM '
+constexpr uint32_t kMmioErrChunkNotFound = 265;
+
+uint32_t mmio_size(MmioFile &f) {
+    if (f.mem)
+        return f.mem_size;
+    long here = ftell(f.fp);
+    fseek(f.fp, 0, SEEK_END);
+    long end = ftell(f.fp);
+    fseek(f.fp, here, SEEK_SET);
+    return end < 0 ? 0 : (uint32_t)end;
+}
+// Reads up to n bytes at the handle's position into guest memory.
+uint32_t mmio_read(MmioFile &f, uint32_t dst, uint32_t n) {
+    if (f.mem) {
+        n = f.pos >= f.mem_size ? 0 : std::min(n, f.mem_size - f.pos);
+        if (n)
+            memmove(g_mem + dst, g_mem + f.mem_base + f.pos, n);
+        f.pos += n;
+        return n;
+    }
+    if (fseek(f.fp, f.pos, SEEK_SET) != 0)
+        return 0;
+    uint32_t got = (uint32_t)fread(g_mem + dst, 1, n, f.fp);
+    f.pos += got;
+    return got;
+}
+bool mmio_u32(MmioFile &f, uint32_t *v) {
+    uint8_t b[4];
+    if (f.mem) {
+        if (f.pos + 4 > f.mem_size)
+            return false;
+        memcpy(b, g_mem + f.mem_base + f.pos, 4);
+    } else if (fseek(f.fp, f.pos, SEEK_SET) != 0 || fread(b, 1, 4, f.fp) != 4) {
+        return false;
+    }
+    f.pos += 4;
+    *v = b[0] | (b[1] << 8) | (b[2] << 16) | ((uint32_t)b[3] << 24);
+    return true;
+}
+
 void m_mmioOpenA(X86 *c) {
-    std::string name = gm_str(arg(c, 0), 260);
     uint32_t pinfo = arg(c, 1), flags = arg(c, 2);
     bool write = (flags & 0x00000001) != 0;     // MMIO_WRITE
     bool readwrite = (flags & 0x00000002) != 0; // MMIO_READWRITE
     bool create = (flags & 0x00001000) != 0;    // MMIO_CREATE
-
+    if (pinfo && !gm_valid(pinfo, kMmioInfoSize))
+        pinfo = 0;
+    if (pinfo && rd32(pinfo + 4) == kFourccMem) {
+        // A memory file: cchBuffer bytes at pchBuffer.
+        MmioFile f;
+        f.mem = true;
+        f.mem_size = rd32(pinfo + 20);
+        f.mem_base = rd32(pinfo + 24);
+        f.writable = write || readwrite;
+        if (!f.mem_base || !gm_valid(f.mem_base, f.mem_size)) {
+            wr32(pinfo + 12, 257); // MMIOERR_OUTOFMEMORY
+            set_eax(c, 0);
+            return;
+        }
+        uint32_t h = g_next_mmio;
+        g_next_mmio += 4;
+        mmios()[h] = f;
+        wr32(pinfo + 12, 0);
+        wr32(pinfo + 68, h);
+        set_eax(c, h);
+        return;
+    }
+    std::string name = gm_str(arg(c, 0), 260);
     std::string host = win32_host_path(name, write || readwrite || create);
     if (host.empty()) {
         LOGV("mmioOpenA(%s): not found", name.c_str());
         if (pinfo)
-            wr32(pinfo + 4, 258); // MMIOINFO.wErrorRet = MMIOERR_FILENOTFOUND
+            wr32(pinfo + 12, 258); // MMIOINFO.wErrorRet = MMIOERR_FILENOTFOUND
         set_eax(c, 0);
         return;
     }
@@ -1410,7 +1791,7 @@ void m_mmioOpenA(X86 *c) {
     if (!fp) {
         LOGV("mmioOpenA(%s, mode %s): open failed", name.c_str(), mode);
         if (pinfo)
-            wr32(pinfo + 4, 262); // MMIOERR_CANNOTOPEN
+            wr32(pinfo + 12, 262); // MMIOERR_CANNOTOPEN
         set_eax(c, 0);
         return;
     }
@@ -1418,7 +1799,15 @@ void m_mmioOpenA(X86 *c) {
         win32_invalidate_dir_cache();
     uint32_t h = g_next_mmio;
     g_next_mmio += 4;
-    mmios()[h] = MmioFile{fp, host, write || readwrite || create};
+    MmioFile f;
+    f.fp = fp;
+    f.path = host;
+    f.writable = write || readwrite || create;
+    mmios()[h] = f;
+    if (pinfo) {
+        wr32(pinfo + 12, 0);
+        wr32(pinfo + 68, h);
+    }
     set_eax(c, h);
 }
 
@@ -1429,12 +1818,23 @@ void m_mmioWrite(X86 *c) {
         set_eax(c, 0xffffffffu);
         return;
     }
-    set_eax(c, (uint32_t)fwrite(g_mem + buf, 1, n, it->second.fp));
+    MmioFile &f = it->second;
+    if (f.mem) {
+        n = f.pos >= f.mem_size ? 0 : std::min(n, f.mem_size - f.pos);
+        memmove(g_mem + f.mem_base + f.pos, g_mem + buf, n);
+        f.pos += n;
+        set_eax(c, n);
+        return;
+    }
+    fseek(f.fp, f.pos, SEEK_SET);
+    uint32_t put = (uint32_t)fwrite(g_mem + buf, 1, n, f.fp);
+    f.pos += put;
+    set_eax(c, put);
 }
 
 void m_mmioFlush(X86 *c) {
     auto it = mmios().find(arg(c, 0));
-    if (it != mmios().end())
+    if (it != mmios().end() && it->second.fp)
         fflush(it->second.fp);
     set_eax(c, 0);
 }
@@ -1446,8 +1846,7 @@ void m_mmioRead(X86 *c) {
         set_eax(c, 0xffffffffu);
         return;
     }
-    size_t got = fread(g_mem + buf, 1, n, it->second.fp);
-    set_eax(c, (uint32_t)got);
+    set_eax(c, mmio_read(it->second, buf, n));
 }
 
 void m_mmioSeek(X86 *c) {
@@ -1458,18 +1857,24 @@ void m_mmioSeek(X86 *c) {
         set_eax(c, 0xffffffffu);
         return;
     }
-    int whence = origin == 1 ? SEEK_CUR : origin == 2 ? SEEK_END : SEEK_SET;
-    if (fseek(it->second.fp, off, whence) != 0) {
+    MmioFile &f = it->second;
+    int64_t base = origin == 1 ? f.pos : origin == 2 ? mmio_size(f) : 0;
+    int64_t to = base + off;
+    if (to < 0) {
         set_eax(c, 0xffffffffu);
         return;
     }
-    set_eax(c, (uint32_t)ftell(it->second.fp));
+    f.pos = (uint32_t)to;
+    set_eax(c, f.pos);
 }
 
 void m_mmioClose(X86 *c) {
     auto it = mmios().find(arg(c, 0));
     if (it != mmios().end()) {
-        fclose(it->second.fp);
+        if (it->second.fp)
+            fclose(it->second.fp);
+        if (it->second.buf)
+            heap_free(it->second.buf);
         mmios().erase(it);
     }
     set_eax(c, 0);
@@ -1478,6 +1883,167 @@ void m_mmioClose(X86 *c) {
 void m_mmioSetBuffer(X86 *c) {
     set_eax(c, 0);
 } // MMSYSERR_NOERROR
+
+// Fills the guest I/O buffer of a file from its position; a memory file's
+// buffer is its own memory.
+void mmio_fill(MmioFile &f) {
+    if (f.mem)
+        return;
+    if (!f.buf) {
+        f.buf_size = 0x2000;
+        f.buf = heap_alloc(f.buf_size, true);
+    }
+    f.buf_off = f.pos;
+    if (f.buf)
+        mmio_read(f, f.buf, f.buf_size);
+    f.pos = f.buf_off; // reading the buffer moves pchNext, not the file
+}
+// The MMIOINFO a guest reads buffered bytes through: pchBuffer, pchNext,
+// pchEndRead and the offsets.
+void mmio_put_info(MmioFile &f, uint32_t h, uint32_t p) {
+    for (uint32_t i = 0; i < kMmioInfoSize; i += 4)
+        wr32(p + i, 0);
+    if (f.mem) {
+        wr32(p + 4, kFourccMem);
+        wr32(p + 20, f.mem_size);
+        wr32(p + 24, f.mem_base);
+        wr32(p + 28, f.mem_base + std::min(f.pos, f.mem_size));
+        wr32(p + 32, f.mem_base + f.mem_size);
+        wr32(p + 36, f.mem_base + f.mem_size);
+        wr32(p + 44, f.mem_size);
+    } else {
+        uint32_t valid = 0;
+        if (f.buf) {
+            uint32_t size = mmio_size(f);
+            valid = f.buf_off >= size ? 0 : std::min(f.buf_size, size - f.buf_off);
+        }
+        wr32(p + 4, 0x20534f44u); // 'DOS '
+        wr32(p + 20, f.buf_size);
+        wr32(p + 24, f.buf);
+        wr32(p + 28, f.buf + (f.pos - f.buf_off));
+        wr32(p + 32, f.buf + valid);
+        wr32(p + 36, f.buf + f.buf_size);
+        wr32(p + 40, f.buf_off);
+        wr32(p + 44, f.buf_off + valid);
+    }
+    wr32(p + 68, h);
+}
+// Takes back where the guest got to in the buffer (pchNext).
+void mmio_take_info(MmioFile &f, uint32_t p) {
+    uint32_t next = rd32(p + 28);
+    if (f.mem) {
+        if (next >= f.mem_base && next <= f.mem_base + f.mem_size)
+            f.pos = next - f.mem_base;
+    } else if (f.buf && next >= f.buf && next <= f.buf + f.buf_size) {
+        f.pos = f.buf_off + (next - f.buf);
+    }
+}
+
+void m_mmioGetInfo(X86 *c) {
+    auto it = mmios().find(arg(c, 0));
+    uint32_t p = arg(c, 1);
+    if (it == mmios().end() || !p || !gm_valid(p, kMmioInfoSize)) {
+        set_eax(c, 11); // MMSYSERR_INVALPARAM
+        return;
+    }
+    MmioFile &f = it->second;
+    if (!f.mem && (!f.buf || f.pos < f.buf_off || f.pos >= f.buf_off + f.buf_size))
+        mmio_fill(f);
+    mmio_put_info(f, it->first, p);
+    set_eax(c, 0);
+}
+
+void m_mmioSetInfo(X86 *c) {
+    auto it = mmios().find(arg(c, 0));
+    uint32_t p = arg(c, 1);
+    if (it == mmios().end() || !p || !gm_valid(p, kMmioInfoSize)) {
+        set_eax(c, 11);
+        return;
+    }
+    mmio_take_info(it->second, p);
+    set_eax(c, 0);
+}
+
+// mmioAdvance(h, info, MMIO_READ): the next buffer's worth. A memory file has
+// no more than it had, so pchNext == pchEndRead tells the guest it is at the end.
+void m_mmioAdvance(X86 *c) {
+    auto it = mmios().find(arg(c, 0));
+    uint32_t p = arg(c, 1);
+    if (it == mmios().end()) {
+        set_eax(c, 5); // MMSYSERR_INVALHANDLE
+        return;
+    }
+    MmioFile &f = it->second;
+    if (p && gm_valid(p, kMmioInfoSize)) {
+        mmio_take_info(f, p);
+        if (!f.mem)
+            mmio_fill(f);
+        mmio_put_info(f, it->first, p);
+    }
+    set_eax(c, 0);
+}
+
+// mmioDescend(h, chunk, parent, flags): MMCKINFO is ckid, cksize, fccType,
+// dwDataOffset, dwFlags. MMIO_FINDCHUNK/FINDRIFF/FINDLIST search for the id
+// (and form type) the guest filled in, within the parent when there is one.
+void m_mmioDescend(X86 *c) {
+    auto it = mmios().find(arg(c, 0));
+    uint32_t ck = arg(c, 1), parent = arg(c, 2), flags = arg(c, 3);
+    if (it == mmios().end() || !ck || !gm_valid(ck, 20)) {
+        set_eax(c, kMmioErrChunkNotFound);
+        return;
+    }
+    MmioFile &f = it->second;
+    const uint32_t RIFF = 0x46464952u, LIST = 0x5453494cu;
+    const bool find_chunk = flags & 0x10, find_riff = flags & 0x20, find_list = flags & 0x40;
+    const uint32_t want_id = rd32(ck), want_type = rd32(ck + 8);
+    uint32_t end = 0xffffffffu;
+    if (parent && gm_valid(parent, 20))
+        end = rd32(parent + 12) + rd32(parent + 4);
+    for (;;) {
+        const uint32_t at = f.pos;
+        uint32_t id = 0, size = 0, type = 0;
+        if (at + 8 > end || !mmio_u32(f, &id) || !mmio_u32(f, &size)) {
+            f.pos = at;
+            set_eax(c, kMmioErrChunkNotFound);
+            return;
+        }
+        const bool group = id == RIFF || id == LIST;
+        if (group && !mmio_u32(f, &type)) {
+            f.pos = at;
+            set_eax(c, kMmioErrChunkNotFound);
+            return;
+        }
+        bool match = find_riff    ? (id == RIFF && type == want_type)
+                     : find_list  ? (id == LIST && type == want_type)
+                     : find_chunk ? id == want_id
+                                  : true;
+        if (match) {
+            wr32(ck, id);
+            wr32(ck + 4, size);
+            wr32(ck + 8, group ? type : 0);
+            wr32(ck + 12, at + 8);
+            wr32(ck + 16, 0);
+            f.pos = at + 8 + (group ? 4 : 0);
+            set_eax(c, 0);
+            return;
+        }
+        f.pos = at + 8 + size + (size & 1);
+    }
+}
+
+// mmioAscend(h, chunk, flags): past the chunk (and its pad byte).
+void m_mmioAscend(X86 *c) {
+    auto it = mmios().find(arg(c, 0));
+    uint32_t ck = arg(c, 1);
+    if (it == mmios().end() || !ck || !gm_valid(ck, 20)) {
+        set_eax(c, kMmioErrChunkNotFound);
+        return;
+    }
+    const uint32_t size = rd32(ck + 4);
+    it->second.pos = rd32(ck + 12) + size + (size & 1);
+    set_eax(c, 0);
+}
 
 // ---------------------------------------------------------------------------
 // MIDI out.
@@ -1777,6 +2343,23 @@ void m_midiOutLongMsg(X86 *c) {
 // volume sliders alone rather than driving a control that is not there.
 void m_mixerGetNumDevs(X86 *c) {
     set_eax(c, 0);
+}
+// Failures for calls whose zero would be success: GDI_ERROR, E_NOTIMPL,
+// DMLERR_SYS_ERROR, MMSYSERR_NOTSUPPORTED, MMIOERR_CHUNKNOTFOUND and -1.
+void m_gdi_error(X86 *c) {
+    set_eax(c, 0xffffffffu);
+}
+void m_e_notimpl(X86 *c) {
+    set_eax(c, 0x80004001u);
+}
+void m_dde_refused(X86 *c) {
+    set_eax(c, 0x400fu);
+}
+void m_mm_not_supported(X86 *c) {
+    set_eax(c, 8);
+}
+void m_minus_one(X86 *c) {
+    set_eax(c, 0xffffffffu);
 }
 void m_mixerNoDriver(X86 *c) {
     set_eax(c, 6); // MMSYSERR_NODRIVER
@@ -2251,6 +2834,23 @@ static void avi_no_sample(X86 *c) {
     set_eax(c, 0xffffffffu);
 }
 
+// joyGetNumDevs: no joystick driver slots.
+void m_joy_none(X86 *c) {
+    set_eax(c, 0);
+}
+
+// The Audio Compression Manager, with no codecs installed: the driver list is
+// empty and every conversion is refused, so a program falls back to the PCM
+// it can play itself. Each takes its arguments off the stack as stdcall.
+void m_acm_invalid_handle(X86 *c) {
+    set_eax(c, 5); // MMSYSERR_INVALHANDLE
+}
+void m_acm_not_possible(X86 *c) {
+    uint32_t has = arg(c, 0);
+    if (has && gm_valid(has, 4))
+        wr32(has, 0);
+    set_eax(c, 512); // ACMERR_NOTPOSSIBLE
+}
 const ImportShim g_misc_shims[] = {
     // ADVAPI32
     {"ADVAPI32.dll", "GetUserNameA", 2, a_GetUserNameA},
@@ -2260,6 +2860,14 @@ const ImportShim g_misc_shims[] = {
     {"ADVAPI32.dll", "RegCreateKeyA", 3, a_RegCreateKeyA},
     {"ADVAPI32.dll", "RegCloseKey", 1, a_RegCloseKey},
     {"ADVAPI32.dll", "RegQueryValueExA", 6, a_RegQueryValueExA},
+    {"SHLWAPI.dll", "SHGetValueA", 6, s_SHGetValueA},
+    {"SHLWAPI.dll", "SHSetValueA", 6, s_SHSetValueA},
+    {"SHLWAPI.dll", "PathFileExistsA", 1, s_PathFileExistsA},
+    {"SHLWAPI.dll", "PathRemoveArgsA", 1, s_PathRemoveArgsA},
+    {"SHLWAPI.dll", "PathRemoveFileSpecA", 1, s_PathRemoveFileSpecA},
+    {"SHLWAPI.dll", "PathUnquoteSpacesA", 1, s_PathUnquoteSpacesA},
+    {"SHLWAPI.dll", "PathRemoveExtensionA", 1, s_PathRemoveExtensionA},
+    {"KERNEL32.dll", "GetProcessVersion", 1, k_GetProcessVersion},
     {"ADVAPI32.dll", "RegSetValueExA", 6, a_RegSetValueExA},
     {"ADVAPI32.dll", "RegOpenKeyExW", 5, a_RegOpenKeyExW},
     {"ADVAPI32.dll", "RegCreateKeyExW", 9, a_RegCreateKeyExW},
@@ -2267,6 +2875,9 @@ const ImportShim g_misc_shims[] = {
     {"ADVAPI32.dll", "RegSetValueExW", 6, a_RegSetValueExW},
     {"ADVAPI32.dll", "RegEnumKeyExW", 8, a_RegEnumKeyExW},
     {"ADVAPI32.dll", "RegEnumValueW", 8, a_RegEnumValueW},
+    {"ADVAPI32.dll", "RegEnumKeyA", 4, a_RegEnumKeyA},
+    {"ADVAPI32.dll", "RegEnumKeyExA", 8, a_RegEnumKeyExA},
+    {"ADVAPI32.dll", "RegEnumValueA", 8, a_RegEnumValueA},
     {"ADVAPI32.dll", "RegQueryInfoKeyW", 12, a_RegQueryInfoKeyW},
     {"ADVAPI32.dll", "RegDeleteKeyW", 2, a_RegDeleteKeyW},
     {"ADVAPI32.dll", "RegDeleteValueW", 2, a_RegDeleteValueW},
@@ -2279,7 +2890,6 @@ const ImportShim g_misc_shims[] = {
     {"ADVAPI32.dll", "RegReplaceKeyW", 4, a_RegDenied},
     // GDI32
     {"GDI32.dll", "GetStockObject", 1, g_GetStockObject},
-    {"GDI32.dll", "GetSystemPaletteEntries", 4, g_GetSystemPaletteEntries},
     // SHELL32
     {"SHELL32.dll", "ShellExecuteA", 6, s_ShellExecuteA},
     {"SHELL32.dll", "SHGetSpecialFolderPathA", 4, s_SHGetSpecialFolderPathA},
@@ -2369,6 +2979,91 @@ const ImportShim g_misc_shims[] = {
     {"WINMM.dll", "auxGetDevCapsA", 3, nullptr},
     {"WINMM.dll", "auxGetVolume", 2, nullptr},
     {"WINMM.dll", "auxSetVolume", 2, nullptr},
+    // Text: ANSI_CHARSET (0) and no special language processing (0).
+    {"GDI32.dll", "GetTextCharset", 1, nullptr},
+    {"GDI32.dll", "GetFontLanguageInfo", 1, nullptr},
+    // The rest of what Director's Xtras import. Security descriptors, DDE,
+    // carets, printers, metafiles, OLE drag and drop and the Windows 9x
+    // 16-bit thunks (KERNEL32 ordinals 35-37) are not modelled. Where zero
+    // would read as success, the entry answers the call's own failure.
+    {"ADVAPI32.dll", "AccessCheck", 8, nullptr},
+    {"ADVAPI32.dll", "AddAccessAllowedAce", 4, nullptr},
+    {"ADVAPI32.dll", "AllocateAndInitializeSid", 11, nullptr},
+    {"ADVAPI32.dll", "FreeSid", 1, nullptr},
+    {"ADVAPI32.dll", "GetLengthSid", 1, nullptr},
+    {"ADVAPI32.dll", "ImpersonateSelf", 1, nullptr},
+    {"ADVAPI32.dll", "InitializeAcl", 3, nullptr},
+    {"ADVAPI32.dll", "InitializeSecurityDescriptor", 2, nullptr},
+    {"ADVAPI32.dll", "IsValidSecurityDescriptor", 1, nullptr},
+    {"ADVAPI32.dll", "OpenThreadToken", 4, nullptr},
+    {"ADVAPI32.dll", "RevertToSelf", 0, nullptr},
+    {"ADVAPI32.dll", "SetSecurityDescriptorDacl", 4, nullptr},
+    {"ADVAPI32.dll", "SetSecurityDescriptorGroup", 3, nullptr},
+    {"ADVAPI32.dll", "SetSecurityDescriptorOwner", 3, nullptr},
+    {"GDI32.dll", "CloseMetaFile", 1, nullptr},
+    {"GDI32.dll", "CopyMetaFileA", 2, nullptr},
+    {"GDI32.dll", "CreateMetaFileA", 1, nullptr},
+    {"GDI32.dll", "DeleteMetaFile", 1, nullptr},
+    {"GDI32.dll", "EnumMetaFile", 4, nullptr},
+    {"GDI32.dll", "GetMetaFileBitsEx", 3, nullptr},
+    {"GDI32.dll", "PlayMetaFile", 2, nullptr},
+    {"GDI32.dll", "PlayMetaFileRecord", 4, nullptr},
+    {"GDI32.dll", "SetMetaFileBitsEx", 2, nullptr},
+    {"GDI32.dll", "CreateScalableFontResourceA", 4, nullptr},
+    {"GDI32.dll", "GetOutlineTextMetricsA", 3, nullptr},
+    {"GDI32.dll", "GetGlyphOutlineA", 7, m_gdi_error},
+    {"GDI32.dll", "GetGlyphOutlineW", 7, m_gdi_error},
+    {"KERNEL32.dll", "DosDateTimeToFileTime", 3, nullptr},
+    {"KERNEL32.dll", "GetPrivateProfileSectionA", 4, nullptr},
+    {"KERNEL32.dll", "WritePrivateProfileSectionA", 3, nullptr},
+    {"KERNEL32.dll", "WriteProfileStringA", 3, nullptr},
+    {"KERNEL32.dll", "GetThreadSelectorEntry", 3, nullptr},
+    {"KERNEL32.dll", "MoveFileExA", 3, nullptr},
+    {"KERNEL32.dll", "ReadProcessMemory", 5, nullptr},
+    {"USER32.dll", "GetQueueStatus", 1, nullptr}, // nothing new in the queue
+    {"ole32.dll", "CoFreeUnusedLibraries", 0, nullptr},
+    {"KERNEL32.dll", "ord35", 1, nullptr},
+    {"KERNEL32.dll", "ord36", 1, nullptr},
+    {"KERNEL32.dll", "ord37", 2, nullptr},
+    {"SHELL32.dll", "FindExecutableA", 3, nullptr},
+    {"USER32.dll", "CheckDlgButton", 3, nullptr},
+    {"USER32.dll", "CheckRadioButton", 4, nullptr},
+    {"USER32.dll", "CreateCaret", 4, nullptr},
+    {"USER32.dll", "DestroyCaret", 0, nullptr},
+    {"USER32.dll", "SetCaretPos", 2, nullptr},
+    {"USER32.dll", "GetCaretBlinkTime", 0, nullptr},
+    {"USER32.dll", "ScrollDC", 7, nullptr},
+    {"USER32.dll", "DdeInitializeA", 4, m_dde_refused},
+    {"USER32.dll", "DdeUninitialize", 1, nullptr},
+    {"USER32.dll", "DdeConnect", 4, nullptr},
+    {"USER32.dll", "DdeDisconnect", 1, nullptr},
+    {"USER32.dll", "DdeClientTransaction", 8, nullptr},
+    {"USER32.dll", "DdeCreateStringHandleA", 3, nullptr},
+    {"USER32.dll", "DdeFreeStringHandle", 2, nullptr},
+    {"USER32.dll", "DdeQueryConvInfo", 3, nullptr},
+    {"WINMM.dll", "midiOutGetVolume", 2, m_mm_not_supported},
+    {"WINMM.dll", "midiOutSetVolume", 2, m_mm_not_supported},
+    {"WINMM.dll", "mmioDescend", 4, m_mmioDescend},
+    {"WINMM.dll", "mmioAscend", 3, m_mmioAscend},
+    {"WINMM.dll", "mmioGetInfo", 3, m_mmioGetInfo},
+    {"WINMM.dll", "mmioSetInfo", 3, m_mmioSetInfo},
+    {"WINMM.dll", "mmioAdvance", 3, m_mmioAdvance},
+    {"WINSPOOL.DRV", "DeviceCapabilitiesA", 5, m_minus_one},
+    {"WINSPOOL.DRV", "EnumJobsA", 8, nullptr},
+    {"WINSPOOL.DRV", "GetPrinterA", 5, nullptr},
+    {"WINSPOOL.DRV", "SetPrinterA", 4, nullptr},
+    {"comdlg32.dll", "PageSetupDlgA", 1, nullptr},
+    {"ole32.dll", "CoGetMalloc", 2, m_e_notimpl},
+    {"ole32.dll", "CoLockObjectExternal", 3, m_e_notimpl},
+    {"ole32.dll", "CoRegisterClassObject", 5, m_e_notimpl},
+    {"ole32.dll", "CoRevokeClassObject", 1, m_e_notimpl},
+    {"ole32.dll", "DoDragDrop", 4, m_e_notimpl},
+    {"ole32.dll", "OleGetClipboard", 1, m_e_notimpl},
+    {"ole32.dll", "OleSetClipboard", 1, m_e_notimpl},
+    {"ole32.dll", "RegisterDragDrop", 2, m_e_notimpl},
+    {"ole32.dll", "RevokeDragDrop", 1, m_e_notimpl},
+    {"ole32.dll", "ReleaseStgMedium", 1, nullptr},
+    {"ole32.dll", "StringFromGUID2", 3, nullptr},
     // DirectX and third-party DLLs are owned by later tasks; these entries only
     // record the callee's pop count so an early call cannot unbalance the stack.
     // Direct3D 9, D3DX 9 and DirectInput 8: a shader-era game's graphics and
@@ -2393,6 +3088,47 @@ const ImportShim g_misc_shims[] = {
     {"DINPUT8.dll", "DirectInput8Create", 5, nullptr},
     {"SHFOLDER.dll", "SHGetFolderPathA", 5, s_SHGetFolderPathA},
     {"DSOUND.dll", "ord6", 3, nullptr}, // DirectSoundCaptureCreate
+    {"USER32.dll", "keybd_event", 4, m_keybd_event},
+    // DPLAYX by ordinal (1 DirectPlayCreate, 2 DirectPlayEnumerateA) and by name.
+    {"DPLAYX.dll", "ord1", 3, m_DirectPlayCreate},
+    {"DPLAYX.dll", "DirectPlayCreate", 3, m_DirectPlayCreate},
+    {"DPLAYX.dll", "ord2", 2, m_DirectPlayEnumerateA},
+    {"DPLAYX.dll", "DirectPlayEnumerateA", 2, m_DirectPlayEnumerateA},
+    // 4 DirectPlayLobbyCreateA(guid, out, outer, data, size): no lobby either.
+    {"DPLAYX.dll", "ord4", 5, m_DirectPlayCreate},
+    {"DPLAYX.dll", "DirectPlayLobbyCreateA", 5, m_DirectPlayCreate},
+    {"WINMM.dll", "joyGetDevCapsA", 3, m_joy_unplugged},
+    {"WINMM.dll", "joyGetPosEx", 2, m_joy_unplugged},
+    {"WINMM.dll", "joyGetPos", 2, m_joy_unplugged},
+    {"WINMM.dll", "joyGetNumDevs", 0, m_joy_none},
+    {"WINMM.dll", "mciGetDeviceIDA", 1, nullptr},
+    // MSACM32: no codecs (m_acm_not_possible). acmDriverEnum lists nothing.
+    {"MSACM32.dll", "acmDriverEnum", 3, nullptr},
+    {"MSACM32.dll", "acmDriverDetailsA", 3, m_acm_invalid_handle},
+    {"MSACM32.dll", "acmDriverPriority", 3, nullptr},
+    {"MSACM32.dll", "acmStreamOpen", 8, m_acm_not_possible},
+    {"MSACM32.dll", "acmStreamSize", 4, m_acm_invalid_handle},
+    {"MSACM32.dll", "acmStreamPrepareHeader", 3, m_acm_invalid_handle},
+    {"MSACM32.dll", "acmStreamUnprepareHeader", 3, m_acm_invalid_handle},
+    {"MSACM32.dll", "acmStreamConvert", 3, m_acm_invalid_handle},
+    {"MSACM32.dll", "acmStreamClose", 2, m_acm_invalid_handle},
+    {"KERNEL32.dll", "WinExec", 2, m_WinExec},
+    {"KERNEL32.dll", "CreateProcessA", 10, m_CreateProcessA},
+    {"KERNEL32.dll", "GetExitCodeProcess", 2, m_GetExitCodeProcess},
+    // Coktel Vision's LoadServ.dll, the network client its educational titles
+    // ship, here with no network. Init reports failure and DLL_NEW makes no
+    // client, so the game keeps its Internet screens closed. Init/DLL_NEW/DLL_DELETE are
+    // cdecl; the CWinetCltTcp methods are thiscall.
+    {"LoadServ.dll", "InitWinet", ARGC_CDECL, nullptr},
+    {"LoadServ.dll", "InitSystem421", ARGC_CDECL, nullptr},
+    {"LoadServ.dll", "ReleaseWinet", 0, nullptr},
+    {"LoadServ.dll", "ReleaseSystem421", 0, nullptr},
+    {"LoadServ.dll", "?DLL_NEW@CWinetCltTcp@@SAPAV1@HPBDPAXH@Z", ARGC_CDECL, nullptr},
+    {"LoadServ.dll", "?DLL_DELETE@CWinetCltTcp@@SAXPAV1@@Z", ARGC_CDECL, nullptr},
+    {"LoadServ.dll", "?Send@CWinetCltTcp@@QAEJPAUSProtocolClient@@@Z", 1, nullptr},
+    {"LoadServ.dll", "?Close@CWinetCltTcp@@QAEJXZ", 0, nullptr},
+    {"LoadServ.dll", "?Connection@CWinetCltTcp@@QAEJPBDGJJ@Z", 4, nullptr},
+    {"LoadServ.dll", "?Run@CWinetCltTcp@@QAEJXZ", 0, nullptr},
     // Wave in and out: the audio task owns the behaviour; these keep the
     // stack balanced until it lands.
     {"WINMM.dll", "waveOutGetNumDevs", 0, nullptr},

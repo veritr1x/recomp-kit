@@ -83,7 +83,8 @@ bool frame_handler(uint32_t target, unsigned depth = 0) {
         return false;
     if (const char *name = imports_describe(target)) {
         const char *export_name = std::strchr(name, '!');
-        return export_name && !std::strcmp(export_name + 1, "__CxxFrameHandler3");
+        return export_name && (!std::strcmp(export_name + 1, "__CxxFrameHandler3") ||
+                               !std::strcmp(export_name + 1, "__CxxFrameHandler"));
     }
     if (!target || !gm_valid(target, 6))
         return false;
@@ -700,6 +701,12 @@ void msvc_eh_register() {
     const ImportShim shims[] = {
         {"msvcr80.dll", "_CxxThrowException", 2, throw_exception},
         {"msvcr80.dll", "__CxxFrameHandler3", ARGC_CDECL, frame_handler3},
+        // Visual C++ 6's handler: the same FuncInfo (magic 0x19930520).
+        {"msvcr80.dll", "__CxxFrameHandler", ARGC_CDECL, frame_handler3},
+        // Visual C++ 6's SEH scope-table handler. Frames that use it are
+        // passed over (ExceptionContinueSearch): a guest exception there ends
+        // in the runtime's unhandled-exception report.
+        {"msvcr80.dll", "_except_handler3", ARGC_CDECL, pass},
         {"msvcr80.dll", "_except_handler4_common", ARGC_CDECL, pass},
         {"msvcr80.dll", "_XcptFilter", ARGC_CDECL, zero},
         {"msvcr80.dll", "?uncaught_exception@std@@YA_NXZ", ARGC_CDECL, uncaught},
