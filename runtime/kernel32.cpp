@@ -5487,7 +5487,12 @@ std::string full_path_named(const std::string &name) {
 }
 
 void volume_information_named(X86 *c, const std::string &root, bool wide) {
-    (void)root;
+    // A cd_drives drive carries game.toml's [setup] cd_label; every other
+    // volume is an unlabelled FAT32 one.
+    const char letter =
+        root.size() >= 2 && root[1] == ':' ? (char)toupper((unsigned char)root[0]) : 0;
+    const bool cd = letter && strchr(RECOMP_CD_DRIVES, letter) != nullptr;
+    const char *label = cd ? RECOMP_CD_LABEL : "";
     auto put = [wide](uint32_t p, const char *s, uint32_t n) {
         return wide ? gm_put_wstr(p, s, n) : gm_put_str(p, s, n);
     };
@@ -5497,7 +5502,7 @@ void volume_information_named(X86 *c, const std::string &root, bool wide) {
     uint32_t pmaxcomp = arg(c, 4), pflags = arg(c, 5);
     uint32_t fsbuf = arg(c, 6), fslen = arg(c, 7);
     if (namebuf && namelen)
-        put(namebuf, "", namelen);
+        put(namebuf, label, namelen);
     if (pserial)
         wr32(pserial, 0x1a2b3c4d);
     if (pmaxcomp)
@@ -5505,9 +5510,9 @@ void volume_information_named(X86 *c, const std::string &root, bool wide) {
     if (pflags)
         wr32(pflags, 0);
     if (fsbuf && fslen)
-        put(fsbuf, "FAT32", fslen);
-    log_once("GetVolumeInformationA",
-             "GetVolumeInformationA: reporting an unlabelled FAT32 volume");
+        put(fsbuf, cd ? "CDFS" : "FAT32", fslen);
+    log_once("GetVolumeInformationA", "GetVolumeInformationA(%s): label \"%s\"", root.c_str(),
+             label);
     set_eax(c, 1);
 }
 
@@ -5541,19 +5546,30 @@ void drive_type_named(X86 *c, const std::string &root) {
     set_eax(c, cd ? 5 : 3); // DRIVE_CDROM : DRIVE_FIXED
 }
 
+// C:, then the [setup] cd_drives letters, so a game that walks the drives
+// for its disc finds it.
 void logical_drive_strings(X86 *c, bool wide) {
-    static const char drives[] = "C:\\\0";
+    std::string drives = "C:\\";
+    drives.push_back('\0');
+    for (const char *d = RECOMP_CD_DRIVES; *d; ++d) {
+        if (*d == 'C')
+            continue;
+        drives.push_back(*d);
+        drives += ":\\";
+        drives.push_back('\0');
+    }
     uint32_t len = arg(c, 0), buf = arg(c, 1);
-    uint32_t need = sizeof drives; // includes both NULs
+    uint32_t need = (uint32_t)drives.size() + 1; // includes the final NUL
     if (!buf || len < need) {
         set_eax(c, need);
         return;
     }
-    if (wide) {
-        gm_put_wstr(buf, "C:\\", len);
-        wr16(buf + 8, 0);
-    } else {
-        memcpy(g_mem + buf, drives, need);
+    for (uint32_t i = 0; i < need; ++i) {
+        char ch = i < drives.size() ? drives[i] : 0;
+        if (wide)
+            wr16(buf + 2 * i, (uint8_t)ch);
+        else
+            wr8(buf + i, (uint8_t)ch);
     }
     set_eax(c, need - 1);
 }

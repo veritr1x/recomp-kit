@@ -105,6 +105,7 @@ def render_header(cfg):
     lines.append("#define RECOMP_REQUIRED_DIRS %s" % c_string_list(cfg["setup"]["required_dirs"]))
     lines.append("#define RECOMP_CD_DRIVES %s" % c_string("".join(d.upper() for d in cfg["setup"]["cd_drives"])))
     lines.append("#define RECOMP_FIXED_DRIVES %s" % c_string("".join(d.upper() for d in cfg["setup"]["fixed_drives"])))
+    lines.append("#define RECOMP_CD_LABEL %s" % c_string(cfg["setup"]["cd_label"]))
     lines.append("#define RECOMP_CD_DISCS %s" % c_string_list(d.replace("\\", "/") for d in cfg["setup"]["discs"]))
     lines.append("#define RECOMP_BUNDLE_EXCLUDE %s" % c_string_list(cfg["bundle"]["exclude"]))
     for key, value in sorted(cfg.get("hooks", {}).items()):

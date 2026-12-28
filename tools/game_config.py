@@ -409,6 +409,10 @@ def load(game_dir):
             raise ValueError("%s: [translate] overrides names no file: %s" % (source, path))
         cfg["overrides_header"] = path
     cfg["aux_modules"] = load_aux_modules(cfg, game_dir, source)
+    # The volume label a cd_drives drive reports (GetVolumeInformationA): a game
+    # that checks the disc by its label (LEGO Alpha Team: "LEGOAT...").
+    if not isinstance(cfg["setup"].setdefault("cd_label", ""), str):
+        raise ValueError("%s: [setup] cd_label must be a string" % source)
     return cfg
 
 
