@@ -5112,6 +5112,9 @@ void D3D7_EnumZBufferFormats(X86 *c) {
     for (const Dev7Entry &e : g_devices7)
         known |= guid_equals(arg(c, 1), e.guid);
     if (!this_d3d(c) || !cb || !known) {
+        if (!known && arg(c, 1) && gm_valid(arg(c, 1), 16))
+            LOGW("d3d7: EnumZBufferFormats for device %08x-..., which is not one of ours",
+                 rd32(arg(c, 1)));
         com_ret(c, known ? DDERR_INVALIDPARAMS : DDERR_NOTFOUND);
         return;
     }
