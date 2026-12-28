@@ -81,8 +81,9 @@ thread_local RecompSehUnhandledHook unhandled_hook = nullptr;
 // Verbose traces retain guest addresses only; they distinguish an omitted
 // establishment from a checkpoint retired while its registration remains live.
 void trace_frames(X86 *c, const char *phase) {
-    LOGV("SEH %s: pending=%08x EIP=%08x ESP=%08x live=%zu", phase, state.g_seh_pending_target,
-         c->eip, c->r[R_ESP], state.frames.size());
+    LOGV("SEH %s: pending=%08x EIP=%08x ESP=%08x live=%zu head=%08x", phase,
+         state.g_seh_pending_target, c->eip, c->r[R_ESP], state.frames.size(),
+         c->fs_base && gm_valid(c->fs_base, 4) ? rd32(c->fs_base) : 0u);
     if (log_level() < 2)
         return;
     for (const SehFrame *f : state.frames)
@@ -171,6 +172,19 @@ void finish_dispatch(SehDispatch *d) {
     release_dispatch(d);
 }
 
+// The handler ntdll's own registration names while it runs one: an exception
+// raised inside a handler is not that handler's to take, so the search goes
+// on past it, and an unwind passes over it.
+void nested_exception_handler(X86 *c) {
+    set_eax(c, 1); // ExceptionContinueSearch
+}
+
+uint32_t nested_handler_address() {
+    static uint32_t address = imports_alloc_trampoline("ntdll.dll", "RecompNestedExceptionHandler",
+                                                       nested_exception_handler, ARGC_CDECL);
+    return address;
+}
+
 uint32_t call_handler(X86 *c, uint32_t reg, SehDispatch *d) {
     uint32_t handler = rd32(reg + 4);
     if (!handler || !gm_valid(handler, 1))
@@ -178,9 +192,31 @@ uint32_t call_handler(X86 *c, uint32_t reg, SehDispatch *d) {
     LOGV("SEH handler: registration=%08x handler=%08x flags=%08x", reg, handler,
          rd32(d->record + 4));
     uint32_t args[] = {d->record, reg, d->context, 0};
+    // As ntdll's ExecuteHandler does, run the handler under a registration of
+    // the dispatcher's own, pushed on the guest stack and linked at the head.
+    // Visual C++ 6's UnwindNestedFrames saves the head on entry and links it
+    // back over the frame its RtlUnwind stopped at; without this record the
+    // head it saved is that very frame, which ends up linked to itself.
+    const uint32_t esp = c->r[R_ESP];
+    const uint32_t nested = nested_handler_address();
+    uint32_t record = 0;
+    if (nested && c->fs_base && gm_valid(c->fs_base, 4) && gm_valid(esp - 16, 16)) {
+        record = (esp - 16) & ~3u;
+        wr32(record, rd32(c->fs_base));
+        wr32(record + 4, nested);
+        wr32(c->fs_base, record);
+        c->r[R_ESP] = record;
+    }
     recomp_msvc_seh_enter(c);
     uint32_t disposition = guest_call(c, handler, args, 4);
     recomp_msvc_seh_leave(c);
+    if (record) {
+        // ExecuteHandler's epilogue: the record at the head is unlinked,
+        // whatever it now points to.
+        uint32_t head = rd32(c->fs_base);
+        wr32(c->fs_base, head == record ? rd32(record) : head);
+        c->r[R_ESP] = esp;
+    }
     if (disposition == 0) {
         LOGW("ExceptionContinueExecution requested; not supported (record=%08x code=%08x "
              "registration=%08x handler=%08x)",

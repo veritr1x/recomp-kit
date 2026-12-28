@@ -563,7 +563,7 @@ VECTOR_REG_RE = re.compile(r"\b(?:[XY]?MM[0-7]|[xy]mmword)\b")
 AVX_OPERAND_RE = re.compile(r"\b(?:YMM[0-7]|ymmword)\b")
 VECTOR_MNEM = frozenset((
     "STMXCSR", "LDMXCSR", "FXSAVE", "FXRSTOR", "SFENCE", "LFENCE", "MFENCE",
-    "PREFETCHNTA", "PREFETCHT0", "PREFETCHT1", "PREFETCHT2", "MOVNTI", "CLFLUSH",
+    "PREFETCHNTA", "PREFETCHT0", "PREFETCHT1", "PREFETCHT2", "PREFETCH", "PREFETCHW", "MOVNTI", "CLFLUSH",
 ))
 
 
@@ -1117,31 +1117,96 @@ class Image(object):
     def is_exec(self, va):
         return any(lo <= va < hi for lo, hi, _ in self.exec_ranges)
 
-    def msvc_func_info(self, stub):
+    def patched_code_words(self):
+        """Code addresses the program stores a dword into: `MOV [abs32],r32`
+        (89 /r, mod 00 r/m 101) whose address falls in an executable section.
+
+        Hand-written inner loops patch their own operands this way (Adi 5's
+        texture mappers write each scanline's destination into the disp32 of
+        the store that follows). The bytes are found by scanning, not from the
+        listing, so a match inside another instruction can name a word nothing
+        writes; reading such a word at run time still gives its original
+        value, so the only cost of a false match is a memory read."""
+        cached = self.__dict__.get("_patched_code_words")
+        if cached is not None:
+            return cached
+        found = set()
+        for lo, hi, _ in self.exec_ranges:
+            data = self.data[lo - self.base:hi - self.base]
+            at = data.find(b"\x89")
+            while 0 <= at <= len(data) - 6:
+                if data[at + 1] & 0xc7 == 0x05:
+                    target = struct.unpack_from("<I", data, at + 2)[0]
+                    if self.is_exec(target) and self.is_exec(target + 3):
+                        found.add(target)
+                at = data.find(b"\x89", at + 1)
+        self._patched_code_words = found
+        return found
+
+    def live_operand_fields(self, addr):
+        """(disp_address, imm_address) of the instruction at addr whose 32-bit
+        displacement or immediate the program rewrites (patched_code_words),
+        each None when that field is fixed."""
+        words = self.patched_code_words()
+        if not words or self.md is None:
+            return None, None
+        # The longest x86 instruction is 15 bytes.
+        if not any(addr < w < addr + 15 for w in words):
+            return None, None
+        import capstone
+        decoder = self.__dict__.get("_live_decoder")
+        if decoder is None:
+            decoder = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+            decoder.detail = True
+            self._live_decoder = decoder
+        off = addr - self.base
+        try:
+            insn = next(decoder.disasm(bytes(self.data[off:off + 15]), addr, 1))
+        except StopIteration:
+            return None, None
+        disp = addr + insn.disp_offset if insn.disp_size == 4 else None
+        imm = addr + insn.imm_offset if insn.imm_size == 4 else None
+        return (disp if disp in words else None), (imm if imm in words else None)
+
+    def msvc_func_info(self, stub, guest_handler=False):
         """VC8 x86 MOV EAX,FuncInfo / JMP imported __CxxFrameHandler3.
 
         Prove the handler's identity through the IAT before interpreting any
         tables; arbitrary MOV immediates are not exception metadata.
+
+        guest_handler: also a Visual C++ 5/6 stub whose JMP reaches a handler
+        the guest runs itself (one linked into the module, or a translated
+        msvcrt.dll's __CxxFrameHandler). Nothing proves that handler's name,
+        so the FuncInfo must carry its magic, and the result only names the
+        funclets and continuations to translate; the frame stays an ordinary
+        SEH frame (seh_landings_opt), never one msvc_eh.cpp runs natively.
         """
         cache = self.__dict__.setdefault("_msvc_info", {})
-        if stub in cache:
-            return cache[stub]
+        if (stub, guest_handler) in cache:
+            return cache[(stub, guest_handler)]
         def handler(va, depth=0):
             if depth > 2:
                 return False
             if self.rd8(va) == 0xe9:
                 rel = self.rd32(va + 1)
-                return rel is not None and handler((va + 5 + rel) & 0xffffffff, depth + 1)
+                if rel is None:
+                    return False
+                target = (va + 5 + rel) & 0xffffffff
+                return handler(target, depth + 1) or (guest_handler and self.is_exec(target))
             if self.rd8(va) == 0xff and self.rd8(va + 1) == 0x25:
-                return getattr(self, "iat_names", {}).get(self.rd32(va + 2)) == "__CxxFrameHandler3"
+                name = getattr(self, "iat_names", {}).get(self.rd32(va + 2))
+                return name == "__CxxFrameHandler3" or (guest_handler and name == "__CxxFrameHandler")
             return False
         if self.rd8(stub) != 0xb8 or not handler(stub + 5):
-            cache[stub] = None
+            cache[(stub, guest_handler)] = None
             return None
         info = self.rd32(stub + 1)
         fields = [self.rd32(info + i * 4) if info else None for i in range(5)]
         if (None in fields or not 0x19930520 <= fields[0] & 0x1fffffff <= 0x19930522
                 or fields[1] > 4096 or fields[3] > 4096):
+            if guest_handler:
+                cache[(stub, guest_handler)] = None
+                return None
             raise TranslateError("invalid MSVC FuncInfo at handler %08x" % stub)
         _, states, unwind, count, tries = fields
         funclets, ranges = set(), {(info, info + 36)}
@@ -1221,7 +1286,7 @@ class Image(object):
                         pending.append(successor)
         result = {"address": info, "tries": count, "funclets": funclets,
                   "landings": landings, "ranges": ranges}
-        cache[stub] = result
+        cache[(stub, guest_handler)] = result
         return result
 
     def seh_landings(self, stub):
@@ -1270,6 +1335,16 @@ class Image(object):
         msvc = self.msvc_func_info(stub)
         if msvc is not None:
             return sorted(msvc["funclets"] | msvc["landings"]), None
+        if self.rd8(stub) == 0xb8:
+            # A Visual C++ 5/6 C++ frame whose handler the guest runs: its
+            # catch blocks and their continuations are entered by that
+            # handler's jumps, so translate them as entry points.
+            try:
+                msvc = self.msvc_func_info(stub, guest_handler=True)
+            except TranslateError:
+                msvc = None
+            if msvc is not None:
+                return sorted(msvc["funclets"] | msvc["landings"]), None
         try:
             return self.seh_landings(stub)
         except TranslateError:
@@ -1680,9 +1755,9 @@ class Image(object):
     REP_PREFIX = {"rep": "REP", "repe": "REPE", "repz": "REPE",
                   "repne": "REPNE", "repnz": "REPNE"}
     #: Mnemonics capstone spells differently from the listing grammar.
-    MNEM_ALIAS = {"POPAL": "POPAD", "PUSHAL": "PUSHAD",
+    MNEM_ALIAS = {"POPAL": "POPAD", "PUSHAL": "PUSHAD", "POPAW": "POPA", "PUSHAW": "PUSHA",
                   "POPFL": "POPFD", "PUSHFL": "PUSHFD",
-                  "CWTL": "CWDE", "CLTD": "CDQ", "CBTW": "CBW",
+                  "CWTL": "CWDE", "CLTD": "CDQ", "CBTW": "CBW", "XLATB": "XLAT",
                   "IRETD": "IRET"}
 
     def _size_word(self, nbytes, mnem):
@@ -1963,6 +2038,29 @@ def seh_unproven_establishment(fn, sites):
     return False
 
 
+def seh_chain_pushed_through_reg(fn, i, zero_base=0):
+    """Visual C++ 5/6 spell the chain push `MOV EAX,FS:[0]` / `PUSH EAX`:
+    insn i pushes a 32-bit register that the contiguous insn before it loaded
+    from the chain head."""
+    if i < 1 or not fn.contiguous[i - 1] or len(fn.insns[i].ops) != 1:
+        return False
+    load = fn.insns[i - 1]
+    if load.mnem != "MOV" or len(load.ops) != 2:
+        return False
+    try:
+        pushed = parse_operand(fn.insns[i].ops[0])
+        dst, src = [parse_operand(o) for o in load.ops]
+    except TranslateError:
+        return False
+    if src.kind == "mem" and src.size is None and dst.kind == "reg" and dst.size == 32:
+        # Ghidra lists the moffs form of the load (`MOV EAX,FS:[0x0]`, A1)
+        # without a size; the 32-bit destination gives it one.
+        src.size = 32
+    return (pushed.kind == "reg" and pushed.size == 32 and dst.kind == "reg"
+            and dst.size == 32 and dst.reg == pushed.reg and pushed.reg != 4
+            and seh_chain_operand(src, zero_base))
+
+
 def seh_frame_sites(fn, image=None):
     """Map establishing MOV/helper CALL indices to their handler addresses."""
     sites = {}
@@ -2004,8 +2102,9 @@ def seh_frame_sites(fn, image=None):
             # register operand can address a different TEB field.
             zero_base = dst.base if seh_zero_base(fn, i, dst.base) else 0
             if (not seh_chain_operand(dst, zero_base) or src.kind != "reg" or src.reg != 4
-                    or src.size != 32 or not seh_chain_operand(parse_operand(push.ops[0]), zero_base)
-                    or not fn.contiguous[i - 1]):
+                    or src.size != 32 or not fn.contiguous[i - 1]
+                    or not (seh_chain_operand(parse_operand(push.ops[0]), zero_base)
+                            or seh_chain_pushed_through_reg(fn, i - 1, zero_base))):
                 continue
             for j in range(i - 2, max(-1, i - 4), -1):
                 prev = fn.insns[j]
@@ -2967,15 +3066,17 @@ class Translator(object):
                 writes.update(o.reg for o in ops if o.kind == "reg")
                 if m == "CMPXCHG":
                     writes.add(R_EAX)
-            elif m in ("PUSHAD", "PUSHFD", "PUSHF", "POPFD", "POPF"):
+            elif m in ("PUSHAD", "PUSHA", "PUSHFD", "PUSHF", "POPFD", "POPF"):
                 writes.add(R_ESP)
             elif m == "LEAVE":
                 writes.update((R_ESP, R_EBP))
-            elif m in ("MUL", "DIV", "IDIV", "RDTSC"):
+            elif m == "ENTER":
+                writes.update((R_ESP, R_EBP))
+            elif m in ("MUL", "DIV", "IDIV", "RDTSC", "RDPMC"):
                 writes.update((R_EAX, R_EDX))
             elif m in ("CDQ", "CWD"):
                 writes.add(R_EDX)
-            elif m in ("CBW", "CWDE", "LAHF", "XLAT"):
+            elif m in ("CBW", "CWDE", "LAHF", "XLAT", "AAD", "AAM"):
                 writes.add(R_EAX)
             else:
                 return unknown
@@ -2990,8 +3091,8 @@ class Translator(object):
             adjustment = None
             if m in ("PUSH", "POP"):
                 adjustment = operand_size(ops, hint=32) // 8 * (-1 if m == "PUSH" else 1)
-            elif m in ("PUSHAD", "PUSHFD", "PUSHF", "POPFD", "POPF"):
-                adjustment = {"PUSHAD": -32, "PUSHFD": -4, "PUSHF": -2,
+            elif m in ("PUSHAD", "PUSHA", "PUSHFD", "PUSHF", "POPFD", "POPF"):
+                adjustment = {"PUSHAD": -32, "PUSHA": -16, "PUSHFD": -4, "PUSHF": -2,
                               "POPFD": 4, "POPF": 2}[m]
             elif m == "RET":
                 adjustment = 4 + (parse_imm(ins.ops[0]) if ins.ops else 0)
@@ -3003,6 +3104,9 @@ class Translator(object):
                 adjustment = immediate * (-1 if m == "SUB" else 1)
             if m == "LEAVE":
                 new_delta = frame + 4 if frame is not None else None
+            elif m == "ENTER":
+                locals_ = parse_imm(ins.ops[0]) if ins.ops else 0
+                new_delta = delta - 4 - locals_ if delta is not None else None
             elif m == "POP" and ops[0].kind == "reg" and ops[0].reg == R_ESP:
                 new_delta = None
             elif adjustment is not None:
@@ -3010,6 +3114,8 @@ class Translator(object):
             else:
                 new_delta = None if R_ESP in writes else delta
             new_frame = None if R_EBP in writes else frame
+            if m == "ENTER" and delta is not None:
+                new_frame = delta - 4
             if (m == "MOV" and ins.ops == ["EBP", "ESP"]):
                 new_frame = delta
             return new_delta, new_frame, frozenset(result)
@@ -3411,11 +3517,12 @@ class Translator(object):
         ranged = None if byte_offset else self.index_range(fn, i, op.index)
         if ranged is not None:
             lo, hi, holes = ranged
+            tables = self.function_table_bases(fn) if holes else ()
             targets = []
             for k in range(lo, hi + 1):
                 t = self.image.rd32(dword_base + 4 * k)
-                if holes and not (t is not None and (self.is_block_entry(fn, t)
-                                                     or self.plausible_code(t))):
+                if holes and (t in tables or not (t is not None and (self.is_block_entry(fn, t)
+                                                                     or self.plausible_code(t)))):
                     # A masked index the guards never produce: the slot
                     # holds whatever the compiler put there, usually code.
                     self.stats["_jmp_table_holes"] += 1
@@ -3447,6 +3554,22 @@ class Translator(object):
         if targets:
             self.table_ranges.add((dword_base, dword_base + 4 * len(targets)))
         return targets or None
+
+    def function_table_bases(self, fn):
+        """The displacements of every table-shaped jump in `fn`.
+
+        A hole in a masked table holds whatever the assembler put there. In
+        the Windows 2000/XP msvcrt.dll (its memcpy rearranged by Microsoft's
+        basic-block tools) slot 0 of CopyUnAlignVec holds the address of the
+        next table, TrailUpVec, which sits in .text and disassembles, so it
+        passed as code and was translated as a function of table bytes. An
+        address another jump in the same function indexes is table storage,
+        never a case."""
+        bases = set()
+        for ins in fn.insns:
+            if self.is_table_site(ins):
+                bases.add(parse_operand(ins.ops[0]).disp)
+        return bases
 
     #: Guards that branch TO a jump when the index is in range: `JC` after
     #: `CMP idx,N` leaves 0..N-1 at the target, after `SUB idx,N` -N..-1.
@@ -4340,6 +4463,23 @@ class Translator(object):
             # information the mnemonic does not already imply.
             return self.emit_string(ins, m)
         ops = [parse_operand(o) for o in ins.ops] if ins.ops else []
+        live_fields = getattr(self.image, "live_operand_fields", None)
+        disp_word, imm_word = live_fields(ins.addr) if live_fields else (None, None)
+        if disp_word is not None or imm_word is not None:
+            # The program rewrites this instruction's displacement or
+            # immediate (Image.patched_code_words): read it from guest memory
+            # each time, as the CPU would fetch the patched bytes.
+            for k, op in enumerate(ops):
+                if op.kind == "mem" and disp_word is not None and op.addr_c is None:
+                    live = Op("mem", size=op.size, base=op.base, index=op.index, scale=op.scale,
+                              disp=0, seg=op.seg)
+                    terms = addr_expr(live) if (live.base is not None or live.index is not None
+                                                or live.seg == "FS") else None
+                    op.addr_c = ("(%s + rd32(%s))" % (terms, hexlit(disp_word)) if terms
+                                 else "rd32(%s)" % hexlit(disp_word))
+                elif op.kind == "imm" and imm_word is not None:
+                    raise TranslateError("%08x: a rewritten immediate is not modelled" % ins.addr)
+            self.stats["live_operands"] += 1
         L = []
 
         # ---------------------------------------------------------- data --
@@ -4511,6 +4651,10 @@ class Translator(object):
             return L
 
         if m == "POP":
+            if ops and ops[0].kind == "sreg":
+                # POP DS/ES/FS/GS: a 32-bit pop whose selector means nothing in
+                # the flat model (hand-written blitters save ES around a REP).
+                return ["c->r[4] += 4;"]
             size = operand_size(ops, hint=32)
             if size == 16:
                 L.append("uint32_t v_ = rd16(c->r[4]); c->r[4] += 2;")
@@ -4530,6 +4674,10 @@ class Translator(object):
             return ["x86_pushad(c);"]
         if m == "POPAD":
             return ["x86_popad(c);"]
+        if m == "PUSHA":
+            return ["x86_pusha16(c);"]
+        if m == "POPA":
+            return ["x86_popa16(c);"]
         if m == "PUSHFD":
             return ["c->r[4] -= 4; wr32(c->r[4], x86_get_eflags(c));"]
         if m == "POPFD":
@@ -4541,6 +4689,14 @@ class Translator(object):
                     "c->r[4] += 2;"]
         if m == "LEAVE":
             return ["c->r[4] = c->r[5]; c->r[5] = rd32(c->r[4]); c->r[4] += 4;"]
+        if m == "ENTER":
+            # ENTER locals,0 (Borland's frames): PUSH EBP; MOV EBP,ESP; SUB ESP,locals.
+            # A nesting level copies outer frame pointers, which no compiler here emits.
+            locals_, level = parse_imm(ins.ops[0]), parse_imm(ins.ops[1]) if len(ins.ops) > 1 else 0
+            if level & 0x1f:
+                raise TranslateError("ENTER with nesting level %d" % level)
+            return ["c->r[4] -= 4; wr32(c->r[4], c->r[5]); c->r[5] = c->r[4]; c->r[4] -= %s;"
+                    % hexlit(locals_ & 0xffff)]
         if m == "SAHF":
             return ["x86_sahf(c);"]
         if m == "LAHF":
@@ -4562,6 +4718,22 @@ class Translator(object):
                     "((uint32_t)(int32_t)(int8_t)c->r[0] & 0xffffu);"]
         if m == "CWDE":
             return ["c->r[0] = (uint32_t)(int32_t)(int16_t)c->r[0];"]
+        if m in ("AAD", "AAM"):
+            # ASCII adjust with any base (compilers use AAD/AAM imm8 as a
+            # small multiply/divide): AAD: AL = AL + AH * imm, AH = 0;
+            # AAM: AH = AL / imm, AL = AL % imm. SF, ZF and PF follow AL.
+            base = read_op(ops[0], 8) if ops else "10u"
+            L = ["uint32_t al_ = c->r[0] & 0xffu, ah_ = (c->r[0] >> 8) & 0xffu, "
+                 "b_ = (%s) & 0xffu;" % base]
+            if m == "AAD":
+                L.append("uint32_t r_ = (al_ + ah_ * b_) & 0xffu;")
+                L.append("c->r[0] = (c->r[0] & 0xffff0000u) | r_;")
+            else:
+                L.append("if (!b_) b_ = 1u; /* #DE on Windows; never in practice */")
+                L.append("uint32_t r_ = al_ % b_;")
+                L.append("c->r[0] = (c->r[0] & 0xffff0000u) | ((al_ / b_) << 8) | r_;")
+            L += self.flags_logic(8, live)
+            return L
         if m in ("LDMXCSR", "STMXCSR"):
             # Keep guest rounding control per CPU, independently of the host
             # floating-point environment and the x87 control word.
@@ -4998,13 +5170,17 @@ class Translator(object):
                 L.extend(put(dst, i, "0u") for i in range(2, 4))
             return L
         if m in ("SFENCE", "LFENCE", "MFENCE", "VZEROUPPER", "VZEROALL", "PREFETCHNTA",
-                 "PREFETCHT0", "PREFETCHT1", "PREFETCHT2"):
+                 "PREFETCHT0", "PREFETCHT1", "PREFETCHT2", "PREFETCH", "PREFETCHW"):
             # Ordering and cache hints on a machine with one guest thread of
             # execution at a time, and no AVX state to clear.
             return [";"]
 
         # --------------------------------------------------------- system --
         if m == "RDTSC":
+            return ["recomp_rdtsc(c);"]
+        if m == "RDPMC":
+            # A performance counter (ECX picks which); profiling code reads it
+            # like the time-stamp counter, so it gets the same rising count.
             return ["recomp_rdtsc(c);"]
         if m == "CPUID":
             return ["recomp_cpuid(c);"]
@@ -5030,7 +5206,9 @@ class Translator(object):
             return L
         if m in ("NOP", "WAIT", "PAUSE"):
             return [";"]
-        if m == "EMMS":
+        if m in ("EMMS", "FEMMS"):
+            # FEMMS is 3DNow!'s faster EMMS, reached only on paths CPUID gates
+            # (it advertises no 3DNow!), but it shares functions with x87 code.
             # Every x87 register empty; TOP and the values are left alone.
             # Codecs call a bare `emms; ret` whatever CPUID said.
             return ["c->fpu_tag = 0xffffu;"]
