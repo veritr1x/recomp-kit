@@ -24,8 +24,9 @@ class WebLauncherTests(unittest.TestCase):
             other = tmp / "other"
             other.mkdir()
             text = (ROOT / "games/stub/game.toml").read_text().replace('id = "stub"', 'id = "other"')
-            (other / "game.toml").write_text(text + '\n[launcher]\ntitle = "Other"\nstore = "https://x.test"\n'
-                                                    '\n[setup]\nrequired_dirs = ["data"]\n')
+            # Into the stub's own [setup]: a second one would not parse.
+            text = text.replace("[setup]\n", '[setup]\nrequired_dirs = ["data"]\n', 1)
+            (other / "game.toml").write_text(text + '\n[launcher]\ntitle = "Other"\nstore = "https://x.test"\n')
             shutil.copy(ROOT / "games/stub/globals.toml", other / "globals.toml")
             out = tmp / "site"
             games = web_launcher.build([ROOT / "games/stub", other], out)

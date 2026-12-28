@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- CD drives and games on several discs: `[setup] cd_drives` names the drive
+  letters `GetDriveTypeA` reports as CD-ROM; `[setup] discs` lists folders
+  that are the game's discs, and opening a file one disc holds puts that disc
+  in the drive (of two, the one sharing most names with the disc already in).
+  A listing of the drive sees every disc at once, and each wildcard listing
+  starts one disc further on, so a game that takes the first disc it finds
+  reaches every one.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh

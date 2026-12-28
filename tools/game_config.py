@@ -357,6 +357,30 @@ def load(game_dir):
     setup_dirs = cfg.setdefault("setup", {}).setdefault("required_dirs", [])
     if not isinstance(setup_dirs, list):
         raise ValueError("%s: [setup] required_dirs must be a list" % source)
+    # Drive letters GetDriveTypeA reports as CD-ROM: a game that checks its
+    # disc by drive type runs a reduced mode when no drive is one.
+    cd_drives = cfg["setup"].setdefault("cd_drives", [])
+    if not isinstance(cd_drives, list) or not all(
+            isinstance(d, str) and len(d) == 1 and d.isalpha() for d in cd_drives):
+        raise ValueError("%s: [setup] cd_drives must be a list of drive letters" % source)
+    # A game on several discs: each disc's contents in its own folder inside the
+    # install. A path on a cd_drives letter reads the disc "in the drive" first,
+    # then the install itself, and a file only another disc holds puts that
+    # disc in the drive (runtime/kernel32.cpp, win32_host_path_op).
+    discs = cfg["setup"].setdefault("discs", [])
+    if (not isinstance(discs, list) or not all(isinstance(d, str) and d for d in discs)
+            or any(d.startswith(("/", "\\")) or ":" in d or ".." in d.replace("\\", "/").split("/")
+                   for d in discs)):
+        raise ValueError("%s: [setup] discs must be a list of folders inside the install" % source)
+    if discs and not cd_drives:
+        raise ValueError("%s: [setup] discs needs a cd_drives letter to put them in" % source)
+    # Drive letters that answer GetDriveTypeA as a fixed disk even though they
+    # read discs (cd_drives, discs): for a game that treats a disc copied to a
+    # hard disk as installed there, as its own setup would have left it.
+    fixed_drives = cfg["setup"].setdefault("fixed_drives", [])
+    if not isinstance(fixed_drives, list) or not all(
+            isinstance(d, str) and len(d) == 1 and d.isalpha() for d in fixed_drives):
+        raise ValueError("%s: [setup] fixed_drives must be a list of drive letters" % source)
     globals_path = game_dir / translate.get("globals", "globals.toml")
     with globals_path.open("rb") as fh:
         cfg["globals"] = tomllib.load(fh).get("globals", {})
@@ -385,6 +409,10 @@ def load(game_dir):
             raise ValueError("%s: [translate] overrides names no file: %s" % (source, path))
         cfg["overrides_header"] = path
     cfg["aux_modules"] = load_aux_modules(cfg, game_dir, source)
+    # The volume label a cd_drives drive reports (GetVolumeInformationA): a game
+    # that checks the disc by its label (LEGO Alpha Team: "LEGOAT...").
+    if not isinstance(cfg["setup"].setdefault("cd_label", ""), str):
+        raise ValueError("%s: [setup] cd_label must be a string" % source)
     return cfg
 
 
