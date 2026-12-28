@@ -501,6 +501,19 @@ std::string bytes_to_hex(const std::vector<uint8_t> &b) {
 
 } // namespace
 
+// A string value read by the host (COM's InprocServer32 lookup): false when
+// the key or value is missing or not a string.
+bool registry_read_string(const std::string &key, const std::string &value, std::string *out) {
+    auto si = regstore().find(key);
+    if (si == regstore().end())
+        return false;
+    auto vi = si->second.find(value);
+    if (vi == si->second.end() || (vi->second.type != 1 && vi->second.type != 2))
+        return false;
+    *out = vi->second.str;
+    return true;
+}
+
 std::string registry_path() {
     if (const char *e = recomp_env("REGISTRY"))
         return e;

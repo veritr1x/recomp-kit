@@ -2,6 +2,8 @@
 #include "com.h"
 #include "../runtime/memory.h"
 #include "../runtime/imports_cs.h"
+#include "../runtime/loader.h"
+#include "../runtime/win32.h"
 
 #include <string.h>
 #include <deque>
@@ -204,6 +206,59 @@ std::vector<ComClass> &classes() {
 }
 static const uint8_t kIidUnknown[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
 
+// A class the kit does not implement whose HKCR\CLSID\{...}\InprocServer32
+// names a DLL the game ships and the kit translated (an auxiliary module, such
+// as Aureal's a3dapi.dll, which the game registers itself): load it and ask
+// its DllGetClassObject for the class factory, as ole32 would. False when the
+// registry or the modules have no such server; the result is in EAX otherwise.
+bool create_from_inproc_server(X86 *c, uint32_t clsid, uint32_t outer, uint32_t riid,
+                               uint32_t out) {
+    const uint8_t *g = gm_ptr(clsid);
+    char key[96];
+    snprintf(key, sizeof key,
+             "HKEY_CLASSES_ROOT\\CLSID\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}"
+             "\\InprocServer32",
+             rd32(clsid), rd32(clsid + 4) & 0xffff, rd32(clsid + 6) & 0xffff, g[8], g[9], g[10],
+             g[11], g[12], g[13], g[14], g[15]);
+    std::string path;
+    if (!registry_read_string(key, "", &path) || path.empty())
+        return false;
+    size_t slash = path.find_last_of("\\/:");
+    std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    LoaderModule *m = loader_module_named(name.c_str());
+    if (!m || m->base == loader_image_base())
+        return false;
+    uint32_t get_class = loader_module_export(*m, "DllGetClassObject");
+    if (!get_class)
+        return false;
+    win32_load_library(c, name);
+    if (!c->r[0])
+        return false;
+    // IID_IClassFactory and the factory pointer, in guest memory for the call.
+    static const uint8_t kIidClassFactory[16] = {1,    0, 0, 0, 0, 0, 0, 0,
+                                                 0xc0, 0, 0, 0, 0, 0, 0, 0x46};
+    uint32_t scratch = heap_alloc(32, true, 16);
+    if (!scratch)
+        return false;
+    memcpy(gm_ptr(scratch), kIidClassFactory, 16);
+    uint32_t hr = guest_call(c, get_class, clsid, scratch, scratch + 16);
+    uint32_t factory = rd32(scratch + 16);
+    heap_free(scratch);
+    if (hr & 0x80000000u || !factory) {
+        LOGW("com: %s DllGetClassObject(%s) failed: %08x", name.c_str(), key, hr);
+        com_ret(c, hr ? hr : 0x80040111u); // CLASS_E_CLASSNOTAVAILABLE
+        return true;
+    }
+    // IClassFactory::CreateInstance(this, outer, riid, ppv), then Release.
+    uint32_t vtbl = rd32(factory);
+    uint32_t args[4] = {factory, outer, riid, out};
+    hr = guest_call(c, rd32(vtbl + 12), args, 4);
+    guest_call(c, rd32(vtbl + 8), factory);
+    LOGV("com: CoCreateInstance through %s -> %08x", name.c_str(), hr);
+    com_ret(c, hr);
+    return true;
+}
+
 // CoCreateInstance(rclsid, pUnkOuter, dwClsContext, riid, ppv)
 void CoCreateInstance(X86 *c) {
     uint32_t clsid = arg(c, 0), outer = arg(c, 1), riid = arg(c, 3), out = arg(c, 4);
@@ -220,6 +275,8 @@ void CoCreateInstance(X86 *c) {
     for (const ComClass &k : classes())
         if (memcmp(gm_ptr(clsid), k.clsid, 16) == 0)
             cls = &k;
+    if (!cls && create_from_inproc_server(c, clsid, outer, riid, out))
+        return;
     if (!cls) {
         log_once("ole32.cocreate", "CoCreateInstance: class %08x-... is not registered here",
                  rd32(clsid));

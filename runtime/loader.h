@@ -63,6 +63,14 @@ const LoaderModule *loader_module_containing(uint32_t addr);
 // The guest address of a named export, 0 when the module has none by that name.
 uint32_t loader_module_export(const LoaderModule &m, const char *name);
 uint32_t loader_module_export_ordinal(const LoaderModule &m, uint32_t ordinal);
+// Auxiliary modules marked self_loaded: the game's own PE loader maps them
+// (from an archive), and VirtualAlloc hands it their translated base.
+struct LoaderSelfLoaded {
+    std::string name;
+    uint32_t base, size, stamp, preferred, image_size, entry_rva;
+    bool placed;
+};
+std::vector<LoaderSelfLoaded> &loader_self_loaded();
 // True inside the main image or any auxiliary module.
 bool loader_in_image(uint32_t addr);
 const std::string &loader_exe_path();

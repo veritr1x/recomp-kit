@@ -614,6 +614,12 @@ void host_mm_timer_thread_for_test(bool enabled);
 void registry_load();
 void registry_flush();
 std::string registry_path();
+// LoadLibrary of a module by name from host code (COM in-process servers):
+// the handle in EAX, 0 when the module is neither mapped nor shimmed.
+void win32_load_library(X86 *c, const std::string &name);
+// A REG_SZ value by full key path ("HKEY_CLASSES_ROOT\\CLSID\\{...}\\InprocServer32",
+// "" for the default value); false when missing or not a string.
+bool registry_read_string(const std::string &key, const std::string &value, std::string *out);
 
 // ---------------------------------------------------------------------------
 // Undeliverable calls. recomp_call could not resolve the target to a

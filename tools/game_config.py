@@ -388,6 +388,25 @@ def load(game_dir):
     return cfg
 
 
+def pe_identity(path, where):
+    """The NT header fields a self-loaded module is recognised by."""
+    import struct
+    try:
+        data = path.read_bytes()[:4096]
+    except OSError as exc:
+        raise ValueError("%s: cannot read %s: %s" % (where, path, exc))
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise ValueError("%s: %s is not an MZ image" % (where, path))
+    pe = struct.unpack_from("<I", data, 0x3c)[0]
+    if pe + 0x78 > len(data) or data[pe:pe + 4] != b"PE\0\0":
+        raise ValueError("%s: %s is not a PE image" % (where, path))
+    opt = pe + 24
+    return {"stamp": struct.unpack_from("<I", data, pe + 8)[0],
+            "entry_rva": struct.unpack_from("<I", data, opt + 16)[0],
+            "preferred": struct.unpack_from("<I", data, opt + 28)[0],
+            "image_size": struct.unpack_from("<I", data, opt + 56)[0]}
+
+
 def load_aux_modules(cfg, game_dir, source):
     """[modules.aux.<key>]: a DLL the guest loads at run time (LoadLibrary) that
     the kit translates as a second image and maps at its preferred base, so
@@ -423,12 +442,28 @@ def load_aux_modules(cfg, game_dir, source):
                                                for a in entries):
             raise ValueError("%s: [modules.aux.%s] entry_points must be addresses inside the module"
                              % (source, key))
+        # self_loaded: the game maps this DLL itself (its own PE loader, from
+        # an archive rather than a file), so the kit translates it at `base`
+        # but neither maps nor attaches it. VirtualAlloc places the image at
+        # `base` when the loader asks for room for it (runtime/kernel32.cpp);
+        # its NT headers, read here, are how the runtime recognises it.
+        self_loaded = entry.get("self_loaded", False)
+        if type(self_loaded) is not bool:
+            raise ValueError("%s: [modules.aux.%s] self_loaded must be true or false" % (source, key))
+        path = (game_dir / entry["path"]).resolve()
+        headers = {"stamp": 0, "preferred": 0, "image_size": 0, "entry_rva": 0}
+        if self_loaded:
+            headers = pe_identity(path, "%s: [modules.aux.%s]" % (source, key))
+            if headers["image_size"] > size:
+                raise ValueError("%s: [modules.aux.%s] size is smaller than the image" % (source, key))
         modules.append({
             "key": key, "name": entry["name"], "sha256": entry["sha256"], "base": base, "size": size,
-            "path": (game_dir / entry["path"]).resolve(),
+            "path": path,
             "listings_path": (game_dir / entry.get("listings", "analysis/" + entry["name"])).resolve(),
             "function_alignment": alignment,
             "entry_points": entries,
+            "self_loaded": self_loaded,
+            **headers,
         })
     # Keep every allocating region (including mod memory, stacks and shims)
     # below high DLLs. Enlarging the arena to map a DLL must not move a shim
