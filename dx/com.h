@@ -68,6 +68,12 @@ enum ComIface : uint16_t {
     IF_D3DMATERIAL2,
     IF_D3DLIGHT,
     IF_D3DTEXTURE2,
+    // DirectMusic, present and silent (dmusic.cpp).
+    IF_DMUSIC,
+    IF_DMPORT,
+    IF_DMPERF,
+    IF_DMLOADER,
+    IF_DMCOMPOSER,
     IF_DSOUND,
     IF_DSBUFFER,
     IF_DS3DBUFFER,
@@ -174,6 +180,7 @@ enum ComKind : uint16_t {
     K_VIEWPORT,
     K_MATERIAL,
     K_LIGHT,
+    K_DMUSIC, // a DirectMusic object, port, performance, loader or composer
     K_DSOUND,
     K_DSBUFFER,
     K_DINPUT,

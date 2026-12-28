@@ -128,8 +128,15 @@ uint32_t g_trace_next_ms = 0;
 uint64_t g_last_frame_hash = 0;
 uint32_t g_audio_plays = 0;
 double g_audio_peak = 0.0;
+// The loudest sample since the last dump, and what it was at each dump: a
+// script names a dump to ask about the sound heard in the stretch before it
+// (expect audio_peak:<dump>>0.05), where audio_peak covers the whole run.
+double g_audio_window_peak = 0.0;
+std::map<std::string, double> g_audio_peak_at_dump;
 double g_scene_nonblack = 0.0; // the best any scene dump reached
 double g_present_nonblack = 0.0;
+uint32_t g_midi_notes = 0;
+std::map<uint32_t, uint32_t> g_midi_seconds; // note-ons per second of the run
 int g_mode_w = 0, g_mode_h = 0, g_mode_bpp = 0;
 std::vector<std::string> g_dumps;
 
@@ -615,6 +622,10 @@ double metric(const char *name, int32_t entity_id = -1) {
         return g_audio_plays;
     if (!strcmp(name, "audio_peak"))
         return g_audio_peak;
+    if (!strncmp(name, "audio_peak:", 11)) {
+        auto it = g_audio_peak_at_dump.find(name + 11);
+        return it == g_audio_peak_at_dump.end() ? -1.0 : it->second;
+    }
     // The best any frame the device produced ever reached, not the best a dump
     // happened to catch.
     if (!strcmp(name, "scene_nonblack"))
@@ -1457,6 +1468,8 @@ void run_step(const HostScriptStep &step) {
         break;
     case HOST_SCRIPT_DUMP:
         write_dump(step.name);
+        g_audio_peak_at_dump[step.name] = g_audio_window_peak;
+        g_audio_window_peak = 0.0;
         break;
     case HOST_SCRIPT_DUMPC:
         write_composite_dump(step.name);
@@ -2014,6 +2027,33 @@ void report(FILE *out, bool abnormal) {
             host_input_notify_count(), host_input_read_count());
     fprintf(out, "audio:              %u plays, loudest sample %.3f\n", g_audio_plays,
             g_audio_peak);
+    if (g_midi_notes) {
+        // The stretches with notes, a gap of up to two silent seconds kept
+        // inside one: a rest in the score is not the music stopping.
+        std::string stretches;
+        uint32_t from = 0, to = 0;
+        bool open = false;
+        auto close = [&] {
+            char s[32];
+            snprintf(s, sizeof s, "%s%u-%us", stretches.empty() ? "" : ", ", from, to + 1);
+            stretches += s;
+        };
+        for (const auto &[second, notes] : g_midi_seconds) {
+            (void)notes;
+            if (open && second <= to + 3) {
+                to = second;
+                continue;
+            }
+            if (open)
+                close();
+            from = to = second;
+            open = true;
+        }
+        if (open)
+            close();
+        fprintf(out, "midi:               %u notes started, sounding %s\n", g_midi_notes,
+                stretches.c_str());
+    }
     fprintf(out, "non-black:          scene best %.3f (at a dump %.3f), presented %.3f\n",
             host_d3d_peak_nonblack(), g_scene_nonblack, g_present_nonblack);
     // The two lines the display baseline is made of, in the same words the
@@ -2459,12 +2499,51 @@ extern "C" void host_audio_play(const HostAudioPlay *p) {
             g_audio_peak = a;
         if (b > g_audio_peak)
             g_audio_peak = b;
+        g_audio_window_peak = std::max({g_audio_window_peak, a, b});
     }
+}
+// Samples written into a ring that is already sounding (waveOut and DirectSound
+// rings): nothing to schedule here, but they count towards the loudest sample,
+// or a game whose sound all arrives this way reports silence.
+extern "C" int32_t host_audio_write(int32_t channel, const void *pcm, uint32_t, uint32_t bytes) {
+    if (channel < 0 || channel >= SMOKE_CHANNELS || !pcm || !bytes || !g_channels[channel].playing)
+        return 0;
+    const SmokeChannel &ch = g_channels[channel];
+    uint32_t frame = host_audio_frame_bytes(ch.bits, ch.channels);
+    if (!frame)
+        return 0;
+    uint32_t frames = std::min<uint32_t>(bytes / frame, 65536);
+    std::vector<float> left(frames), right(frames);
+    uint32_t got = host_audio_decode_pcm(pcm, frames * frame, ch.bits, ch.channels, left.data(),
+                                         right.data(), frames);
+    for (uint32_t i = 0; i < got; ++i) {
+        g_audio_peak =
+            std::max({g_audio_peak, (double)std::fabs(left[i]), (double)std::fabs(right[i])});
+        g_audio_window_peak = std::max(
+            {g_audio_window_peak, (double)std::fabs(left[i]), (double)std::fabs(right[i])});
+    }
+    return (int32_t)bytes;
 }
 extern "C" void host_audio_stop(int32_t channel) {
     if (channel >= 0 && channel < SMOKE_CHANNELS)
         g_channels[channel].playing = false;
 }
+
+// MIDI the same way: there is no synth, but the device opens, and every
+// note-on the guest's music sends is counted by the second of the run it
+// started in, which says when music was playing and not only whether.
+extern "C" int host_midi_open(const char *) {
+    return 1;
+}
+extern "C" void host_midi_short(uint32_t msg) {
+    if ((msg & 0xf0) != 0x90 || !((msg >> 16) & 127))
+        return;
+    ++g_midi_notes;
+    ++g_midi_seconds[(uint32_t)std::max(0.0, boot_elapsed())];
+}
+extern "C" void host_midi_sysex(const void *, uint32_t) {}
+extern "C" void host_midi_reset(void) {}
+extern "C" void host_midi_close(void) {}
 extern "C" void host_audio_set_volume(int32_t, int32_t) {}
 extern "C" void host_audio_set_pan(int32_t, int32_t) {}
 extern "C" void host_audio_set_frequency(int32_t, uint32_t) {}
