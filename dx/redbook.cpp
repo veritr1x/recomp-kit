@@ -25,6 +25,7 @@ std::unique_ptr<mf::Media> media;
 std::vector<int16_t> pending;
 size_t pending_pos = 0;
 uint64_t submitted = 0, remaining_samples = 0;
+uint32_t play_start = 0; // disc position (ms) the current play began at
 constexpr uint32_t handle = 0x52424401;
 int gain() {
     return volume ? int(std::lround(2000 * std::log10(volume / 127.0))) : -10000;
@@ -41,49 +42,62 @@ void stop() {
 bool valid(X86 *c) {
     return opened && arg(c, 0) == handle;
 }
+// Probes the configured tracks and takes an audio channel, once.
+bool open_tracks() {
+    if (opened)
+        return true;
+    tracks.clear();
+    const char *paths[] = RECOMP_CD_AUDIO_TRACKS;
+    uint32_t position = 0;
+    for (auto p : paths) {
+        if (!p)
+            break;
+        Track t;
+        t.start = t.end = position;
+        if (*p) {
+            t.path = win32_host_path_op(p, WIN32_FILE_READ);
+            mf::Media probe;
+            if (!probe.open(t.path) || !probe.has_audio()) {
+                LOGW("redbook: CD track %s (%s) has no playable audio; no CD music", p,
+                     t.path.empty() ? "not found" : t.path.c_str());
+                tracks.clear();
+                return false;
+            }
+            t.end = position + uint32_t(std::lround(probe.duration() * 1000));
+        }
+        position = t.end;
+        tracks.push_back(std::move(t));
+    }
+    if (tracks.empty() || !position)
+        return false;
+    channel = dx_alloc_audio_channel();
+    if (channel < 0) {
+        LOGW("redbook: no audio channel free; no CD music");
+        return false;
+    }
+    opened = true;
+    volume = 127;
+    LOGV("redbook: opened %zu configured tracks (%u ms)", tracks.size(), position);
+    return true;
+}
+void close_tracks() {
+    if (!opened)
+        return;
+    stop();
+    dx_free_audio_channel(channel);
+    channel = -1;
+    opened = false;
+}
 void open_cd(X86 *c) {
     set_eax(c, 0);
     if (arg(c, 0) != 0)
         return;
-    if (!opened) {
-        tracks.clear();
-        const char *paths[] = RECOMP_CD_AUDIO_TRACKS;
-        uint32_t position = 0;
-        for (auto p : paths) {
-            if (!p)
-                break;
-            Track t;
-            t.start = t.end = position;
-            if (*p) {
-                t.path = win32_host_path_op(p, WIN32_FILE_READ);
-                mf::Media probe;
-                if (!probe.open(t.path) || !probe.has_audio()) {
-                    tracks.clear();
-                    return;
-                }
-                t.end = position + uint32_t(std::lround(probe.duration() * 1000));
-            }
-            position = t.end;
-            tracks.push_back(std::move(t));
-        }
-        if (tracks.empty() || !position)
-            return;
-        channel = dx_alloc_audio_channel();
-        if (channel < 0)
-            return;
-        opened = true;
-        volume = 127;
-        LOGV("redbook: opened %zu configured tracks (%u ms)", tracks.size(), position);
-    }
-    set_eax(c, handle);
+    if (open_tracks())
+        set_eax(c, handle);
 }
 void close_cd(X86 *c) {
-    if (valid(c)) {
-        stop();
-        dx_free_audio_channel(channel);
-        channel = -1;
-        opened = false;
-    }
+    if (valid(c))
+        close_tracks();
     set_eax(c, 0);
 }
 void track_count(X86 *c) {
@@ -147,19 +161,16 @@ void update() {
     if (!remaining_samples && host_audio_played_bytes(channel) >= submitted)
         playing = false;
 }
-void play_cd(X86 *c) {
-    set_eax(c, 0);
-    if (!valid(c))
-        return;
+// Plays the disc from start to end (milliseconds), within one track.
+bool play_ms(uint32_t start, uint32_t end) {
     stop();
-    uint32_t start = arg(c, 1), end = arg(c, 2);
     for (auto &t : tracks) {
         if (t.path.empty() || start < t.start || start >= t.end || end <= start)
             continue;
         media = std::make_unique<mf::Media>();
         if (!media->open(t.path) || !media->has_audio()) {
             stop();
-            return;
+            return false;
         }
         // A partial-track request is uncommon; discard decoded samples to its
         // precise position without exposing FFmpeg seek/keyframe rounding.
@@ -170,7 +181,7 @@ void play_cd(X86 *c) {
             auto pcm = media->take_audio();
             if (pcm.empty()) {
                 stop();
-                return;
+                return false;
             }
             size_t n = size_t(std::min<uint64_t>(skip, pcm.size()));
             skip -= n;
@@ -181,11 +192,17 @@ void play_cd(X86 *c) {
                             media->audio_channels();
         if (pending.size() > remaining_samples)
             pending.resize(size_t(remaining_samples));
+        play_start = start;
         playing = true;
         update();
-        set_eax(c, 1);
-        return;
+        return true;
     }
+    return false;
+}
+void play_cd(X86 *c) {
+    set_eax(c, 0);
+    if (valid(c) && play_ms(arg(c, 1), arg(c, 2)))
+        set_eax(c, 1);
 }
 void stop_cd(X86 *c) {
     if (valid(c))
@@ -209,6 +226,39 @@ const ImportShim shims[] = {RB(open, 4, open_cd),       RB(close, 4, close_cd),
                             RB(play, 12, play_cd),      RB(stop, 4, stop_cd),
                             RB(status, 4, status),      RB(set_volume, 8, set_volume)};
 } // namespace
+bool redbook_open() {
+    return open_tracks();
+}
+void redbook_close() {
+    close_tracks();
+}
+uint32_t redbook_track_count() {
+    return opened ? uint32_t(tracks.size()) : 0;
+}
+bool redbook_track_span(uint32_t n, uint32_t *start, uint32_t *end) {
+    if (!opened || !n || n > tracks.size())
+        return false;
+    *start = tracks[n - 1].start;
+    *end = tracks[n - 1].end;
+    return true;
+}
+bool redbook_play(uint32_t start_ms, uint32_t end_ms) {
+    return opened && play_ms(start_ms, end_ms);
+}
+void redbook_stop() {
+    if (opened)
+        stop();
+}
+bool redbook_playing() {
+    update();
+    return playing;
+}
+uint32_t redbook_position() {
+    if (!playing || !media || channel < 0)
+        return play_start;
+    const uint64_t per_ms = uint64_t(media->audio_rate()) * media->audio_channels() * 2 / 1000;
+    return play_start + uint32_t(per_ms ? host_audio_played_bytes(channel) / per_ms : 0);
+}
 void redbook_frame_pump(X86 *c) {
     if (c)
         update();

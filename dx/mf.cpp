@@ -885,7 +885,7 @@ void session_advance(SessionState &s) {
 // file ends or playback stops. `have_cur` keeps the screen with the game until
 // the first frame is actually ready, so nothing blanks while the file opens.
 extern "C" bool mf_owns_the_screen() {
-    bool owns = false;
+    bool owns = dshow_film_owns_screen();
     for (auto &kv : sessions()) {
         const SessionState &s = *kv.second;
         if (s.state == SessionState::RUNNING && !s.media_done && s.have_cur) {

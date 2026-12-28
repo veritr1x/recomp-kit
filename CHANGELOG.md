@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- QuickTime 6.5 for Director MX 2004 projectors (Physicus): `QuickTime.qts`
+  answers the start-up handshake, and films play, decoded by FFmpeg (the
+  mov demuxer, Sorenson Video 1 and 3, big-endian PCM), drawn at the film's
+  box through a window or into a graphics world over a DIB section, with
+  the movie controller's rates, times and bounds. The Sound Manager
+  (`SndNewChannel`, `bufferCmd`, `callBackCmd`) plays through the host's
+  audio. A film with nothing decodable opens and is already over.
+- Films: MCI digital video (`MCI_OPEN`/`PLAY`/`PUT`/`STATUS`/`SEEK` with
+  `MM_MCINOTIFY`), with Cinepak, uncompressed RGB frames and unsigned 8-bit
+  audio in the decoder; Indeo 5's YUV 4:1:0 frames; DirectShow films through
+  `IAMMultiMediaStream` and `IDirectDrawMediaStream`; MPEG-1/2 video with MP2
+  audio in program streams (`.mpg`). An MCI film that is there but cannot
+  be decoded opens and ends at once, so a game waiting for its end moves on.
+- MCI `cdaudio`: the configured `[media] cd_tracks` play as the disc, with
+  TMSF positions, pause and resume and `MM_MCINOTIFY`, also through a renamed
+  WinMM wrapper (`WIN32.dll`).
+- A build without FFmpeg reads plain PCM WAV, so CD music ripped to WAV plays
+  there too.
 - Presenter: `host_present_display_sync` (runtime/display_seam.h) reports, where
   the display itself drives the presenter (a browser's animation frame), the
   measured refresh period and how long the newest frame waited for the refresh
