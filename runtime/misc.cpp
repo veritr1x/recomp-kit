@@ -1626,7 +1626,8 @@ void m_CreateProcessA(X86 *c) {
         std::string first;
         if (at < line.size() && line[at] == '"') {
             end = line.find('"', at + 1);
-            first = line.substr(at + 1, end == std::string::npos ? std::string::npos : end - at - 1);
+            first =
+                line.substr(at + 1, end == std::string::npos ? std::string::npos : end - at - 1);
             end = end == std::string::npos ? line.size() : end + 1;
         } else {
             end = line.find(' ', at);
@@ -1655,12 +1656,12 @@ void m_CreateProcessA(X86 *c) {
         wr32(info + 12, next_id + 4);
         next_id += 8;
         LOGW("CreateProcessA(\"%s\"): [processes] answers it without running it: "
-             "exited with %u", line.c_str(), code);
+             "exited with %u",
+             line.c_str(), code);
         set_eax(c, 1);
         return;
     }
-    LOGW("CreateProcessA(\"%s\", \"%s\"): no other programs run here", app.c_str(),
-         line.c_str());
+    LOGW("CreateProcessA(\"%s\", \"%s\"): no other programs run here", app.c_str(), line.c_str());
     set_last_error(2); // ERROR_FILE_NOT_FOUND
     set_eax(c, 0);
 }

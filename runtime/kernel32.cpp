@@ -973,7 +973,8 @@ void k_WriteFile(X86 *c) {
             set_eax(c, 0);
             return;
         }
-        o->pipe_end->pipe->bytes.insert(o->pipe_end->pipe->bytes.end(), g_mem + buf, g_mem + buf + want);
+        o->pipe_end->pipe->bytes.insert(o->pipe_end->pipe->bytes.end(), g_mem + buf,
+                                        g_mem + buf + want);
         if (pwrote)
             wr32(pwrote, want);
         set_eax(c, 1);
@@ -1337,7 +1338,8 @@ void k_PeekNamedPipe(X86 *c) {
         return;
     }
     const std::deque<uint8_t> &q = p->pipe_end->pipe->bytes;
-    uint32_t buf = arg(c, 1), size = arg(c, 2), pread = arg(c, 3), pavail = arg(c, 4), pleft = arg(c, 5);
+    uint32_t buf = arg(c, 1), size = arg(c, 2), pread = arg(c, 3), pavail = arg(c, 4),
+             pleft = arg(c, 5);
     uint32_t n = buf && gm_valid(buf, size) ? (uint32_t)std::min<size_t>(size, q.size()) : 0;
     std::copy(q.begin(), q.begin() + n, g_mem + buf);
     if (pread)
