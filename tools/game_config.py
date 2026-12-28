@@ -357,6 +357,29 @@ def load(game_dir):
     setup_dirs = cfg.setdefault("setup", {}).setdefault("required_dirs", [])
     if not isinstance(setup_dirs, list):
         raise ValueError("%s: [setup] required_dirs must be a list" % source)
+    d3d = cfg.setdefault("direct3d", {})
+    if not isinstance(d3d.setdefault("render_target_write_only", False), bool):
+        raise ValueError("%s: [direct3d] render_target_write_only must be true or false" % source)
+    # Version 1-3 software lighting treats a point light that also carries a
+    # direction as directional (TOCA's menu lights sit far from the map, which
+    # strict point-light maths leaves black). A game whose point lights are
+    # meant as points (Retained Mode's, which always fill in a direction) sets
+    # this to light them by position.
+    if not isinstance(d3d.setdefault("strict_point_lights", False), bool):
+        raise ValueError("%s: [direct3d] strict_point_lights must be true or false" % source)
+    # Whether CheckDeviceFormat offers the DXT (S3TC) texture formats. A game
+    # that compresses its textures itself when they are offered (LEGO Racers 2,
+    # through its statically linked D3DX) loads far faster without them.
+    if not isinstance(d3d.setdefault("compressed_textures", True), bool):
+        raise ValueError("%s: [direct3d] compressed_textures must be true or false" % source)
+    # A primary Flip waits for a refresh, as a vsync-locked flip did: true for
+    # the display's own, or a rate in Hz for a game that counts frames at the
+    # rate it was made for whatever the display runs at. For a game with no
+    # frame limiter of its own, which otherwise runs as fast as the host goes.
+    wait = d3d.setdefault("flip_waits_for_refresh", False)
+    if not (isinstance(wait, bool) or (type(wait) is int and 1 <= wait <= 1000)):
+        raise ValueError("%s: [direct3d] flip_waits_for_refresh must be true, false, or a rate "
+                         "in Hz between 1 and 1000" % source)
     globals_path = game_dir / translate.get("globals", "globals.toml")
     with globals_path.open("rb") as fh:
         cfg["globals"] = tomllib.load(fh).get("globals", {})
@@ -385,6 +408,13 @@ def load(game_dir):
             raise ValueError("%s: [translate] overrides names no file: %s" % (source, path))
         cfg["overrides_header"] = path
     cfg["aux_modules"] = load_aux_modules(cfg, game_dir, source)
+    # Every Direct3D draw is written back into the guest's surface memory
+    # before a CPU read (the RECOMP_LEGACY_WRITEBACK=1 path) by default: for a
+    # game that presents by blitting its 3D back buffer to the primary
+    # (NetImmerse's windowed-style present), which the GPU-resident path
+    # shows as black.
+    if not isinstance(d3d.setdefault("legacy_writeback", False), bool):
+        raise ValueError("%s: [direct3d] legacy_writeback must be true or false" % source)
     return cfg
 
 

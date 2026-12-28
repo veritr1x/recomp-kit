@@ -17,6 +17,7 @@
 // game does render through Direct3D rather than a software path.
 #include "com.h"
 #include "dx.h"
+#include "game_config.h"
 #include "host_api.h"
 #include "ddraw.h"
 #include "../runtime/memory.h"
@@ -31,6 +32,7 @@
 #include <unordered_map>
 #include <iterator>
 #include <algorithm>
+#include <cmath>
 #include <array>
 
 #define IID_BYTES(a, b, c, d0, d1, d2, d3, d4, d5, d6, d7)                                         \
@@ -79,6 +81,17 @@ static const uint8_t IID_IDirect3DTexture2_[16] =
 // 4417C142, not 4417C145: 4417C145 is IID_IDirect3DExecuteBuffer.
 static const uint8_t IID_IDirect3DLight_[16] =
     IID_BYTES(0x4417C142, 0x33AD, 0x11CF, 0x81, 0x6F, 0x00, 0x00, 0xC0, 0x20, 0x15, 0x6E);
+// Direct3D 5's version 1 interfaces, reached through QueryInterface.
+static const uint8_t IID_IDirect3DDevice_[16] =
+    IID_BYTES(0x64108800, 0x957D, 0x11D0, 0x89, 0xAB, 0x00, 0xA0, 0xC9, 0x05, 0x41, 0x29);
+static const uint8_t IID_IDirect3DViewport_[16] =
+    IID_BYTES(0x4417C146, 0x33AD, 0x11CF, 0x81, 0x6F, 0x00, 0x00, 0xC0, 0x20, 0x15, 0x6E);
+static const uint8_t IID_IDirect3DMaterial_[16] =
+    IID_BYTES(0x4417C144, 0x33AD, 0x11CF, 0x81, 0x6F, 0x00, 0x00, 0xC0, 0x20, 0x15, 0x6E);
+static const uint8_t IID_IDirect3DExecuteBuffer_[16] =
+    IID_BYTES(0x4417C145, 0x33AD, 0x11CF, 0x81, 0x6F, 0x00, 0x00, 0xC0, 0x20, 0x15, 0x6E);
+static const uint8_t IID_IDirect3DTexture_[16] =
+    IID_BYTES(0x2CDCD9E0, 0x25A0, 0x11CF, 0xA3, 0x1A, 0x00, 0xAA, 0x00, 0xB9, 0x33, 0x56);
 // The device GUIDs FindDevice and CreateDevice accept.
 static const uint8_t IID_IDirect3DHALDevice_[16] =
     IID_BYTES(0x84E63DE0, 0x46AA, 0x11CF, 0x81, 0x6F, 0x00, 0x00, 0xC0, 0x20, 0x15, 0x6E);
@@ -145,8 +158,13 @@ bool version3(X86 *c) {
     ComIface f = com_iface_of(arg(c, 0));
     return f == IF_D3D3 || f == IF_D3DDEVICE3;
 }
+// Called through IDirect3D or IDirect3DDevice (version 1, execute buffers).
+bool version1(X86 *c) {
+    ComIface f = com_iface_of(arg(c, 0));
+    return f == IF_D3D || f == IF_D3DDEVICE;
+}
 ComIface viewport_iface(X86 *c) {
-    return version3(c) ? IF_D3DVIEWPORT3 : IF_D3DVIEWPORT2;
+    return version3(c) ? IF_D3DVIEWPORT3 : version1(c) ? IF_D3DVIEWPORT : IF_D3DVIEWPORT2;
 }
 uint32_t vertex_type(X86 *c, uint32_t type) {
     if (!version3(c))
@@ -251,7 +269,7 @@ void write_primcaps(uint32_t a) {
 
 // `hardware` distinguishes the HAL description from the HEL (software) one;
 // the game's device search asks for hardware.
-void write_device_desc(uint32_t a, bool hardware) {
+void write_device_desc_full(uint32_t a, bool hardware) {
     if (!a || !gm_valid(a, D3DDEVICEDESC_SIZE))
         return;
     gm_zero(a, D3DDEVICEDESC_SIZE);
@@ -292,6 +310,33 @@ void write_device_desc(uint32_t a, bool hardware) {
     wr32(a + D3DDD_OFF_dwTextureOpCaps, 0);
     wr16(a + D3DDD_OFF_wMaxTextureBlendStages, 1);
     wr16(a + D3DDD_OFF_wMaxSimultaneousTextures, 1);
+}
+
+// D3DDEVICEDESC grew with each DirectX: 172 bytes for IDirect3D (DX3/5 v1),
+// 204 for IDirect3D2 (DX5) and 252 for IDirect3D3 (DX6). Direct3D writes the
+// size the caller's version knows, and games copy the description by the
+// dwSize it reports: writing 252 into a DX5 game's 204-byte struct overruns
+// its stack frame.
+const uint32_t D3DDEVICEDESC_V1_SIZE = 172, D3DDEVICEDESC_V2_SIZE = 204;
+bool device_desc_size_known(uint32_t size) {
+    return size == D3DDEVICEDESC_V1_SIZE || size == D3DDEVICEDESC_V2_SIZE ||
+           size == D3DDEVICEDESC_SIZE;
+}
+void write_device_desc(uint32_t a, bool hardware, uint32_t size = D3DDEVICEDESC_SIZE) {
+    if (size >= D3DDEVICEDESC_SIZE) {
+        write_device_desc_full(a, hardware);
+        return;
+    }
+    if (!a || !gm_valid(a, size))
+        return;
+    static uint32_t full = 0;
+    if (!full)
+        full = heap_alloc(D3DDEVICEDESC_SIZE, true, 16);
+    if (!full)
+        return;
+    write_device_desc_full(full, hardware);
+    memcpy(gm_ptr(a), gm_ptr(full), size);
+    wr32(a + D3DDD_OFF_dwSize, size);
 }
 
 // ---------------------------------------------------------------------------
@@ -506,6 +551,12 @@ void fill_state(const ComObj *dev, HostD3DRenderState &st) {
         st.viewport[3] = (int32_t)vp->vp_h;
         st.viewport_minz = vp->vp_minz;
         st.viewport_maxz = vp->vp_maxz;
+        // A version 1 D3DVIEWPORT's z range is not a depth range: version 1
+        // maps z/w to 0..1 whatever it says, and Retained Mode leaves both 0.
+        if (!vp->vp_v2 && !(vp->vp_minz < vp->vp_maxz)) {
+            st.viewport_minz = 0.0f;
+            st.viewport_maxz = 1.0f;
+        }
     } else {
         const ComObj *rt = dev->render_target ? com_get(dev->render_target) : nullptr;
         st.viewport[2] = rt ? (int32_t)rt->width : 0;
@@ -582,9 +633,138 @@ bool draw_inside(const HostD3DDrawSnapshot *d, int32_t x0, int32_t y0, int32_t x
     return true;
 }
 
-// The one path every draw takes. `vertices` and `indices` are guest addresses.
+// Direct3D lighting for D3DVT_VERTEX, done here so the renderer receives
+// D3DVT_LVERTEX with the lit colour: the current material (D3DLIGHTSTATE_
+// MATERIAL), the ambient light state and the current viewport's lights, with
+// normals taken into world space. Only when the game set a material or lights;
+// otherwise the vertices go on unlit as before.
+//
+// Two readings, measured against the one Direct3D 5 game tested so far:
+// an ambient with zero RGB carries its level in the top byte (0xC0000000 is a
+// light grey; its locked-track maps use 0x40000000 to dim), and a point light
+// that also has a direction is treated as directional (its menu lights sit
+// far from the map, which strict point-light maths leaves black); [direct3d]
+// strict_point_lights turns that second reading off.
+static uint32_t rd32_host(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, 4);
+    return v;
+}
+static float f32_at(const uint8_t *p, uint32_t off) {
+    float v;
+    memcpy(&v, p + off, 4);
+    return v;
+}
+static bool light_vertices(const ComObj *dev, uint8_t *verts, uint32_t count) {
+    const ComObj *mat = nullptr;
+    if (uint32_t h = dev->light_state[1]) { // D3DLIGHTSTATE_MATERIAL
+        const ComObj *m = object_for_handle(h);
+        if (m && m->kind == K_MATERIAL && m->blob.size() >= 68)
+            mat = m;
+    }
+    const ComObj *vp = dev->current_viewport ? com_get(dev->current_viewport) : nullptr;
+    struct L {
+        uint32_t type;
+        float color[3], pos[3], dir[3], range, att[3];
+    };
+    std::vector<L> lights;
+    if (vp)
+        for (uint32_t id : vp->lights) {
+            const ComObj *o = com_get(id);
+            if (!o || o->blob.size() < 68)
+                continue;
+            const uint8_t *b = o->blob.data();
+            // D3DLIGHT2 (80 bytes) has dwFlags; D3DLIGHT is always active.
+            if (o->blob.size() >= 80 && rd32_host(b + 76) && !(rd32_host(b + 76) & 1))
+                continue; // not D3DLIGHT_ACTIVE
+            L l{};
+            l.type = rd32_host(b + 4);
+            for (int k = 0; k < 3; ++k) {
+                l.color[k] = f32_at(b, 8 + 4 * k);
+                l.pos[k] = f32_at(b, 24 + 4 * k);
+                l.dir[k] = f32_at(b, 36 + 4 * k);
+                l.att[k] = f32_at(b, 56 + 4 * k);
+            }
+            l.range = f32_at(b, 48);
+            lights.push_back(l);
+        }
+    if (!mat && lights.empty())
+        return false;
+    uint32_t amb = dev->light_state[2]; // D3DLIGHTSTATE_AMBIENT
+    if (!(amb & 0xffffffu))
+        amb = (amb >> 24) * 0x010101u;
+    const float ambient[3] = {((amb >> 16) & 255) / 255.0f, ((amb >> 8) & 255) / 255.0f,
+                              (amb & 255) / 255.0f};
+    float diffuse[4] = {1, 1, 1, 1}, mamb[3] = {1, 1, 1}, emissive[3] = {0, 0, 0};
+    if (mat) {
+        const uint8_t *b = mat->blob.data();
+        for (int k = 0; k < 4; ++k)
+            diffuse[k] = f32_at(b, 4 + 4 * k);
+        for (int k = 0; k < 3; ++k) {
+            mamb[k] = f32_at(b, 20 + 4 * k);
+            emissive[k] = f32_at(b, 52 + 4 * k);
+        }
+    }
+    static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float *w = dev->transform_set[1] ? dev->transform[1] : identity; // WORLD, row-major
+    auto to255 = [](float v) { return (uint32_t)std::clamp((int)std::lround(v * 255), 0, 255); };
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t *v = verts + i * 32;
+        float x = f32_at(v, 0), y = f32_at(v, 4), z = f32_at(v, 8);
+        float nx = f32_at(v, 12), ny = f32_at(v, 16), nz = f32_at(v, 20);
+        float wn[3] = {nx * w[0] + ny * w[4] + nz * w[8], nx * w[1] + ny * w[5] + nz * w[9],
+                       nx * w[2] + ny * w[6] + nz * w[10]};
+        float len = std::sqrt(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
+        if (len > 0)
+            for (float &e : wn)
+                e /= len;
+        float wp[3] = {x * w[0] + y * w[4] + z * w[8] + w[12],
+                       x * w[1] + y * w[5] + z * w[9] + w[13],
+                       x * w[2] + y * w[6] + z * w[10] + w[14]};
+        float rgb[3];
+        for (int k = 0; k < 3; ++k)
+            rgb[k] = emissive[k] + ambient[k] * mamb[k];
+        for (const L &l : lights) {
+            bool has_dir = l.dir[0] != 0 || l.dir[1] != 0 || l.dir[2] != 0;
+            float lv[3], att = 1;
+            if (l.type == 3 || l.type == 4 ||
+                (l.type == 1 && has_dir &&
+                 !RECOMP_STRICT_POINT_LIGHTS)) { // DIRECTIONAL, PARALLELPOINT
+                for (int k = 0; k < 3; ++k)
+                    lv[k] = -l.dir[k];
+            } else {
+                for (int k = 0; k < 3; ++k)
+                    lv[k] = l.pos[k] - wp[k];
+                float d = std::sqrt(lv[0] * lv[0] + lv[1] * lv[1] + lv[2] * lv[2]);
+                if (l.range > 0 && d > l.range)
+                    continue;
+                float q = l.att[0] + l.att[1] * d + l.att[2] * d * d;
+                att = q > 0 ? 1 / q : 1;
+            }
+            float ll = std::sqrt(lv[0] * lv[0] + lv[1] * lv[1] + lv[2] * lv[2]);
+            if (ll <= 0)
+                continue;
+            float dot = (wn[0] * lv[0] + wn[1] * lv[1] + wn[2] * lv[2]) / ll;
+            if (dot <= 0)
+                continue;
+            for (int k = 0; k < 3; ++k)
+                rgb[k] += l.color[k] * diffuse[k] * dot * att;
+        }
+        uint32_t color =
+            to255(diffuse[3]) << 24 | to255(rgb[0]) << 16 | to255(rgb[1]) << 8 | to255(rgb[2]);
+        // D3DLVERTEX: x y z reserved color specular tu tv; tu/tv stay at 24/28.
+        uint32_t zero = 0;
+        memcpy(v + 12, &zero, 4);
+        memcpy(v + 16, &color, 4);
+        memcpy(v + 20, &zero, 4);
+    }
+    return true;
+}
+
+// The one path every draw takes. `vertices` and `indices` are guest addresses;
+// `flags` are DrawPrimitive's D3DDP_ flags.
 void submit(X86 *c, ComObj *dev, uint32_t prim, uint32_t vtype, uint32_t vertices, uint32_t vcount,
-            uint32_t indices, uint32_t icount) {
+            uint32_t indices, uint32_t icount, uint32_t flags = 0) {
     uint32_t stride = d3d_vertex_stride(vtype);
     if (!stride) {
         log_once("d3d.vtype",
@@ -641,6 +821,10 @@ void submit(X86 *c, ComObj *dev, uint32_t prim, uint32_t vtype, uint32_t vertice
     if (!d->vertices)
         return;
     memcpy((void *)d->vertices, gm_ptr(vertices), (size_t)vcount * stride);
+    constexpr uint32_t D3DDP_DONOTLIGHT = 0x10;
+    if (vtype == D3DVT_VERTEX && !(flags & D3DDP_DONOTLIGHT) &&
+        light_vertices(dev, (uint8_t *)d->vertices, vcount))
+        d->fvf = D3DVT_LVERTEX;
     if (indices && icount) {
         void *ip = ddraw_frame_alloc(icount * 2u, 2);
         if (!ip)
@@ -937,8 +1121,13 @@ const ComMethod g_light[] = {
 DX_STUB(Viewport_Initialize, DDERR_INVALIDOBJECT)
 
 // D3DVIEWPORT and D3DVIEWPORT2 share dwSize/dwX/dwY/dwWidth/dwHeight and both
-// end with dvMinZ/dvMaxZ; only the middle differs, and the shim needs neither.
-void viewport_read(ComObj *v, uint32_t a) {
+// end with dvMinZ/dvMaxZ; only the middle four values differ. Drawing needs
+// neither middle, but TransformVertices maps through it, so it is kept
+// verbatim with the version that stored it.
+void viewport_read(ComObj *v, uint32_t a, bool v2) {
+    for (int i = 0; i < 4; ++i)
+        v->vp_mid[i] = rdf32(a + D3DVP_OFF_dvScaleX + 4u * (uint32_t)i);
+    v->vp_v2 = v2;
     v->vp_x = rd32(a + D3DVP_OFF_dwX);
     v->vp_y = rd32(a + D3DVP_OFF_dwY);
     v->vp_w = rd32(a + D3DVP_OFF_dwWidth);
@@ -957,6 +1146,8 @@ void viewport_write(const ComObj *v, uint32_t a, uint32_t size) {
     wr32(a + D3DVP_OFF_dwHeight, v->vp_h);
     wrf32(a + D3DVP_OFF_dvMinZ, v->vp_minz);
     wrf32(a + D3DVP_OFF_dvMaxZ, v->vp_maxz);
+    for (int i = 0; i < 4; ++i)
+        wrf32(a + D3DVP_OFF_dvScaleX + 4u * (uint32_t)i, v->vp_mid[i]);
     wr32(a + D3DVP_OFF_dwSize, size);
 }
 
@@ -989,14 +1180,14 @@ void viewport_get(X86 *c, uint32_t want_size) {
     com_ret(c, D3D_OK_);
 }
 
-void viewport_set(X86 *c, uint32_t want_size) {
+void viewport_set(X86 *c, bool v2) {
     ComObj *v = this_viewport(c);
     uint32_t in = arg(c, 1);
     if (!v || !viewport_span_ok(in)) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
     }
-    viewport_read(v, in);
+    viewport_read(v, in, v2);
     LOGV("d3d: viewport %u,%u %ux%u z %.3f..%.3f", v->vp_x, v->vp_y, v->vp_w, v->vp_h,
          (double)v->vp_minz, (double)v->vp_maxz);
     com_ret(c, D3D_OK_);
@@ -1006,16 +1197,201 @@ void Viewport_GetViewport(X86 *c) {
     viewport_get(c, D3DVIEWPORT_SIZE);
 }
 void Viewport_SetViewport(X86 *c) {
-    viewport_set(c, D3DVIEWPORT_SIZE);
+    viewport_set(c, false);
 }
 void Viewport_GetViewport2(X86 *c) {
     viewport_get(c, D3DVIEWPORT2_SIZE);
 }
 void Viewport_SetViewport2(X86 *c) {
-    viewport_set(c, D3DVIEWPORT2_SIZE);
+    viewport_set(c, true);
 }
 
-DX_STUB(Viewport_TransformVertices, DDERR_UNSUPPORTED)
+// Row-major 4x4 product out = a * b, D3D's convention (a row vector times
+// the matrix). A null operand is identity.
+static void mat_mul_rows(const float *a, const float *b, float *out) {
+    static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    if (!a)
+        a = identity;
+    if (!b)
+        b = identity;
+    float r[16];
+    for (int row = 0; row < 4; ++row)
+        for (int col = 0; col < 4; ++col) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k)
+                sum += a[row * 4 + k] * b[k * 4 + col];
+            r[row * 4 + col] = sum;
+        }
+    memcpy(out, r, sizeof r);
+}
+
+// The version 1/2 pipeline's view of one viewport on one device: world *
+// view * projection, and the clip volume in x/w and y/w (D3DVIEWPORT: +-dvMaxX,
+// +-dvMaxY; D3DVIEWPORT2: the dvClip rectangle). z is clipped to 0..w.
+struct ClipSpace {
+    float m[16];
+    float xmin, xmax, ymin, ymax;
+};
+
+ClipSpace clip_space_of(const float (*transform)[16], const bool *set, const ComObj *v) {
+    ClipSpace cs;
+    mat_mul_rows(transform && set[1] ? transform[1] : nullptr,
+                 transform && set[2] ? transform[2] : nullptr, cs.m);
+    mat_mul_rows(cs.m, transform && set[3] ? transform[3] : nullptr, cs.m);
+    if (v && v->vp_v2) {
+        cs.xmin = v->vp_mid[0];
+        cs.xmax = v->vp_mid[0] + v->vp_mid[2];
+        cs.ymax = v->vp_mid[1];
+        cs.ymin = v->vp_mid[1] - v->vp_mid[3];
+    } else {
+        cs.xmax = v && v->vp_mid[2] != 0.0f ? v->vp_mid[2] : 1.0f;
+        cs.ymax = v && v->vp_mid[3] != 0.0f ? v->vp_mid[3] : 1.0f;
+        cs.xmin = -cs.xmax;
+        cs.ymin = -cs.ymax;
+    }
+    return cs;
+}
+
+ClipSpace clip_space(const ComObj *dev, const ComObj *v) {
+    return clip_space_of(dev ? dev->transform : nullptr, dev ? dev->transform_set : nullptr, v);
+}
+
+enum : uint32_t {
+    D3DCLIP_LEFT_ = 1,
+    D3DCLIP_RIGHT_ = 2,
+    D3DCLIP_TOP_ = 4,
+    D3DCLIP_BOTTOM_ = 8,
+    D3DCLIP_FRONT_ = 0x10,
+    D3DCLIP_BACK_ = 0x20,
+};
+
+// One model-space point to clip coordinates (out[4]) and its D3DCLIP_ flags.
+uint32_t clip_point(const ClipSpace &cs, float x, float y, float z, float out[4]) {
+    const float *m = cs.m;
+    const float cx = x * m[0] + y * m[4] + z * m[8] + m[12];
+    const float cy = x * m[1] + y * m[5] + z * m[9] + m[13];
+    const float cz = x * m[2] + y * m[6] + z * m[10] + m[14];
+    const float cw = x * m[3] + y * m[7] + z * m[11] + m[15];
+    uint32_t clip = 0;
+    if (cx < cs.xmin * cw)
+        clip |= D3DCLIP_LEFT_;
+    if (cx > cs.xmax * cw)
+        clip |= D3DCLIP_RIGHT_;
+    if (cy > cs.ymax * cw)
+        clip |= D3DCLIP_TOP_;
+    if (cy < cs.ymin * cw)
+        clip |= D3DCLIP_BOTTOM_;
+    if (cz < 0.0f)
+        clip |= D3DCLIP_FRONT_;
+    if (cz > cw)
+        clip |= D3DCLIP_BACK_;
+    out[0] = cx;
+    out[1] = cy;
+    out[2] = cz;
+    out[3] = cw;
+    return clip;
+}
+
+// TransformVertices(this, count, D3DTRANSFORMDATA *, flags, DWORD *offscreen)
+//
+// Runs vertices through the viewport's device's world, view and projection
+// transforms and the viewport's screen mapping, the way the version 1/2
+// pipeline does, without drawing. Retained Mode asks this of a bounding box
+// to decide whether a frame is visible at all.
+//
+// D3DTRANSFORMDATA: dwSize, lpIn, dwInSize (stride), lpOut, dwOutSize, lpHOut
+// (D3DHVERTEX: flags, hx, hy, hz), dwClip, dwClipIntersection, dwClipUnion,
+// drExtent (x1, y1, x2, y2). Only x, y, z of each input are read; sx, sy, sz,
+// rhw of each D3DTLVERTEX output are written. With D3DTRANSFORM_CLIPPED (1)
+// the clip flags are computed against the viewport's clip volume (D3DVIEWPORT:
+// +-dvMaxX, +-dvMaxY; D3DVIEWPORT2: the dvClip rectangle; 0 <= z <= w), and
+// *offscreen is their intersection - nonzero when every vertex lies outside
+// one plane. D3DTRANSFORM_UNCLIPPED (2) promises everything is on screen.
+void Viewport_TransformVertices(X86 *c) {
+    enum : uint32_t { TD_SIZE = 0x34 };
+    ComObj *v = this_viewport(c);
+    uint32_t count = arg(c, 1), data = arg(c, 2), flags = arg(c, 3), offscreen = arg(c, 4);
+    if (!v || !data || !gm_valid(data, TD_SIZE) || count > 0x100000) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    uint32_t in = rd32(data + 4), in_stride = rd32(data + 8);
+    uint32_t out = rd32(data + 0x0c), out_stride = rd32(data + 0x10);
+    uint32_t hout = rd32(data + 0x14);
+    if (count && (!in || in_stride < 12 || !gm_valid(in, (count - 1) * in_stride + 12) ||
+                  (out && (out_stride < 16 || !gm_valid(out, (count - 1) * out_stride + 16))) ||
+                  (hout && !gm_fits_n(hout, count, 16)))) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    ComObj *dev = v->vp_device ? com_get(v->vp_device) : nullptr;
+    const ClipSpace cs = clip_space(dev, v);
+    const bool clipped = (flags & 1u) != 0;
+    uint32_t clip_and = ~0u, clip_or = 0;
+    float ex0 = 0, ey0 = 0, ex1 = 0, ey1 = 0;
+    bool extent = false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t a = in + i * in_stride;
+        float h[4];
+        uint32_t clip = clip_point(cs, rdf32(a), rdf32(a + 4), rdf32(a + 8), h);
+        if (!clipped)
+            clip = 0;
+        const float cx = h[0], cy = h[1], cz = h[2], cw = h[3];
+        clip_and &= clip;
+        clip_or |= clip;
+        const float rhw = cw != 0.0f ? 1.0f / cw : 0.0f;
+        float sx, sy, sz;
+        if (v->vp_v2) {
+            const float cw2 = v->vp_mid[2] != 0.0f ? v->vp_mid[2] : 2.0f;
+            const float ch2 = v->vp_mid[3] != 0.0f ? v->vp_mid[3] : 2.0f;
+            sx = (float)v->vp_x + (cx * rhw - v->vp_mid[0]) * (float)v->vp_w / cw2;
+            sy = (float)v->vp_y + (v->vp_mid[1] - cy * rhw) * (float)v->vp_h / ch2;
+            sz = v->vp_minz + cz * rhw * (v->vp_maxz - v->vp_minz);
+        } else {
+            const float scale_x = v->vp_mid[0] != 0.0f ? v->vp_mid[0] : (float)v->vp_w * 0.5f;
+            const float scale_y = v->vp_mid[1] != 0.0f ? v->vp_mid[1] : (float)v->vp_h * 0.5f;
+            sx = (float)v->vp_x + (float)v->vp_w * 0.5f + scale_x * cx * rhw;
+            sy = (float)v->vp_y + (float)v->vp_h * 0.5f - scale_y * cy * rhw;
+            sz = cz * rhw;
+        }
+        if (out) {
+            const uint32_t o = out + i * out_stride;
+            wrf32(o, sx);
+            wrf32(o + 4, sy);
+            wrf32(o + 8, sz);
+            wrf32(o + 12, rhw);
+        }
+        if (hout) {
+            const uint32_t h = hout + i * 16;
+            wr32(h, clip);
+            wrf32(h + 4, cx);
+            wrf32(h + 8, cy);
+            wrf32(h + 12, cz);
+        }
+        if (cw > 0.0f) {
+            if (!extent) {
+                ex0 = ex1 = sx;
+                ey0 = ey1 = sy;
+                extent = true;
+            }
+            ex0 = std::min(ex0, sx);
+            ex1 = std::max(ex1, sx);
+            ey0 = std::min(ey0, sy);
+            ey1 = std::max(ey1, sy);
+        }
+    }
+    if (!count)
+        clip_and = 0;
+    wr32(data + 0x1c, clip_and);
+    wr32(data + 0x20, clip_or);
+    wr32(data + 0x24, (uint32_t)(int32_t)std::floor(ex0));
+    wr32(data + 0x28, (uint32_t)(int32_t)std::floor(ey0));
+    wr32(data + 0x2c, (uint32_t)(int32_t)std::ceil(ex1));
+    wr32(data + 0x30, (uint32_t)(int32_t)std::ceil(ey1));
+    if (offscreen && gm_valid(offscreen, 4))
+        wr32(offscreen, clipped ? clip_and : 0);
+    com_ret(c, D3D_OK_);
+}
 DX_STUB(Viewport_LightElements, DDERR_UNSUPPORTED)
 
 void Viewport_SetBackground(X86 *c) {
@@ -1042,7 +1418,16 @@ void Viewport_GetBackground(X86 *c) {
     com_ret(c, D3D_OK_);
 }
 
-DX_STUB(Viewport_SetBackgroundDepth, DDERR_UNSUPPORTED)
+// The kit clears depth itself; a surface whose contents would seed the depth
+// buffer is accepted and not read.
+void Viewport_SetBackgroundDepth(X86 *c) {
+    if (!this_viewport(c)) {
+        com_ret(c, DDERR_INVALIDOBJECT);
+        return;
+    }
+    log_once("d3d.bgdepth", "d3d: SetBackgroundDepth accepted; the depth surface is not read");
+    com_ret(c, D3D_OK_);
+}
 
 void Viewport_GetBackgroundDepth(X86 *c) {
     uint32_t s = arg(c, 1), valid = arg(c, 2);
@@ -1055,9 +1440,13 @@ void Viewport_GetBackgroundDepth(X86 *c) {
 
 // Clear the requested viewport rectangles and record the operation in frame order.
 // Keep the guest surface and host render target consistent for subsequent readers.
-void viewport_clear(X86 *c, bool explicit_values) {
-    ComObj *v = this_viewport(c);
+// Clear on viewport `v` with the caller's (count, rects, flags[, colour, z])
+// arguments; `allowed` are the D3DCLEAR_ flags honoured, the rest dropped
+// (version 7's device clears through its own viewport, stencil and all).
+void viewport_clear_on(X86 *c, ComObj *v, bool explicit_values, uint32_t allowed = 0) {
     uint32_t count = arg(c, 1), rects = arg(c, 2), flags = arg(c, 3);
+    if (allowed)
+        flags &= allowed;
     if (!v) {
         com_ret(c, DDERR_INVALIDOBJECT);
         return;
@@ -1166,10 +1555,10 @@ void viewport_clear(X86 *c, bool explicit_values) {
 }
 
 void Viewport_Clear(X86 *c) {
-    viewport_clear(c, false);
+    viewport_clear_on(c, this_viewport(c), false);
 }
 void Viewport_Clear2(X86 *c) {
-    viewport_clear(c, true);
+    viewport_clear_on(c, this_viewport(c), true);
 }
 
 void Viewport_AddLight(X86 *c) {
@@ -1187,6 +1576,7 @@ void Viewport_AddLight(X86 *c) {
         }
     v->lights.push_back(l->id);
     com_addref(l);
+    wr32(a + COM_OFF_light_viewport, arg(c, 0));
     com_ret(c, D3D_OK_);
 }
 
@@ -1201,6 +1591,8 @@ void Viewport_DeleteLight(X86 *c) {
     for (size_t i = 0; i < v->lights.size(); ++i) {
         if (v->lights[i] == l->id) {
             v->lights.erase(v->lights.begin() + (ptrdiff_t)i);
+            if (rd32(a + COM_OFF_light_viewport) == arg(c, 0))
+                wr32(a + COM_OFF_light_viewport, 0);
             com_release(l);
             com_ret(c, D3D_OK_);
             return;
@@ -1217,15 +1609,15 @@ void Viewport_NextLight(X86 *c) {
         return;
     }
     com_out_ptr(out, 0);
-    // D3DNEXT_HEAD = 1, D3DNEXT_TAIL = 2, D3DNEXT_NEXT = 0.
+    // d3dtypes.h: D3DNEXT_NEXT = 1, D3DNEXT_HEAD = 2, D3DNEXT_TAIL = 4.
     size_t idx = 0;
-    if (flags == 2) {
+    if (flags == 4) {
         if (v->lights.empty()) {
             com_ret(c, DDERR_NOTFOUND);
             return;
         }
         idx = v->lights.size() - 1;
-    } else if (flags == 1) {
+    } else if (flags == 2) {
         if (v->lights.empty()) {
             com_ret(c, DDERR_NOTFOUND);
             return;
@@ -1287,10 +1679,17 @@ void Device_GetCaps(X86 *c) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
     }
+    // Each description is written at the size the caller declared in it.
+    auto size_of = [&](uint32_t a) {
+        uint32_t n = gm_valid(a, 4) ? rd32(a) : 0;
+        return device_desc_size_known(n)
+                   ? n
+                   : (version3(c) ? D3DDEVICEDESC_SIZE : D3DDEVICEDESC_V2_SIZE);
+    };
     if (hw)
-        write_device_desc(hw, true);
+        write_device_desc(hw, true, size_of(hw));
     if (hel)
-        write_device_desc(hel, false);
+        write_device_desc(hel, false, size_of(hel));
     com_ret(c, D3D_OK_);
 }
 
@@ -1383,13 +1782,14 @@ void Device_NextViewport(X86 *c) {
     }
     com_out_ptr(out, 0);
     size_t idx;
-    if (flags == 1) { // D3DNEXT_HEAD
+    // d3dtypes.h: D3DNEXT_NEXT = 1, D3DNEXT_HEAD = 2, D3DNEXT_TAIL = 4.
+    if (flags == 2) { // D3DNEXT_HEAD
         if (dev->viewports.empty()) {
             com_ret(c, DDERR_NOTFOUND);
             return;
         }
         idx = 0;
-    } else if (flags == 2) { // D3DNEXT_TAIL
+    } else if (flags == 4) { // D3DNEXT_TAIL
         if (dev->viewports.empty()) {
             com_ret(c, DDERR_NOTFOUND);
             return;
@@ -1480,7 +1880,8 @@ void Device_EnumTextureFormats(X86 *c) {
         wr32(pf + DDPF_OFF_dwGBitMask, f.g);
         wr32(pf + DDPF_OFF_dwBBitMask, f.b);
         wr32(pf + DDPF_OFF_dwRGBAlphaBitMask, f.a);
-        if (guest_call(c, cb, version3(c) ? pf : d, ctx) != DDENUMRET_OK)
+        if (guest_call(c, cb, version3(c) || com_iface_of(arg(c, 0)) == IF_D3DDEVICE7 ? pf : d,
+                       ctx) != DDENUMRET_OK)
             break;
     }
     com_ret(c, D3D_OK_);
@@ -1531,7 +1932,7 @@ void Device_GetDirect3D(X86 *c) {
         return;
     }
     com_addref(d3d);
-    com_out_ptr(out, com_view(d3d, version3(c) ? IF_D3D3 : IF_D3D2));
+    com_out_ptr(out, com_view(d3d, version3(c) ? IF_D3D3 : version1(c) ? IF_D3D : IF_D3D2));
     com_ret(c, D3D_OK_);
 }
 
@@ -1825,6 +2226,7 @@ void Device_SetTransform(X86 *c) {
     for (int i = 0; i < 16; ++i)
         dev->transform[type][i] = rdf32(m + 4u * (uint32_t)i);
     dev->transform_set[type] = true;
+    dev->transform_handle[type] = 0;
     com_ret(c, D3D_OK_);
 }
 
@@ -1869,6 +2271,7 @@ void Device_MultiplyTransform(X86 *c) {
         }
     memcpy(dev->transform[type], out, sizeof out);
     dev->transform_set[type] = true;
+    dev->transform_handle[type] = 0;
     com_ret(c, D3D_OK_);
 }
 
@@ -1883,7 +2286,7 @@ void Device_DrawPrimitive(X86 *c) {
         com_ret(c, DDERR_UNSUPPORTED);
         return;
     }
-    submit(c, dev, arg(c, 1), type, arg(c, 3), arg(c, 4), 0, 0);
+    submit(c, dev, arg(c, 1), type, arg(c, 3), arg(c, 4), 0, 0, arg(c, 5));
     com_ret(c, D3D_OK_);
 }
 
@@ -1898,7 +2301,7 @@ void Device_DrawIndexedPrimitive(X86 *c) {
         com_ret(c, DDERR_UNSUPPORTED);
         return;
     }
-    submit(c, dev, arg(c, 1), type, arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 6));
+    submit(c, dev, arg(c, 1), type, arg(c, 3), arg(c, 4), arg(c, 5), arg(c, 6), arg(c, 7));
     com_ret(c, D3D_OK_);
 }
 
@@ -1956,6 +2359,765 @@ const ComMethod g_device2[] = {
 };
 
 // ===========================================================================
+// IDirect3DDevice (version 1): execute buffers
+// ===========================================================================
+// Direct3D 5 games still reach the version 1 device through QueryInterface on
+// their Device2 to submit execute buffers. It is the same device object; only
+// CreateExecuteBuffer, Execute and the matrix handles are new.
+//
+// An execute buffer is a little program: PROCESSVERTICES transforms (and
+// lights) a run of the buffer's vertices into numbered slots, and TRIANGLE and
+// LINE instructions draw by slot. Rather than transform on the CPU, each
+// PROCESSVERTICES is remembered as a group: its vertex type, where its source
+// vertices sit in the buffer, and the transforms and light state in force at
+// that moment. A run of triangles whose three slots all come from one group is
+// then an ordinary indexed DrawPrimitive of that group's vertices under its
+// state, which the host already transforms, lights and clips.
+
+const uint32_t D3DEXECUTEDATA_SIZE = 48;
+const uint32_t EB_VERTEX_SIZE = 32; // D3DVERTEX, D3DLVERTEX and D3DTLVERTEX alike
+
+ComObj *this_execbuf(X86 *c) {
+    ComObj *o = com_this_arg(c);
+    return (o && o->kind == K_EXECBUF) ? o : nullptr;
+}
+
+void Device1_Initialize(X86 *c) {
+    com_ret(c, this_device(c) ? D3D_OK_ : DDERR_INVALIDOBJECT);
+}
+
+// CreateExecuteBuffer(this, D3DEXECUTEBUFFERDESC *, IDirect3DExecuteBuffer **, IUnknown *)
+void Device1_CreateExecuteBuffer(X86 *c) {
+    ComObj *dev = this_device(c);
+    uint32_t desc = arg(c, 1), out = arg(c, 2);
+    if (!dev || !desc || !out || !gm_valid(desc, 20)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    com_out_ptr(out, 0);
+    uint32_t flags = rd32(desc + 4), size = rd32(desc + 12), data = rd32(desc + 16);
+    if (!(flags & 1) || !size) { // D3DDEB_BUFSIZE
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    ComObj *eb = com_new(K_EXECBUF);
+    if ((flags & 4) && data && gm_valid(data, size)) { // D3DDEB_LPDATA: the guest's memory
+        eb->buf_pixels = data;
+        eb->owns_pixels = false;
+    } else {
+        eb->buf_pixels = heap_alloc(size, true, 16);
+        eb->owns_pixels = true;
+    }
+    eb->buf_bytes = size;
+    eb->vp_device = dev->id;
+    eb->blob.assign(D3DEXECUTEDATA_SIZE, 0);
+    eb->blob[0] = D3DEXECUTEDATA_SIZE;
+    uint32_t view = eb->buf_pixels ? com_view(eb, IF_D3DEXECUTEBUFFER) : 0;
+    if (!view) {
+        com_release(eb);
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    com_out_ptr(out, view);
+    com_ret(c, D3D_OK_);
+}
+
+void ExecBuf_Initialize(X86 *c) {
+    com_ret(c, this_execbuf(c) ? D3D_OK_ : DDERR_INVALIDOBJECT);
+}
+
+// Lock(this, D3DEXECUTEBUFFERDESC *): hands out the buffer's memory.
+void ExecBuf_Lock(X86 *c) {
+    ComObj *eb = this_execbuf(c);
+    uint32_t desc = arg(c, 1);
+    if (!eb || !desc || !gm_valid(desc, 20)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    wr32(desc + 4, rd32(desc + 4) | 1 | 4); // D3DDEB_BUFSIZE | D3DDEB_LPDATA
+    wr32(desc + 12, eb->buf_bytes);
+    wr32(desc + 16, eb->buf_pixels);
+    ++eb->lock_count;
+    com_ret(c, D3D_OK_);
+}
+
+void ExecBuf_Unlock(X86 *c) {
+    ComObj *eb = this_execbuf(c);
+    if (!eb) {
+        com_ret(c, DDERR_INVALIDOBJECT);
+        return;
+    }
+    if (eb->lock_count > 0)
+        --eb->lock_count;
+    com_ret(c, D3D_OK_);
+}
+
+void ExecBuf_SetExecuteData(X86 *c) {
+    ComObj *eb = this_execbuf(c);
+    uint32_t data = arg(c, 1);
+    if (!eb || !data || !gm_valid(data, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    uint32_t n = std::min(rd32(data), D3DEXECUTEDATA_SIZE);
+    if (!gm_valid(data, n)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    memcpy(eb->blob.data(), gm_ptr(data), n);
+    com_ret(c, D3D_OK_);
+}
+
+void ExecBuf_GetExecuteData(X86 *c) {
+    ComObj *eb = this_execbuf(c);
+    uint32_t data = arg(c, 1);
+    if (!eb || !data || !gm_valid(data, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    uint32_t n = std::min(rd32(data), D3DEXECUTEDATA_SIZE);
+    if (!gm_valid(data, n)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    memcpy(gm_ptr(data), eb->blob.data(), n);
+    com_ret(c, D3D_OK_);
+}
+
+DX_STUB(ExecBuf_Validate, DDERR_UNSUPPORTED)
+
+void ExecBuf_Optimize(X86 *c) {
+    com_ret(c, this_execbuf(c) ? D3D_OK_ : DDERR_INVALIDOBJECT);
+}
+
+void execbuf_destroy(ComObj *eb) {
+    if (eb->owns_pixels && eb->buf_pixels)
+        heap_free(eb->buf_pixels);
+    eb->buf_pixels = 0;
+}
+
+const ComMethod g_execbuf[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"Initialize", 3, ExecBuf_Initialize},
+    {"Lock", 2, ExecBuf_Lock},
+    {"Unlock", 1, ExecBuf_Unlock},
+    {"SetExecuteData", 2, ExecBuf_SetExecuteData},
+    {"GetExecuteData", 2, ExecBuf_GetExecuteData},
+    {"Validate", 5, ExecBuf_Validate},
+    {"Optimize", 2, ExecBuf_Optimize},
+};
+
+// --- Matrix handles. Handle h is d3d_matrices[(h - 1) * 16 ..], never 0.
+float *device_matrix(ComObj *dev, uint32_t h) {
+    if (!h || h > dev->d3d_matrices.size() / 16)
+        return nullptr;
+    return &dev->d3d_matrices[(h - 1) * 16];
+}
+
+// A matrix handle's contents changed: every transform bound to it follows.
+void device_matrix_changed(ComObj *dev, uint32_t h) {
+    const float *m = device_matrix(dev, h);
+    if (!m)
+        return;
+    for (uint32_t t = 1; t < D3DTRANSFORMSTATE_MAX; ++t)
+        if (dev->transform_handle[t] == h)
+            memcpy(dev->transform[t], m, 16 * sizeof(float));
+}
+
+void Device1_CreateMatrix(X86 *c) {
+    ComObj *dev = this_device(c);
+    uint32_t out = arg(c, 1);
+    if (!dev || !out || !gm_valid(out, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    dev->d3d_matrices.resize(dev->d3d_matrices.size() + 16, 0.0f);
+    wr32(out, (uint32_t)(dev->d3d_matrices.size() / 16));
+    com_ret(c, D3D_OK_);
+}
+
+void Device1_SetMatrix(X86 *c) {
+    ComObj *dev = this_device(c);
+    float *m = dev ? device_matrix(dev, arg(c, 1)) : nullptr;
+    uint32_t src = arg(c, 2);
+    if (!m || !src || !gm_valid(src, 64)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    for (int i = 0; i < 16; ++i)
+        m[i] = rdf32(src + 4u * (uint32_t)i);
+    device_matrix_changed(dev, arg(c, 1));
+    com_ret(c, D3D_OK_);
+}
+
+void Device1_GetMatrix(X86 *c) {
+    ComObj *dev = this_device(c);
+    const float *m = dev ? device_matrix(dev, arg(c, 1)) : nullptr;
+    uint32_t dst = arg(c, 2);
+    if (!m || !dst || !gm_valid(dst, 64)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    for (int i = 0; i < 16; ++i)
+        wrf32(dst + 4u * (uint32_t)i, m[i]);
+    com_ret(c, D3D_OK_);
+}
+
+// Handles stay allocated so later ones keep their numbers; the slot is zeroed.
+void Device1_DeleteMatrix(X86 *c) {
+    ComObj *dev = this_device(c);
+    float *m = dev ? device_matrix(dev, arg(c, 1)) : nullptr;
+    if (!m) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    memset(m, 0, 16 * sizeof(float));
+    com_ret(c, D3D_OK_);
+}
+
+// One PROCESSVERTICES: what the host needs to draw its slots later.
+struct EbGroup {
+    uint32_t vtype = 0;    // D3DVT_VERTEX, D3DVT_LVERTEX or D3DVT_TLVERTEX
+    uint32_t vertices = 0; // guest address of the group's first source vertex
+    uint32_t dest = 0;     // first slot
+    uint32_t count = 0;
+    float transform[D3DTRANSFORMSTATE_MAX][16];
+    bool transform_set[D3DTRANSFORMSTATE_MAX];
+    uint32_t light_state[D3D_LIGHTSTATE_MAX];
+};
+
+// Per-Execute bookkeeping, reused between calls to avoid reallocating.
+std::vector<EbGroup> &eb_groups() {
+    static auto *v = new std::vector<EbGroup>();
+    return *v;
+}
+std::vector<int32_t> &eb_slots() { // slot -> index into eb_groups, -1 when unset
+    static auto *v = new std::vector<int32_t>();
+    return *v;
+}
+uint32_t g_eb_indices = 0, g_eb_index_capacity = 0; // guest scratch for one batch
+
+// Draws `n` indices (relative to the group's first vertex) under that group's
+// transforms and light state; the device's own are restored afterwards.
+void eb_draw(X86 *c, ComObj *dev, const EbGroup &g, uint32_t prim,
+             const std::vector<uint16_t> &idx) {
+    if (idx.empty())
+        return;
+    uint32_t bytes = (uint32_t)idx.size() * 2u;
+    if (g_eb_index_capacity < bytes) {
+        if (g_eb_indices)
+            heap_free(g_eb_indices);
+        g_eb_index_capacity = bytes < 4096 ? 4096 : bytes * 2;
+        g_eb_indices = heap_alloc(g_eb_index_capacity, true, 16);
+        if (!g_eb_indices) {
+            g_eb_index_capacity = 0;
+            return;
+        }
+    }
+    memcpy(gm_ptr(g_eb_indices), idx.data(), bytes);
+    static float saved_transform[D3DTRANSFORMSTATE_MAX][16];
+    static bool saved_set[D3DTRANSFORMSTATE_MAX];
+    static uint32_t saved_light[D3D_LIGHTSTATE_MAX];
+    memcpy(saved_transform, dev->transform, sizeof saved_transform);
+    memcpy(saved_set, dev->transform_set, sizeof saved_set);
+    memcpy(saved_light, dev->light_state, sizeof saved_light);
+    memcpy(dev->transform, g.transform, sizeof g.transform);
+    memcpy(dev->transform_set, g.transform_set, sizeof g.transform_set);
+    memcpy(dev->light_state, g.light_state, sizeof g.light_state);
+    submit(c, dev, prim, g.vtype, g.vertices, g.count, g_eb_indices, (uint32_t)idx.size());
+    memcpy(dev->transform, saved_transform, sizeof saved_transform);
+    memcpy(dev->transform_set, saved_set, sizeof saved_set);
+    memcpy(dev->light_state, saved_light, sizeof saved_light);
+}
+
+// IDirect3DDevice::Pick runs an execute buffer the way Execute does but draws
+// nothing: every triangle that covers the pick point is recorded instead, as
+// a D3DPICKRECORD {bOpcode, bPad, dwOffset, dvZ}. dwOffset is the byte offset
+// of the triangle's D3DTRIANGLE record from the start of the instructions
+// (dwInstructionOffset); Retained Mode records the same offsets as it builds
+// its pick buffer and divides them back into face indices (8 bytes a record).
+struct PickRecord {
+    uint8_t opcode;
+    uint32_t offset;
+    float z;
+};
+struct PickState {
+    bool active = false;
+    float x = 0, y = 0;
+    uint32_t base = 0; // the execute buffer's first byte
+    const ComObj *vp = nullptr;
+    std::vector<PickRecord> records;
+};
+PickState &pick_state() {
+    static auto *p = new PickState();
+    return *p;
+}
+
+// One processed vertex of group `g` in screen space (sx, sy, sz), as the
+// viewport maps it; false when it is behind the eye.
+bool eb_screen_vertex(const EbGroup &g, const ComObj *vp, uint32_t slot, float out[3]) {
+    const uint32_t a = g.vertices + (slot - g.dest) * EB_VERTEX_SIZE;
+    if (g.vtype == D3DVT_TLVERTEX) {
+        out[0] = rdf32(a);
+        out[1] = rdf32(a + 4);
+        out[2] = rdf32(a + 8);
+        return true;
+    }
+    const ClipSpace cs = clip_space_of(g.transform, g.transform_set, vp);
+    float h[4];
+    clip_point(cs, rdf32(a), rdf32(a + 4), rdf32(a + 8), h);
+    if (!(h[3] > 0.0f) || !vp)
+        return false;
+    const float rhw = 1.0f / h[3];
+    if (vp->vp_v2) {
+        const float cw = vp->vp_mid[2] != 0.0f ? vp->vp_mid[2] : 2.0f;
+        const float ch = vp->vp_mid[3] != 0.0f ? vp->vp_mid[3] : 2.0f;
+        out[0] = (float)vp->vp_x + (h[0] * rhw - vp->vp_mid[0]) * (float)vp->vp_w / cw;
+        out[1] = (float)vp->vp_y + (vp->vp_mid[1] - h[1] * rhw) * (float)vp->vp_h / ch;
+    } else {
+        const float sx = vp->vp_mid[0] != 0.0f ? vp->vp_mid[0] : (float)vp->vp_w * 0.5f;
+        const float sy = vp->vp_mid[1] != 0.0f ? vp->vp_mid[1] : (float)vp->vp_h * 0.5f;
+        out[0] = (float)vp->vp_x + (float)vp->vp_w * 0.5f + sx * h[0] * rhw;
+        out[1] = (float)vp->vp_y + (float)vp->vp_h * 0.5f - sy * h[1] * rhw;
+    }
+    out[2] = h[2] * rhw;
+    return true;
+}
+
+// Pick mode's TRIANGLE: record every triangle whose screen projection covers
+// the pick point, either winding, with the depth interpolated there.
+void eb_pick_triangles(uint32_t p, uint32_t size, uint32_t count) {
+    PickState &ps = pick_state();
+    const std::vector<int32_t> &slots = eb_slots();
+    const std::vector<EbGroup> &groups = eb_groups();
+    for (uint32_t k = 0; k < count; ++k) {
+        const uint32_t rec = p + k * size;
+        const uint16_t v[3] = {rd16(rec), rd16(rec + 2), rd16(rec + 4)};
+        float s[3][3];
+        bool ok = true;
+        for (int i = 0; i < 3 && ok; ++i) {
+            const int32_t gi = v[i] < slots.size() ? slots[v[i]] : -1;
+            ok = gi >= 0 && eb_screen_vertex(groups[gi], ps.vp, v[i], s[i]);
+        }
+        if (!ok)
+            continue;
+        const float d =
+            (s[1][1] - s[2][1]) * (s[0][0] - s[2][0]) + (s[2][0] - s[1][0]) * (s[0][1] - s[2][1]);
+        if (d == 0.0f)
+            continue;
+        const float l0 =
+            ((s[1][1] - s[2][1]) * (ps.x - s[2][0]) + (s[2][0] - s[1][0]) * (ps.y - s[2][1])) / d;
+        const float l1 =
+            ((s[2][1] - s[0][1]) * (ps.x - s[2][0]) + (s[0][0] - s[2][0]) * (ps.y - s[2][1])) / d;
+        const float l2 = 1.0f - l0 - l1;
+        if (l0 < 0.0f || l1 < 0.0f || l2 < 0.0f)
+            continue;
+        ps.records.push_back(
+            {3 /* D3DOP_TRIANGLE */, rec - ps.base, l0 * s[0][2] + l1 * s[1][2] + l2 * s[2][2]});
+    }
+}
+
+// TRIANGLE (3 slots per record) or LINE (2): consecutive primitives from one
+// group become one indexed draw. A primitive mixing groups cannot be drawn
+// under one transform; it is counted and dropped.
+void eb_primitives(X86 *c, ComObj *dev, uint32_t p, uint32_t size, uint32_t count, int per,
+                   uint32_t prim) {
+    if (pick_state().active) {
+        if (per == 3)
+            eb_pick_triangles(p, size, count);
+        return;
+    }
+    const std::vector<int32_t> &slots = eb_slots();
+    const std::vector<EbGroup> &groups = eb_groups();
+    std::vector<uint16_t> idx;
+    int32_t cur = -1;
+    static uint32_t mixed = 0;
+    for (uint32_t k = 0; k < count; ++k) {
+        uint32_t rec = p + k * size;
+        uint16_t v[3] = {rd16(rec), rd16(rec + 2), per == 3 ? rd16(rec + 4) : (uint16_t)0};
+        int32_t g = -1;
+        bool ok = true;
+        for (int i = 0; i < per && ok; ++i) {
+            int32_t s = v[i] < slots.size() ? slots[v[i]] : -1;
+            if (s < 0 || (g >= 0 && s != g))
+                ok = false;
+            g = s;
+        }
+        if (!ok) {
+            if (mixed++ < 4)
+                LOGW("d3d: execute-buffer primitive uses slots %u %u %u from different or "
+                     "unprocessed vertex groups; dropped",
+                     v[0], v[1], v[2]);
+            continue;
+        }
+        if (g != cur) {
+            if (cur >= 0)
+                eb_draw(c, dev, groups[cur], prim, idx);
+            idx.clear();
+            cur = g;
+        }
+        for (int i = 0; i < per; ++i)
+            idx.push_back((uint16_t)(v[i] - groups[g].dest));
+    }
+    if (cur >= 0)
+        eb_draw(c, dev, groups[cur], prim, idx);
+}
+
+// Execute(this, IDirect3DExecuteBuffer *, IDirect3DViewport *, flags)
+// PROCESSVERTICES's side effect on the execute data's D3DSTATUS (at +24 in
+// the D3DEXECUTEDATA copy: dwFlags, dwStatus, drExtent). Each transformed
+// vertex's clip flags are ORed into D3DSTATUS_CLIPUNION* (bits 0-11) and
+// ANDed into D3DSTATUS_CLIPINTERSECTION* (bits 12-23). Retained Mode seeds
+// the status with every intersection bit set and branches past a mesh's
+// triangles while any survives - a mesh wholly outside one plane - so these
+// bits decide whether anything is drawn. UPDATEEXTENTS grows drExtent by the
+// screen rectangle of the vertices in front of the eye.
+void eb_clip_status(ComObj *eb, const ComObj *dev, const ComObj *vp, uint32_t src, uint32_t n,
+                    bool extents) {
+    if (eb->blob.size() < 48)
+        return;
+    const ClipSpace cs = clip_space(dev, vp);
+    uint32_t status;
+    memcpy(&status, eb->blob.data() + 28, 4);
+    int32_t ext[4];
+    memcpy(ext, eb->blob.data() + 32, sizeof ext);
+    uint32_t clip_and = 0xfffu, clip_or = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t a = src + i * EB_VERTEX_SIZE;
+        float h[4];
+        const uint32_t clip = clip_point(cs, rdf32(a), rdf32(a + 4), rdf32(a + 8), h);
+        clip_and &= clip;
+        clip_or |= clip;
+        if (extents && vp && h[3] > 0.0f) {
+            const float rhw = 1.0f / h[3];
+            const float scale_x =
+                vp->vp_mid[0] != 0.0f && !vp->vp_v2 ? vp->vp_mid[0] : (float)vp->vp_w * 0.5f;
+            const float scale_y =
+                vp->vp_mid[1] != 0.0f && !vp->vp_v2 ? vp->vp_mid[1] : (float)vp->vp_h * 0.5f;
+            const int32_t sx =
+                (int32_t)((float)vp->vp_x + (float)vp->vp_w * 0.5f + scale_x * h[0] * rhw);
+            const int32_t sy =
+                (int32_t)((float)vp->vp_y + (float)vp->vp_h * 0.5f - scale_y * h[1] * rhw);
+            ext[0] = std::min(ext[0], sx);
+            ext[1] = std::min(ext[1], sy);
+            ext[2] = std::max(ext[2], sx + 1);
+            ext[3] = std::max(ext[3], sy + 1);
+        }
+    }
+    status = (status | clip_or) & ~((~clip_and & 0xfffu) << 12);
+    memcpy(eb->blob.data() + 28, &status, 4);
+    if (extents)
+        memcpy(eb->blob.data() + 32, ext, sizeof ext);
+}
+
+void Device1_Execute(X86 *c) {
+    ComObj *dev = this_device(c);
+    ComObj *eb = arg(c, 1) ? com_this(arg(c, 1)) : nullptr;
+    ComObj *vp = arg(c, 2) ? com_this(arg(c, 2)) : nullptr;
+    if (vp && vp->kind != K_VIEWPORT)
+        vp = nullptr;
+    if (!dev || !eb || eb->kind != K_EXECBUF || !eb->buf_pixels) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    if (vp)
+        dev->current_viewport = vp->id;
+    const uint8_t *ed = eb->blob.data();
+    auto field = [&](int i) {
+        uint32_t v;
+        memcpy(&v, ed + 4 * i, 4);
+        return v;
+    };
+    const uint32_t base = eb->buf_pixels, size = eb->buf_bytes;
+    const uint32_t voff = field(1), ioff = field(3), ilen = field(4);
+    if (ioff > size || ilen > size - ioff || voff > size) {
+        log_once("d3d.eb.range", "d3d: execute data lies outside its %u-byte buffer", size);
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    std::vector<EbGroup> &groups = eb_groups();
+    std::vector<int32_t> &slots = eb_slots();
+    groups.clear();
+    std::fill(slots.begin(), slots.end(), -1);
+
+    uint32_t ip = base + ioff;
+    const uint32_t end = ip + ilen, vb = base + voff;
+    while (ip + 4 <= end) {
+        const uint8_t op = rd8(ip), bsize = rd8(ip + 1);
+        const uint16_t count = rd16(ip + 2);
+        const uint32_t p = ip + 4;
+        uint32_t next = p + (uint32_t)bsize * count;
+        if (next > end) {
+            log_once("d3d.eb.trunc", "d3d: execute-buffer instruction %u runs past the buffer", op);
+            break;
+        }
+        // The bytes each opcode reads from one record (D3DTRIANGLE, D3DMATRIXLOAD,
+        // D3DSTATE, D3DPROCESSVERTICES, D3DBRANCH, ...): a record declared
+        // shorter would have it read the next one, or past the buffer.
+        static const uint8_t record_bytes[15] = {0, 0, 4, 8, 8, 12, 8, 8, 8, 16, 8, 0, 16, 0, 0};
+        if (count && op < 15 && bsize < record_bytes[op]) {
+            log_once("d3d.eb.short",
+                     "d3d: execute-buffer opcode %u has %u-byte records; execution stops", op,
+                     bsize);
+            break;
+        }
+        switch (op) {
+        case 1:  // D3DOP_POINT
+        case 13: // D3DOP_SPAN
+            log_once("d3d.eb.point", "d3d: execute-buffer points/spans are not drawn");
+            break;
+        case 2: // D3DOP_LINE
+            eb_primitives(c, dev, p, bsize, count, 2, 2 /* D3DPT_LINELIST */);
+            break;
+        case 3: // D3DOP_TRIANGLE
+            eb_primitives(c, dev, p, bsize, count, 3, 4 /* D3DPT_TRIANGLELIST */);
+            break;
+        case 4: // D3DOP_MATRIXLOAD: dest = src
+            for (uint32_t k = 0; k < count; ++k) {
+                float *d = device_matrix(dev, rd32(p + k * bsize));
+                const float *s = device_matrix(dev, rd32(p + k * bsize + 4));
+                if (d && s) {
+                    memmove(d, s, 16 * sizeof(float));
+                    device_matrix_changed(dev, rd32(p + k * bsize));
+                }
+            }
+            break;
+        case 5: // D3DOP_MATRIXMULTIPLY: dest = src1 * src2, row-major
+            for (uint32_t k = 0; k < count; ++k) {
+                float *d = device_matrix(dev, rd32(p + k * bsize));
+                const float *a = device_matrix(dev, rd32(p + k * bsize + 4));
+                const float *b = device_matrix(dev, rd32(p + k * bsize + 8));
+                if (!d || !a || !b)
+                    continue;
+                float out[16];
+                for (int r = 0; r < 4; ++r)
+                    for (int col = 0; col < 4; ++col) {
+                        float s = 0.0f;
+                        for (int i = 0; i < 4; ++i)
+                            s += a[r * 4 + i] * b[i * 4 + col];
+                        out[r * 4 + col] = s;
+                    }
+                memcpy(d, out, sizeof out);
+                device_matrix_changed(dev, rd32(p + k * bsize));
+            }
+            break;
+        case 6: // D3DOP_STATETRANSFORM: transform type <- matrix handle
+            for (uint32_t k = 0; k < count; ++k) {
+                uint32_t type = rd32(p + k * bsize);
+                const float *m = device_matrix(dev, rd32(p + k * bsize + 4));
+                if (!m || type == 0 || type >= D3DTRANSFORMSTATE_MAX)
+                    continue;
+                memcpy(dev->transform[type], m, 16 * sizeof(float));
+                dev->transform_set[type] = true;
+                dev->transform_handle[type] = rd32(p + k * bsize + 4);
+            }
+            break;
+        case 7: // D3DOP_STATELIGHT
+            for (uint32_t k = 0; k < count; ++k) {
+                uint32_t type = rd32(p + k * bsize);
+                if (type < D3D_LIGHTSTATE_MAX)
+                    dev->light_state[type] = rd32(p + k * bsize + 4);
+            }
+            break;
+        case 8: // D3DOP_STATERENDER
+            for (uint32_t k = 0; k < count; ++k) {
+                uint32_t type = rd32(p + k * bsize);
+                if (type < D3D_RENDERSTATE_MAX)
+                    dev->render_state[type] = rd32(p + k * bsize + 4);
+            }
+            break;
+        case 9: // D3DOP_PROCESSVERTICES
+            for (uint32_t k = 0; k < count; ++k) {
+                const uint32_t rec = p + k * bsize;
+                const uint32_t flags = rd32(rec), start = rd16(rec + 4), dest = rd16(rec + 6);
+                uint32_t n = rd32(rec + 8);
+                if (dest + n > 65536)
+                    n = 65536 - dest;
+                const uint32_t src = vb + start * EB_VERTEX_SIZE;
+                if (!n || !gm_fits_n(src, n, EB_VERTEX_SIZE) ||
+                    src + n * EB_VERTEX_SIZE > base + size) {
+                    log_once("d3d.eb.pv", "d3d: PROCESSVERTICES source lies outside its buffer");
+                    continue;
+                }
+                EbGroup g;
+                switch (flags & 7) {
+                case 0:
+                    g.vtype = D3DVT_VERTEX;
+                    break; // D3DPROCESSVERTICES_TRANSFORMLIGHT
+                case 1:
+                    g.vtype = D3DVT_LVERTEX;
+                    break; // D3DPROCESSVERTICES_TRANSFORM
+                default:
+                    g.vtype = D3DVT_TLVERTEX;
+                    break; // D3DPROCESSVERTICES_COPY
+                }
+                if ((flags & 7) != 2)
+                    eb_clip_status(eb, dev, vp ? vp : com_get(dev->current_viewport), src, n,
+                                   (flags & 8u) != 0);
+                g.vertices = src;
+                g.dest = dest;
+                g.count = n;
+                memcpy(g.transform, dev->transform, sizeof g.transform);
+                memcpy(g.transform_set, dev->transform_set, sizeof g.transform_set);
+                memcpy(g.light_state, dev->light_state, sizeof g.light_state);
+                groups.push_back(g);
+                if (slots.size() < dest + n)
+                    slots.resize(dest + n, -1);
+                std::fill(slots.begin() + dest, slots.begin() + dest + n,
+                          (int32_t)groups.size() - 1);
+            }
+            break;
+        case 10: // D3DOP_TEXTURELOAD: dest texture handle <- source texture handle
+            for (uint32_t k = 0; k < count; ++k) {
+                ComObj *dst = object_for_handle(rd32(p + k * bsize));
+                ComObj *srcobj = object_for_handle(rd32(p + k * bsize + 4));
+                if (!dst || !srcobj || dst->kind != K_SURFACE || srcobj->kind != K_SURFACE)
+                    continue;
+                X86 t = *c;
+                t.r[R_ESP] = c->r[R_ESP] - 64;
+                wr32(t.r[R_ESP] + 4, com_view(dst, IF_D3DTEXTURE2));
+                wr32(t.r[R_ESP] + 8, com_view(srcobj, IF_D3DTEXTURE2));
+                Texture_Load(&t);
+            }
+            break;
+        case 11: // D3DOP_EXIT
+            next = end;
+            break;
+        case 12: { // D3DOP_BRANCHFORWARD {mask, value, negate, offset}
+            const uint32_t mask = rd32(p), value = rd32(p + 4), negate = rd32(p + 8),
+                           offset = rd32(p + 12);
+            const bool taken = ((field(7) & mask) == value) != (negate != 0);
+            // The offset counts from this instruction and may only skip forward
+            // within the instructions; anything else ends execution.
+            if (taken)
+                next = offset >= 4 && offset <= end - ip ? ip + offset : end;
+            break;
+        }
+        case 14: // D3DOP_SETSTATUS: the D3DSTATUS in the execute data
+            if (bsize >= 24)
+                memcpy(eb->blob.data() + 24, gm_ptr(p), 24);
+            break;
+        default:
+            log_once("d3d.eb.op", "d3d: execute-buffer opcode %u is unknown; execution stops", op);
+            next = end;
+            break;
+        }
+        ip = next;
+    }
+    com_ret(c, D3D_OK_);
+}
+
+// Pick(this, IDirect3DExecuteBuffer *, IDirect3DViewport *, flags, D3DRECT *)
+// The buffer runs as Execute runs it, with its state changes, matrices and
+// branches, but its triangles are hit-tested against the rectangle's top-left
+// point instead of drawn. GetPickRecords returns what was hit.
+void Device1_Pick(X86 *c) {
+    ComObj *vp = arg(c, 2) ? com_this(arg(c, 2)) : nullptr;
+    ComObj *eb = arg(c, 1) ? com_this(arg(c, 1)) : nullptr;
+    const uint32_t rect = arg(c, 4);
+    PickState &ps = pick_state();
+    ps.records.clear();
+    if (!vp || vp->kind != K_VIEWPORT || !eb || eb->kind != K_EXECBUF || !rect ||
+        !gm_valid(rect, 16)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    ps.active = true;
+    ps.x = (float)(int32_t)rd32(rect);
+    ps.y = (float)(int32_t)rd32(rect + 4);
+    uint32_t instructions = 0; // D3DEXECUTEDATA.dwInstructionOffset
+    if (eb->blob.size() >= 16)
+        memcpy(&instructions, eb->blob.data() + 12, 4);
+    ps.base = eb->buf_pixels + instructions;
+    ps.vp = vp;
+    Device1_Execute(c);
+    ps.active = false;
+    ps.vp = nullptr;
+}
+
+// GetPickRecords(this, DWORD *count, D3DPICKRECORD *records): the count, and
+// the records when the array is given (12 bytes each).
+void Device1_GetPickRecords(X86 *c) {
+    const uint32_t count = arg(c, 1), out = arg(c, 2);
+    const std::vector<PickRecord> &recs = pick_state().records;
+    if (!count || !gm_valid(count, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    if (out) {
+        const uint32_t n = std::min<uint32_t>(rd32(count), (uint32_t)recs.size());
+        if (n && !gm_fits_n(out, n, 12)) {
+            com_ret(c, DDERR_INVALIDPARAMS);
+            return;
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t r = out + i * 12;
+            wr32(r, recs[i].opcode);
+            wr32(r + 4, recs[i].offset);
+            wrf32(r + 8, recs[i].z);
+        }
+    }
+    wr32(count, (uint32_t)recs.size());
+    com_ret(c, D3D_OK_);
+}
+
+const ComMethod g_device1[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"Initialize", 4, Device1_Initialize},
+    {"GetCaps", 3, Device_GetCaps},
+    {"SwapTextureHandles", 3, Device_SwapTextureHandles},
+    {"CreateExecuteBuffer", 4, Device1_CreateExecuteBuffer},
+    {"GetStats", 2, Device_GetStats},
+    {"Execute", 4, Device1_Execute},
+    {"AddViewport", 2, Device_AddViewport},
+    {"DeleteViewport", 2, Device_DeleteViewport},
+    {"NextViewport", 4, Device_NextViewport},
+    {"Pick", 5, Device1_Pick},
+    {"GetPickRecords", 3, Device1_GetPickRecords},
+    {"EnumTextureFormats", 3, Device_EnumTextureFormats},
+    {"CreateMatrix", 2, Device1_CreateMatrix},
+    {"SetMatrix", 3, Device1_SetMatrix},
+    {"GetMatrix", 3, Device1_GetMatrix},
+    {"DeleteMatrix", 2, Device1_DeleteMatrix},
+    {"BeginScene", 1, Device_BeginScene},
+    {"EndScene", 1, Device_EndScene},
+    {"GetDirect3D", 2, Device_GetDirect3D},
+};
+
+// IDirect3DMaterial and IDirect3DTexture: the version 2 methods with
+// Initialize (and Reserve/Unreserve, Unload) in their original slots.
+void Iface1_Initialize(X86 *c) {
+    com_ret(c, com_this_arg(c) ? D3D_OK_ : DDERR_INVALIDOBJECT);
+}
+
+const ComMethod g_material1[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"Initialize", 2, Iface1_Initialize},
+    {"SetMaterial", 2, Material_SetMaterial},
+    {"GetMaterial", 2, Material_GetMaterial},
+    {"GetHandle", 3, Material_GetHandle},
+    {"Reserve", 1, Iface1_Initialize},
+    {"Unreserve", 1, Iface1_Initialize},
+};
+
+const ComMethod g_texture1[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"Initialize", 3, Iface1_Initialize},
+    {"GetHandle", 3, Texture_GetHandle},
+    {"PaletteChanged", 3, Texture_PaletteChanged},
+    {"Load", 2, Texture_Load},
+    {"Unload", 1, Iface1_Initialize},
+};
+
+// ===========================================================================
 // IDirect3D / IDirect3D2
 // ===========================================================================
 // The device GUIDs this Direct3D offers, in enumeration order. The HAL device
@@ -1994,11 +3156,14 @@ void D3D_EnumDevices(X86 *c) {
         uint32_t name = base + 16 + 64;
         uint32_t hw = base + 16 + 128;
         uint32_t sw = hw + D3DDEVICEDESC_SIZE;
+        const uint32_t size = version3(c)   ? D3DDEVICEDESC_SIZE
+                              : version1(c) ? D3DDEVICEDESC_V1_SIZE
+                                            : D3DDEVICEDESC_V2_SIZE;
         memcpy(gm_ptr(guid), e.guid, 16);
         gm_put_str(desc, e.desc, 64);
         gm_put_str(name, e.name, 64);
-        write_device_desc(hw, e.hardware);
-        write_device_desc(sw, false);
+        write_device_desc(hw, e.hardware, size);
+        write_device_desc(sw, false, size);
         uint32_t cbargs[6] = {guid, desc, name, hw, sw, ctx};
         if (guest_call(c, cb, cbargs, 6) != DDENUMRET_OK)
             break;
@@ -2032,7 +3197,9 @@ void D3D_CreateMaterial(X86 *c) {
         return;
     }
     ComObj *m = com_new(K_MATERIAL);
-    uint32_t view = com_view(m, version3(c) ? IF_D3DMATERIAL3 : IF_D3DMATERIAL2);
+    uint32_t view = com_view(m, version3(c)   ? IF_D3DMATERIAL3
+                                : version1(c) ? IF_D3DMATERIAL
+                                              : IF_D3DMATERIAL2);
     if (!view) {
         com_release(m);
         com_ret(c, E_OUTOFMEMORY);
@@ -2068,8 +3235,13 @@ void D3D_FindDevice(X86 *c) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
     }
-    if (rd32(search + D3DFDS_OFF_dwSize) != D3DFDS_SIZE ||
-        rd32(result + D3DFDR_OFF_dwSize) != D3DFDR_SIZE || !gm_valid(result, D3DFDR_SIZE)) {
+    // D3DFINDDEVICERESULT is a GUID and two descriptions, so its size names
+    // the description size the caller's DirectX version uses.
+    const uint32_t result_size = rd32(result + D3DFDR_OFF_dwSize);
+    const uint32_t desc_size = (result_size - D3DFDR_OFF_ddHwDesc) / 2;
+    if (rd32(search + D3DFDS_OFF_dwSize) != D3DFDS_SIZE || result_size < D3DFDR_OFF_ddHwDesc ||
+        !device_desc_size_known(desc_size) || result_size != D3DFDR_OFF_ddHwDesc + 2 * desc_size ||
+        !gm_valid(result, result_size)) {
         com_ret(c, DDERR_INVALIDPARAMS);
         return;
     }
@@ -2108,10 +3280,10 @@ void D3D_FindDevice(X86 *c) {
         return;
     }
 
-    gm_zero(result + 4, D3DFDR_SIZE - 4);
+    gm_zero(result + 4, result_size - 4);
     memcpy(gm_ptr(result + D3DFDR_OFF_guid), found->guid, 16);
-    write_device_desc(result + D3DFDR_OFF_ddHwDesc, found->hardware);
-    write_device_desc(result + D3DFDR_OFF_ddSwDesc, false);
+    write_device_desc(result + D3DFDR_OFF_ddHwDesc, found->hardware, desc_size);
+    write_device_desc(result + D3DFDR_OFF_ddHwDesc + desc_size, false, desc_size);
     LOGV("d3d: FindDevice matched %s", found->desc);
     com_ret(c, D3D_OK_);
 }
@@ -2342,6 +3514,11 @@ void Device3_SetTextureStageState(X86 *c) {
         dev->render_state[type == 16 ? D3DRENDERSTATE_TEXTUREMAG : D3DRENDERSTATE_TEXTUREMIN] =
             value;
         break;
+    case 18:
+    case 19:
+    case 20: // MIPFILTER, MIPMAPLODBIAS, MAXMIPLEVEL: the renderer draws the top level only
+        dev->texture_stage[type] = value;
+        break;
     case 11: // TEXCOORDINDEX: the advertised single coordinate set.
         if (value) {
             com_ret(c, DDERR_UNSUPPORTED);
@@ -2441,9 +3618,1541 @@ const auto g_device3 = [] {
     return m;
 }();
 
+// ===========================================================================
+// Direct3D 7: IDirect3D7, IDirect3DDevice7 and IDirect3DVertexBuffer7.
+//
+// DirectX 7 dropped viewports, materials and lights as objects: the device
+// holds one viewport, one material and an array of indexed lights, textures
+// bind per stage, and every draw names a flexible vertex format (FVF). The
+// recorder above speaks the three DirectX 5 vertex records, so a version 7
+// draw is converted on the way in: an XYZRHW vertex becomes a D3DTLVERTEX,
+// anything else a D3DLVERTEX whose colour is the vertex's own or, with
+// D3DRENDERSTATE_LIGHTING on, the colour the fixed-function pipeline lights
+// it to (computed here, as light_vertices does for version 2). Stage 0's
+// texture and its colour and alpha operations become the texture handle and
+// D3DRENDERSTATE_TEXTUREMAPBLEND; one texture stage is advertised, and a
+// second stage's texture is kept but not drawn.
+// ===========================================================================
+static const uint8_t IID_IDirect3D7_[16] =
+    IID_BYTES(0xf5049e77, 0x4861, 0x11d2, 0xa4, 0x07, 0x00, 0xa0, 0xc9, 0x06, 0x29, 0xa8);
+static const uint8_t IID_IDirect3DDevice7_[16] =
+    IID_BYTES(0xf5049e79, 0x4861, 0x11d2, 0xa4, 0x07, 0x00, 0xa0, 0xc9, 0x06, 0x29, 0xa8);
+static const uint8_t IID_IDirect3DVertexBuffer7_[16] =
+    IID_BYTES(0xf5049e7d, 0x4861, 0x11d2, 0xa4, 0x07, 0x00, 0xa0, 0xc9, 0x06, 0x29, 0xa8);
+static const uint8_t IID_IDirect3DTnLHalDevice_[16] =
+    IID_BYTES(0xf5049e78, 0x4861, 0x11d2, 0xa4, 0x07, 0x00, 0xa0, 0xc9, 0x06, 0x29, 0xa8);
+
+// D3DDEVICEDESC7 (236 bytes), by offset.
+enum : uint32_t {
+    DD7_dwDevCaps = 0x00,
+    DD7_dpcLineCaps = 0x04,
+    DD7_dpcTriCaps = 0x3c,
+    DD7_dwDeviceRenderBitDepth = 0x74,
+    DD7_dwDeviceZBufferBitDepth = 0x78,
+    DD7_dwMinTextureWidth = 0x7c,
+    DD7_dwMaxTextureWidth = 0x84,
+    DD7_dwMaxTextureRepeat = 0x8c,
+    DD7_dwMaxTextureAspectRatio = 0x90,
+    DD7_dwMaxAnisotropy = 0x94,
+    DD7_dvGuardBandLeft = 0x98,
+    DD7_dwFVFCaps = 0xb0,
+    DD7_dwTextureOpCaps = 0xb4,
+    DD7_wMaxTextureBlendStages = 0xb8,
+    DD7_wMaxSimultaneousTextures = 0xba,
+    DD7_dwMaxActiveLights = 0xbc,
+    DD7_dvMaxVertexW = 0xc0,
+    DD7_deviceGUID = 0xc4,
+    DD7_dwVertexProcessingCaps = 0xd8,
+    D3DDEVICEDESC7_SIZE = 236,
+};
+// D3DLIGHT7 and D3DMATERIAL7 sizes; D3DVIEWPORT7 is six dwords.
+const uint32_t D3DLIGHT7_SIZE = 104, D3DMATERIAL7_SIZE = 68, D3DVIEWPORT7_SIZE = 24;
+const uint32_t MAX_LIGHTS7 = 8;
+
+struct Dev7Entry {
+    const uint8_t *guid;
+    const char *desc;
+    const char *name;
+    bool hardware, tnl;
+};
+// In the order DirectX 7 enumerates them: software first, then the HAL and
+// the transform-and-lighting HAL.
+const Dev7Entry g_devices7[] = {
+    {IID_IDirect3DRGBDevice_, "Microsoft Direct3D RGB Software Emulation", "RGB Emulation", false,
+     false},
+    {IID_IDirect3DHALDevice_, "Microsoft Direct3D Hardware acceleration through Direct3D HAL",
+     "Direct3D HAL", true, false},
+    {IID_IDirect3DTnLHalDevice_,
+     "Microsoft Direct3D Hardware Transform and Lighting acceleration capable device",
+     "Direct3D T&L HAL", true, true},
+};
+
+void write_device_desc7(uint32_t a, const Dev7Entry &e) {
+    gm_zero(a, D3DDEVICEDESC7_SIZE);
+    uint32_t caps = e.hardware ? DEV_CAPS : (DEV_CAPS & ~0x00080000u);
+    if (e.tnl)
+        caps |= 0x00010000u; // D3DDEVCAPS_HWTRANSFORMANDLIGHT
+    wr32(a + DD7_dwDevCaps, caps);
+    // D3DPRIMCAPS records here have no dwSize of their own to honour, but
+    // write_primcaps sets it; the layout is the same.
+    write_primcaps(a + DD7_dpcLineCaps);
+    write_primcaps(a + DD7_dpcTriCaps);
+    wr32(a + DD7_dwDeviceRenderBitDepth, 0x00000500u);  // DDBD_16 | DDBD_32
+    wr32(a + DD7_dwDeviceZBufferBitDepth, 0x00000600u); // DDBD_16 | DDBD_24
+    wr32(a + DD7_dwMinTextureWidth, 1);
+    wr32(a + DD7_dwMinTextureWidth + 4, 1);
+    wr32(a + DD7_dwMaxTextureWidth, 2048);
+    wr32(a + DD7_dwMaxTextureWidth + 4, 2048);
+    wr32(a + DD7_dwMaxTextureRepeat, 2048);
+    wr32(a + DD7_dwMaxTextureAspectRatio, 2048);
+    wr32(a + DD7_dwMaxAnisotropy, 1);
+    wrf32(a + DD7_dvGuardBandLeft, -32768.0f);
+    wrf32(a + DD7_dvGuardBandLeft + 4, -32768.0f);
+    wrf32(a + DD7_dvGuardBandLeft + 8, 32768.0f);
+    wrf32(a + DD7_dvGuardBandLeft + 12, 32768.0f);
+    wr32(a + DD7_dwFVFCaps, 8); // eight texture coordinate sets in a vertex
+    // DISABLE, SELECTARG1/2, MODULATE(2X, 4X), ADD: what stage 0 maps onto.
+    wr32(a + DD7_dwTextureOpCaps, 0x0000007fu);
+    wr16(a + DD7_wMaxTextureBlendStages, 1);
+    wr16(a + DD7_wMaxSimultaneousTextures, 1);
+    wr32(a + DD7_dwMaxActiveLights, MAX_LIGHTS7);
+    wrf32(a + DD7_dvMaxVertexW, 1.0e10f);
+    memcpy(gm_ptr(a + DD7_deviceGUID), e.guid, 16);
+    // TEXGEN | MATERIALSOURCE7 | VERTEXFOG | DIRECTIONALLIGHTS | POSITIONALLIGHTS
+    wr32(a + DD7_dwVertexProcessingCaps, e.tnl ? 0x0000001fu : 0);
+}
+
+ComObj *this_vb7(X86 *c) {
+    ComObj *o = com_this_arg(c);
+    return (o && o->kind == K_D3DVB7) ? o : nullptr;
+}
+
+// --- The flexible vertex format.
+struct FvfLayout {
+    uint32_t stride = 0;
+    bool rhw = false;
+    int32_t normal = -1, diffuse = -1, specular = -1;
+    uint32_t tex_count = 0;
+    int32_t tex[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+};
+bool fvf_layout(uint32_t fvf, FvfLayout &l) {
+    uint32_t off = 0;
+    switch (fvf & 0x00e) {
+    case 0x002:
+        off = 12;
+        break; // XYZ
+    case 0x004:
+        off = 16;
+        l.rhw = true;
+        break; // XYZRHW
+    case 0x006:
+        off = 16;
+        break; // XYZB1..XYZB5: blend weights, not applied
+    case 0x008:
+        off = 20;
+        break;
+    case 0x00a:
+        off = 24;
+        break;
+    case 0x00c:
+        off = 28;
+        break;
+    case 0x00e:
+        off = 32;
+        break;
+    default:
+        return false;
+    }
+    if (fvf & 0x010) {
+        l.normal = (int32_t)off;
+        off += 12;
+    }
+    if (fvf & 0x020)
+        off += 4; // D3DFVF_RESERVED1 (D3DLVERTEX's reserved dword)
+    if (fvf & 0x040) {
+        l.diffuse = (int32_t)off;
+        off += 4;
+    }
+    if (fvf & 0x080) {
+        l.specular = (int32_t)off;
+        off += 4;
+    }
+    l.tex_count = (fvf >> 8) & 0xf;
+    if (l.tex_count > 8)
+        return false;
+    for (uint32_t i = 0; i < l.tex_count; ++i) {
+        static const uint32_t floats[4] = {2, 3, 4, 1}; // D3DFVF_TEXCOORDSIZEn
+        l.tex[i] = (int32_t)off;
+        off += 4 * floats[(fvf >> (16 + 2 * i)) & 3];
+    }
+    l.stride = off;
+    return true;
+}
+
+// Where each element of vertex i lives: one base and stride per element,
+// which describes an interleaved buffer and DrawPrimitiveStrided alike.
+struct VertexSource {
+    uint32_t pos = 0, pos_stride = 0;
+    uint32_t normal = 0, normal_stride = 0;
+    uint32_t diffuse = 0, diffuse_stride = 0;
+    uint32_t specular = 0, specular_stride = 0;
+    uint32_t tex = 0, tex_stride = 0;
+    bool rhw = false, has_normal = false, has_diffuse = false, has_specular = false,
+         has_tex = false;
+};
+// An interleaved source for `count` vertices in `fvf` at `base`.
+bool interleaved_source(uint32_t fvf, uint32_t base, uint32_t count, uint32_t tex_set,
+                        VertexSource &s) {
+    FvfLayout l;
+    if (!fvf_layout(fvf, l) || !base || !count || !gm_fits_n(base, count, l.stride))
+        return false;
+    s.rhw = l.rhw;
+    s.pos = base;
+    s.pos_stride = s.normal_stride = s.diffuse_stride = s.specular_stride = s.tex_stride = l.stride;
+    s.has_normal = l.normal >= 0;
+    s.normal = base + (uint32_t)std::max(l.normal, 0);
+    s.has_diffuse = l.diffuse >= 0;
+    s.diffuse = base + (uint32_t)std::max(l.diffuse, 0);
+    s.has_specular = l.specular >= 0;
+    s.specular = base + (uint32_t)std::max(l.specular, 0);
+    s.has_tex = tex_set < l.tex_count;
+    s.tex = s.has_tex ? base + (uint32_t)l.tex[tex_set] : 0;
+    return true;
+}
+
+// The converted vertices live in guest memory, so the recorder copies them as
+// it copies any draw's.
+uint32_t g_conv7 = 0, g_conv7_size = 0;
+uint32_t conv7_buffer(uint32_t bytes) {
+    if (g_conv7_size < bytes) {
+        if (g_conv7)
+            heap_free(g_conv7);
+        uint32_t want = std::max(bytes, 64u * 1024u);
+        g_conv7 = heap_alloc(want, false, 16);
+        g_conv7_size = g_conv7 ? want : 0;
+    }
+    return g_conv7_size >= bytes ? g_conv7 : 0;
+}
+
+// A world-space position's depth in eye space, for vertex fog.
+float wp_eye_z(float x, float y, float z, const float *w, const float *v) {
+    float wx = x * w[0] + y * w[4] + z * w[8] + w[12];
+    float wy = x * w[1] + y * w[5] + z * w[9] + w[13];
+    float wz = x * w[2] + y * w[6] + z * w[10] + w[14];
+    return wx * v[2] + wy * v[6] + wz * v[10] + v[14];
+}
+
+uint32_t pack_color(const float *rgb, float a) {
+    auto b = [](float v) { return (uint32_t)std::clamp((int)std::lround(v * 255.0f), 0, 255); };
+    return b(a) << 24 | b(rgb[0]) << 16 | b(rgb[1]) << 8 | b(rgb[2]);
+}
+void unpack_color(uint32_t c, float *rgba) {
+    rgba[0] = ((c >> 16) & 255) / 255.0f;
+    rgba[1] = ((c >> 8) & 255) / 255.0f;
+    rgba[2] = (c & 255) / 255.0f;
+    rgba[3] = (c >> 24) / 255.0f;
+}
+
+// Render states this file reads by number.
+enum : uint32_t {
+    RS7_TEXTUREHANDLE = 1,
+    RS7_TEXTUREMAPBLEND = 21,
+    RS7_FOGENABLE = 28,
+    RS7_SPECULARENABLE = 29,
+    RS7_FOGTABLEMODE = 35,
+    RS7_FOGSTART = 36,
+    RS7_FOGEND = 37,
+    RS7_FOGDENSITY = 38,
+    RS7_TEXTUREFACTOR = 60,
+    RS7_LIGHTING = 137,
+    RS7_AMBIENT = 139,
+    RS7_FOGVERTEXMODE = 140,
+    RS7_COLORVERTEX = 141,
+    RS7_DIFFUSEMATERIALSOURCE = 145,
+    RS7_SPECULARMATERIALSOURCE = 146,
+    RS7_AMBIENTMATERIALSOURCE = 147,
+    RS7_EMISSIVEMATERIALSOURCE = 148,
+};
+
+// Stage 0's colour and alpha operations, read as the DirectX 5 blend the
+// renderer draws: whether the draw samples its texture, the blend, and
+// whether the non-texture argument is the texture factor rather than the
+// vertex colour.
+struct Stage0 {
+    bool textured;
+    uint32_t blend;
+    bool tfactor;
+};
+Stage0 stage0_blend(const ComObj *dev) {
+    const uint32_t *s = dev->texture_stage;
+    const uint32_t op = s[1], a1 = s[2] & 0xf, a2 = s[3] & 0xf;
+    const uint32_t aop = s[4], aa1 = s[5] & 0xf, aa2 = s[6] & 0xf;
+    const uint32_t TEX = 2, TFACTOR = 3;
+    auto selects = [](uint32_t o, uint32_t x1, uint32_t x2, uint32_t what) {
+        if (o == 2)
+            return x1 == what;
+        if (o == 3)
+            return x2 == what;
+        return o >= 4 && (x1 == what || x2 == what);
+    };
+    auto other = [](uint32_t o, uint32_t x1, uint32_t x2, uint32_t tex) {
+        if (o == 2)
+            return x1;
+        if (o == 3)
+            return x2;
+        return x1 == tex ? x2 : x1;
+    };
+    Stage0 r{false, 2, false};
+    const bool color_tex = op != 1 && selects(op, a1, a2, TEX);
+    const bool alpha_tex = aop != 1 && selects(aop, aa1, aa2, TEX);
+    const bool tex_bound = dev->bound_texture != 0;
+    r.tfactor = op != 1 && other(op, a1, a2, TEX) == TFACTOR;
+    if (!tex_bound || (!color_tex && !alpha_tex))
+        return r;
+    r.textured = true;
+    const bool color_only_tex = (op == 2 && a1 == TEX) || (op == 3 && a2 == TEX);
+    const bool alpha_only_tex = (aop == 2 && aa1 == TEX) || (aop == 3 && aa2 == TEX);
+    const bool alpha_mod = aop >= 4 && aop <= 6 && alpha_tex;
+    if (!color_tex) // texture alpha only: approximated as modulate
+        r.blend = 2;
+    else if (color_only_tex)
+        r.blend = alpha_tex ? 1 : 5; // DECAL / COPY-with-vertex-alpha
+    else if (op == 7)
+        r.blend = 8; // ADD
+    else if (op >= 12 && op <= 16)
+        r.blend = 3; // the BLEND*ALPHA family: DECALALPHA
+    else
+        r.blend = alpha_mod ? 4 : (alpha_only_tex ? 2 : 2); // MODULATE(ALPHA)
+    return r;
+}
+
+// The lights the device has enabled, in world space.
+struct Light7 {
+    uint32_t type;
+    float diffuse[3], ambient[3], pos[3], dir[3], range, falloff, att[3], cos_theta, cos_phi;
+};
+std::vector<Light7> enabled_lights7(const ComObj *dev) {
+    std::vector<Light7> out;
+    for (size_t i = 0; i < dev->lights7.size(); ++i) {
+        if (i >= dev->lights7_on.size() || !dev->lights7_on[i] ||
+            dev->lights7[i].size() < D3DLIGHT7_SIZE)
+            continue;
+        const uint8_t *b = dev->lights7[i].data();
+        Light7 l{};
+        l.type = rd32_host(b);
+        for (int k = 0; k < 3; ++k) {
+            l.diffuse[k] = f32_at(b, 4 + 4 * k);
+            l.ambient[k] = f32_at(b, 36 + 4 * k);
+            l.pos[k] = f32_at(b, 52 + 4 * k);
+            l.dir[k] = f32_at(b, 64 + 4 * k);
+            l.att[k] = f32_at(b, 84 + 4 * k);
+        }
+        l.range = f32_at(b, 76);
+        l.falloff = f32_at(b, 80);
+        l.cos_theta = std::cos(f32_at(b, 96) * 0.5f);
+        l.cos_phi = std::cos(f32_at(b, 100) * 0.5f);
+        float dl = std::sqrt(l.dir[0] * l.dir[0] + l.dir[1] * l.dir[1] + l.dir[2] * l.dir[2]);
+        if (dl > 0)
+            for (float &e : l.dir)
+                e /= dl;
+        out.push_back(l);
+    }
+    return out;
+}
+
+// Convert `count` vertices to D3DLVERTEX or D3DTLVERTEX records in the
+// conversion buffer. Returns the record type, or 0 when nothing can be drawn.
+uint32_t convert7(ComObj *dev, const VertexSource &src, uint32_t count, uint32_t *out_addr) {
+    const uint32_t out = conv7_buffer(count * 32u);
+    if (!out)
+        return 0;
+    *out_addr = out;
+    const uint32_t *rs = dev->render_state;
+    const bool lighting = !src.rhw && rs[RS7_LIGHTING];
+    const bool spec_on = rs[RS7_SPECULARENABLE] != 0;
+    const Stage0 st = stage0_blend(dev);
+    // Vertex fog, as the T&L pipeline computes it for untransformed vertices
+    // when no table fog is asked for: the factor rides in specular alpha.
+    const bool vfog =
+        !src.rhw && rs[RS7_FOGENABLE] && !rs[RS7_FOGTABLEMODE] && rs[RS7_FOGVERTEXMODE];
+    float fstart, fend, fdens;
+    memcpy(&fstart, &rs[RS7_FOGSTART], 4);
+    memcpy(&fend, &rs[RS7_FOGEND], 4);
+    memcpy(&fdens, &rs[RS7_FOGDENSITY], 4);
+    static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    const float *w = dev->transform_set[1] ? dev->transform[1] : identity;
+    const float *vw = dev->transform_set[2] ? dev->transform[2] : identity;
+
+    std::vector<Light7> lights;
+    float mat[4][4] = {{0}}; // diffuse, ambient, specular, emissive
+    float amb[4];
+    unpack_color(rs[RS7_AMBIENT], amb);
+    if (lighting) {
+        lights = enabled_lights7(dev);
+        if (dev->material7.size() >= D3DMATERIAL7_SIZE)
+            for (int m = 0; m < 4; ++m)
+                for (int k = 0; k < 4; ++k)
+                    mat[m][k] = f32_at(dev->material7.data(), (uint32_t)(16 * m + 4 * k));
+    }
+    const bool colorvertex = rs[RS7_COLORVERTEX] != 0;
+    float tf[4];
+    unpack_color(rs[RS7_TEXTUREFACTOR], tf);
+
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t *o = gm_ptr(out + i * 32u);
+        const uint32_t p = src.pos + i * src.pos_stride;
+        float x = rdf32(p), y = rdf32(p + 4), z = rdf32(p + 8);
+        uint32_t dcol = src.has_diffuse ? rd32(src.diffuse + i * src.diffuse_stride) : 0xffffffffu;
+        uint32_t scol = src.has_specular ? rd32(src.specular + i * src.specular_stride) : 0;
+        float tu = 0, tv = 0;
+        if (src.has_tex) {
+            tu = rdf32(src.tex + i * src.tex_stride);
+            tv = rdf32(src.tex + i * src.tex_stride + 4);
+        }
+        uint32_t color = dcol, spec = spec_on ? scol : (scol & 0xff000000u);
+        if (lighting) {
+            float vd[4], vs[4];
+            unpack_color(dcol, vd);
+            unpack_color(scol, vs);
+            // D3DMCS_MATERIAL 0, COLOR1 1, COLOR2 2: where each material
+            // colour comes from, when the vertex carries colours at all.
+            auto source = [&](uint32_t which, int m, float *outc) {
+                uint32_t sel = colorvertex ? rs[which] : 0;
+                const float *from = sel == 1 && src.has_diffuse    ? vd
+                                    : sel == 2 && src.has_specular ? vs
+                                                                   : mat[m];
+                memcpy(outc, from, 16);
+            };
+            float md[4], ma[4], me[4];
+            source(RS7_DIFFUSEMATERIALSOURCE, 0, md);
+            source(RS7_AMBIENTMATERIALSOURCE, 1, ma);
+            source(RS7_EMISSIVEMATERIALSOURCE, 3, me);
+            float wp[3] = {x * w[0] + y * w[4] + z * w[8] + w[12],
+                           x * w[1] + y * w[5] + z * w[9] + w[13],
+                           x * w[2] + y * w[6] + z * w[10] + w[14]};
+            float wn[3] = {0, 0, 0};
+            if (src.has_normal) {
+                const uint32_t n = src.normal + i * src.normal_stride;
+                float nx = rdf32(n), ny = rdf32(n + 4), nz = rdf32(n + 8);
+                wn[0] = nx * w[0] + ny * w[4] + nz * w[8];
+                wn[1] = nx * w[1] + ny * w[5] + nz * w[9];
+                wn[2] = nx * w[2] + ny * w[6] + nz * w[10];
+                float len = std::sqrt(wn[0] * wn[0] + wn[1] * wn[1] + wn[2] * wn[2]);
+                if (len > 0)
+                    for (float &e : wn)
+                        e /= len;
+            }
+            float rgb[3];
+            for (int k = 0; k < 3; ++k)
+                rgb[k] = me[k] + amb[k] * ma[k];
+            for (const Light7 &l : lights) {
+                float lv[3], att = 1.0f;
+                if (l.type == 3) { // DIRECTIONAL
+                    for (int k = 0; k < 3; ++k)
+                        lv[k] = -l.dir[k];
+                } else {
+                    for (int k = 0; k < 3; ++k)
+                        lv[k] = l.pos[k] - wp[k];
+                    float d = std::sqrt(lv[0] * lv[0] + lv[1] * lv[1] + lv[2] * lv[2]);
+                    if (l.range > 0 && d > l.range)
+                        continue;
+                    float q = l.att[0] + l.att[1] * d + l.att[2] * d * d;
+                    att = q > 0 ? 1.0f / q : 1.0f;
+                    if (d > 0)
+                        for (float &e : lv)
+                            e /= d;
+                    if (l.type == 2) { // SPOT
+                        float rho = -(lv[0] * l.dir[0] + lv[1] * l.dir[1] + lv[2] * l.dir[2]);
+                        if (rho <= l.cos_phi)
+                            att = 0;
+                        else if (rho < l.cos_theta && l.cos_theta > l.cos_phi)
+                            att *= std::pow((rho - l.cos_phi) / (l.cos_theta - l.cos_phi),
+                                            l.falloff > 0 ? l.falloff : 1.0f);
+                    }
+                }
+                for (int k = 0; k < 3; ++k)
+                    rgb[k] += l.ambient[k] * ma[k] * att;
+                float dot = wn[0] * lv[0] + wn[1] * lv[1] + wn[2] * lv[2];
+                if (dot > 0)
+                    for (int k = 0; k < 3; ++k)
+                        rgb[k] += l.diffuse[k] * md[k] * dot * att;
+            }
+            color = pack_color(rgb, md[3]);
+        }
+        if (st.tfactor)
+            color = rs[RS7_TEXTUREFACTOR];
+        if (vfog) {
+            float ez = wp_eye_z(x, y, z, w, vw);
+            float f = 1.0f;
+            switch (rs[RS7_FOGVERTEXMODE]) {
+            case 1:
+                f = std::exp(-fdens * ez);
+                break;
+            case 2:
+                f = std::exp(-(fdens * ez) * (fdens * ez));
+                break;
+            default:
+                f = fend != fstart ? (fend - ez) / (fend - fstart) : 1.0f;
+                break;
+            }
+            uint32_t fa = (uint32_t)std::clamp((int)std::lround(f * 255.0f), 0, 255);
+            spec = (spec & 0x00ffffffu) | fa << 24;
+        }
+        float rec[8];
+        rec[0] = x;
+        rec[1] = y;
+        rec[2] = z;
+        if (src.rhw) {
+            rec[3] = rdf32(p + 12);
+        } else {
+            rec[3] = 0.0f;
+        }
+        memcpy(&rec[4], &color, 4);
+        memcpy(&rec[5], &spec, 4);
+        rec[6] = tu;
+        rec[7] = tv;
+        memcpy(o, rec, 32);
+    }
+    // The texture the draw samples and how, from stage 0.
+    dev->render_state[RS7_TEXTUREHANDLE] = 0;
+    if (st.textured)
+        if (ComObj *t = com_get(dev->bound_texture))
+            dev->render_state[RS7_TEXTUREHANDLE] = t->texture_handle;
+    dev->render_state[RS7_TEXTUREMAPBLEND] = st.blend;
+    return src.rhw ? D3DVT_TLVERTEX : D3DVT_LVERTEX;
+}
+
+ComObj *device7(X86 *c) {
+    ComObj *d = this_device(c);
+    return d && d->device7 ? d : nullptr;
+}
+
+// The texture coordinate set stage 0 reads.
+uint32_t tex_set7(const ComObj *dev) {
+    return dev->texture_stage[11] & 0xffffu;
+}
+
+// One draw from a vertex source: indices (16-bit) are relative to the source.
+void draw7(X86 *c, ComObj *dev, uint32_t prim, const VertexSource &src, uint32_t count,
+           uint32_t indices, uint32_t icount, uint32_t flags) {
+    uint32_t conv = 0;
+    uint32_t type = convert7(dev, src, count, &conv);
+    if (!type)
+        return;
+    submit(c, dev, prim, type, conv, count, indices, icount, flags);
+}
+
+void Device7_DrawPrimitive(X86 *c) {
+    ComObj *dev = device7(c);
+    VertexSource s;
+    if (!dev || !interleaved_source(arg(c, 2), arg(c, 3), arg(c, 4), tex_set7(dev), s)) {
+        com_ret(c, dev ? D3D_OK_ : DDERR_INVALIDOBJECT);
+        return;
+    }
+    draw7(c, dev, arg(c, 1), s, arg(c, 4), 0, 0, arg(c, 5));
+    com_ret(c, D3D_OK_);
+}
+void Device7_DrawIndexedPrimitive(X86 *c) {
+    ComObj *dev = device7(c);
+    VertexSource s;
+    if (!dev || !interleaved_source(arg(c, 2), arg(c, 3), arg(c, 4), tex_set7(dev), s)) {
+        com_ret(c, dev ? D3D_OK_ : DDERR_INVALIDOBJECT);
+        return;
+    }
+    draw7(c, dev, arg(c, 1), s, arg(c, 4), arg(c, 5), arg(c, 6), arg(c, 7));
+    com_ret(c, D3D_OK_);
+}
+
+// D3DDRAWPRIMITIVESTRIDEDDATA: position, normal, diffuse, specular and eight
+// texture coordinate sets, each a (pointer, stride) pair.
+bool strided_source(uint32_t fvf, uint32_t data, uint32_t count, uint32_t tex_set,
+                    VertexSource &s) {
+    FvfLayout l;
+    if (!fvf_layout(fvf, l) || !data || !gm_valid(data, 12 * 8) || !count)
+        return false;
+    auto el = [&](uint32_t k, uint32_t &ptr, uint32_t &stride) {
+        ptr = rd32(data + 8 * k);
+        stride = rd32(data + 8 * k + 4);
+    };
+    s.rhw = l.rhw;
+    el(0, s.pos, s.pos_stride);
+    s.has_normal = l.normal >= 0;
+    if (s.has_normal)
+        el(1, s.normal, s.normal_stride);
+    s.has_diffuse = l.diffuse >= 0;
+    if (s.has_diffuse)
+        el(2, s.diffuse, s.diffuse_stride);
+    s.has_specular = l.specular >= 0;
+    if (s.has_specular)
+        el(3, s.specular, s.specular_stride);
+    s.has_tex = tex_set < l.tex_count;
+    if (s.has_tex)
+        el(4 + tex_set, s.tex, s.tex_stride);
+    // Every element must lie in guest memory for every vertex.
+    auto fits = [&](bool has, uint32_t p, uint32_t st, uint32_t bytes) {
+        return !has || (p && gm_valid(p, (count - 1) * st + bytes));
+    };
+    return fits(true, s.pos, s.pos_stride, 12) &&
+           fits(s.has_normal, s.normal, s.normal_stride, 12) &&
+           fits(s.has_diffuse, s.diffuse, s.diffuse_stride, 4) &&
+           fits(s.has_specular, s.specular, s.specular_stride, 4) &&
+           fits(s.has_tex, s.tex, s.tex_stride, 8);
+}
+void Device7_DrawPrimitiveStrided(X86 *c) {
+    ComObj *dev = device7(c);
+    VertexSource s;
+    if (!dev || !strided_source(arg(c, 2), arg(c, 3), arg(c, 4), tex_set7(dev), s)) {
+        com_ret(c, dev ? D3D_OK_ : DDERR_INVALIDOBJECT);
+        return;
+    }
+    draw7(c, dev, arg(c, 1), s, arg(c, 4), 0, 0, arg(c, 5));
+    com_ret(c, D3D_OK_);
+}
+void Device7_DrawIndexedPrimitiveStrided(X86 *c) {
+    ComObj *dev = device7(c);
+    VertexSource s;
+    if (!dev || !strided_source(arg(c, 2), arg(c, 3), arg(c, 4), tex_set7(dev), s)) {
+        com_ret(c, dev ? D3D_OK_ : DDERR_INVALIDOBJECT);
+        return;
+    }
+    draw7(c, dev, arg(c, 1), s, arg(c, 4), arg(c, 5), arg(c, 6), arg(c, 7));
+    com_ret(c, D3D_OK_);
+}
+// The vertices [start, start + count) of a vertex buffer.
+bool vb_source(ComObj *dev, uint32_t vbp, uint32_t start, uint32_t count, VertexSource &s) {
+    ComObj *vb = vbp ? com_this(vbp) : nullptr;
+    if (!vb || vb->kind != K_D3DVB7 || !count || start > vb->vb_count ||
+        count > vb->vb_count - start)
+        return false;
+    return interleaved_source(vb->vb_fvf, vb->vb_mem + start * vb->vb_stride, count, tex_set7(dev),
+                              s);
+}
+void Device7_DrawPrimitiveVB(X86 *c) {
+    ComObj *dev = device7(c);
+    VertexSource s;
+    if (!dev || !vb_source(dev, arg(c, 2), arg(c, 3), arg(c, 4), s)) {
+        com_ret(c, dev ? D3D_OK_ : DDERR_INVALIDOBJECT);
+        return;
+    }
+    draw7(c, dev, arg(c, 1), s, arg(c, 4), 0, 0, arg(c, 5));
+    com_ret(c, D3D_OK_);
+}
+void Device7_DrawIndexedPrimitiveVB(X86 *c) {
+    ComObj *dev = device7(c);
+    VertexSource s;
+    if (!dev || !vb_source(dev, arg(c, 2), arg(c, 3), arg(c, 4), s)) {
+        com_ret(c, dev ? D3D_OK_ : DDERR_INVALIDOBJECT);
+        return;
+    }
+    draw7(c, dev, arg(c, 1), s, arg(c, 4), arg(c, 5), arg(c, 6), arg(c, 7));
+    com_ret(c, D3D_OK_);
+}
+
+// Every sphere is reported inside every plane: the renderer clips what the
+// game does not cull.
+void Device7_ComputeSphereVisibility(X86 *c) {
+    uint32_t n = arg(c, 3), out = arg(c, 5);
+    if (!device7(c) || (n && (!out || !gm_fits_n(out, n, 4)))) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    for (uint32_t i = 0; i < n; ++i)
+        wr32(out + 4 * i, 0);
+    com_ret(c, D3D_OK_);
+}
+
+void Device7_GetCaps(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t out = arg(c, 1);
+    if (!dev || !out || !gm_valid(out, D3DDEVICEDESC7_SIZE)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    write_device_desc7(out, g_devices7[1]);
+    com_ret(c, D3D_OK_);
+}
+
+void Device7_GetDirect3D(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t out = arg(c, 1);
+    ComObj *d3d = dev && dev->dev_d3d ? com_get(dev->dev_d3d) : nullptr;
+    if (!d3d || !out) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    com_addref(d3d);
+    com_out_ptr(out, com_view(d3d, IF_D3D7));
+    com_ret(c, D3D_OK_);
+}
+
+// The device's one viewport: a viewport object the device owns, made with it.
+ComObj *viewport7(ComObj *dev) {
+    return dev->current_viewport ? com_get(dev->current_viewport) : nullptr;
+}
+void viewport7_fit(ComObj *dev, const ComObj *target) {
+    if (ComObj *v = viewport7(dev)) {
+        v->vp_x = v->vp_y = 0;
+        v->vp_w = target ? target->width : 0;
+        v->vp_h = target ? target->height : 0;
+        v->vp_minz = 0.0f;
+        v->vp_maxz = 1.0f;
+    }
+}
+void Device7_SetRenderTarget(X86 *c) {
+    ComObj *dev = device7(c);
+    Device_SetRenderTarget(c);
+    if (dev && !(c->r[R_EAX] & 0x80000000u))
+        viewport7_fit(dev, com_get(dev->render_target));
+}
+void Device7_GetRenderTarget(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t out = arg(c, 1);
+    ComObj *s = dev && dev->render_target ? com_get(dev->render_target) : nullptr;
+    if (!dev || !out || !s) {
+        if (out && gm_valid(out, 4))
+            com_out_ptr(out, 0);
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    com_addref(s);
+    com_out_ptr(out, com_view(s, IF_DDSURFACE7));
+    com_ret(c, D3D_OK_);
+}
+
+void Device7_Clear(X86 *c) {
+    ComObj *dev = device7(c);
+    ComObj *v = dev ? viewport7(dev) : nullptr;
+    if (!v) {
+        com_ret(c, DDERR_INVALIDOBJECT);
+        return;
+    }
+    // No stencil buffer is advertised; a stencil clear has nothing to clear.
+    viewport_clear_on(c, v, true, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER);
+}
+
+void Device7_SetViewport(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t a = arg(c, 1);
+    ComObj *v = dev ? viewport7(dev) : nullptr;
+    if (!v || !a || !gm_valid(a, D3DVIEWPORT7_SIZE)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    v->vp_x = rd32(a);
+    v->vp_y = rd32(a + 4);
+    v->vp_w = rd32(a + 8);
+    v->vp_h = rd32(a + 12);
+    v->vp_minz = rdf32(a + 16);
+    v->vp_maxz = rdf32(a + 20);
+    com_ret(c, D3D_OK_);
+}
+void Device7_GetViewport(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t a = arg(c, 1);
+    ComObj *v = dev ? viewport7(dev) : nullptr;
+    if (!v || !a || !gm_valid(a, D3DVIEWPORT7_SIZE)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    wr32(a, v->vp_x);
+    wr32(a + 4, v->vp_y);
+    wr32(a + 8, v->vp_w);
+    wr32(a + 12, v->vp_h);
+    wrf32(a + 16, v->vp_minz);
+    wrf32(a + 20, v->vp_maxz);
+    com_ret(c, D3D_OK_);
+}
+
+// World, view and projection go to the recorder; WORLD1..3 and the texture
+// transforms are accepted and not applied (no vertex blending, no texture
+// coordinate transforms).
+void Device7_SetTransform(X86 *c) {
+    if (device7(c) && arg(c, 1) >= D3DTRANSFORMSTATE_MAX && arg(c, 2)) {
+        com_ret(c, D3D_OK_);
+        return;
+    }
+    Device_SetTransform(c);
+}
+void Device7_GetTransform(X86 *c) {
+    uint32_t m = arg(c, 2);
+    if (device7(c) && arg(c, 1) >= D3DTRANSFORMSTATE_MAX && m && gm_valid(m, 64)) {
+        static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        for (int i = 0; i < 16; ++i)
+            wrf32(m + 4u * (uint32_t)i, identity[i]);
+        com_ret(c, D3D_OK_);
+        return;
+    }
+    // A transform never set reads as identity, as on Windows.
+    ComObj *dev = device7(c);
+    uint32_t t = arg(c, 1);
+    if (dev && t && t < D3DTRANSFORMSTATE_MAX && !dev->transform_set[t] && m && gm_valid(m, 64)) {
+        static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        for (int i = 0; i < 16; ++i)
+            wrf32(m + 4u * (uint32_t)i, identity[i]);
+        com_ret(c, D3D_OK_);
+        return;
+    }
+    Device_GetTransform(c);
+}
+void Device7_MultiplyTransform(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t t = arg(c, 1);
+    if (dev && t >= D3DTRANSFORMSTATE_MAX) {
+        com_ret(c, D3D_OK_);
+        return;
+    }
+    if (dev && t && !dev->transform_set[t]) {
+        static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+        memcpy(dev->transform[t], identity, sizeof identity);
+    }
+    Device_MultiplyTransform(c);
+}
+
+void Device7_SetMaterial(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t a = arg(c, 1);
+    if (!dev || !a || !gm_valid(a, D3DMATERIAL7_SIZE)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    dev->material7.assign(gm_ptr(a), gm_ptr(a) + D3DMATERIAL7_SIZE);
+    com_ret(c, D3D_OK_);
+}
+void Device7_GetMaterial(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t a = arg(c, 1);
+    if (!dev || !a || !gm_valid(a, D3DMATERIAL7_SIZE)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    gm_zero(a, D3DMATERIAL7_SIZE);
+    if (dev->material7.size() >= D3DMATERIAL7_SIZE)
+        memcpy(gm_ptr(a), dev->material7.data(), D3DMATERIAL7_SIZE);
+    com_ret(c, D3D_OK_);
+}
+const uint32_t LIGHT7_INDEX_LIMIT = 4096;
+void Device7_SetLight(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t i = arg(c, 1), a = arg(c, 2);
+    if (!dev || i >= LIGHT7_INDEX_LIMIT || !a || !gm_valid(a, D3DLIGHT7_SIZE)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    if (dev->lights7.size() <= i) {
+        dev->lights7.resize(i + 1);
+        dev->lights7_on.resize(i + 1, 0);
+    }
+    dev->lights7[i].assign(gm_ptr(a), gm_ptr(a) + D3DLIGHT7_SIZE);
+    com_ret(c, D3D_OK_);
+}
+void Device7_GetLight(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t i = arg(c, 1), a = arg(c, 2);
+    if (!dev || !a || !gm_valid(a, D3DLIGHT7_SIZE) || i >= dev->lights7.size() ||
+        dev->lights7[i].size() < D3DLIGHT7_SIZE) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    memcpy(gm_ptr(a), dev->lights7[i].data(), D3DLIGHT7_SIZE);
+    com_ret(c, D3D_OK_);
+}
+void Device7_LightEnable(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t i = arg(c, 1);
+    if (!dev || i >= LIGHT7_INDEX_LIMIT) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    if (dev->lights7.size() <= i) {
+        // Enabling a light never set gives the default: a white directional
+        // light pointing down +z.
+        dev->lights7.resize(i + 1);
+        dev->lights7_on.resize(i + 1, 0);
+    }
+    if (dev->lights7[i].size() < D3DLIGHT7_SIZE) {
+        std::vector<uint8_t> l(D3DLIGHT7_SIZE, 0);
+        const uint32_t type = 3;
+        const float one = 1.0f;
+        memcpy(&l[0], &type, 4);
+        for (int k = 0; k < 3; ++k)
+            memcpy(&l[4 + 4 * k], &one, 4);
+        memcpy(&l[72], &one, 4); // direction z
+        dev->lights7[i] = l;
+    }
+    dev->lights7_on[i] = arg(c, 2) ? 1 : 0;
+    com_ret(c, D3D_OK_);
+}
+void Device7_GetLightEnable(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t i = arg(c, 1), out = arg(c, 2);
+    if (!dev || !out || !gm_valid(out, 4) || i >= dev->lights7.size()) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    wr32(out, dev->lights7_on[i] ? 1 : 0);
+    com_ret(c, D3D_OK_);
+}
+
+void Device7_SetRenderState(X86 *c) {
+    Device_SetRenderState(c);
+}
+
+// Textures: stage 0 is what draws; the others are kept for GetTexture.
+void Device7_SetTexture(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t stage = arg(c, 1), ptr = arg(c, 2);
+    ComObj *tex = ptr ? com_this(ptr) : nullptr;
+    if (!dev || stage >= 8 || (ptr && (!tex || tex->kind != K_SURFACE))) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    if (tex) {
+        com_addref(tex);
+        if (!tex->texture_handle) {
+            tex->texture_handle = g_next_texture_handle++;
+            bind_handle(tex->texture_handle, tex->id);
+            d3d_upload_texture(tex);
+        }
+    }
+    if (ComObj *old = com_get(dev->tex7[stage]))
+        com_release(old);
+    dev->tex7[stage] = tex ? tex->id : 0;
+    if (stage == 0)
+        dev->bound_texture = dev->tex7[0];
+    com_ret(c, D3D_OK_);
+}
+void Device7_GetTexture(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t stage = arg(c, 1), out = arg(c, 2);
+    if (!dev || stage >= 8 || !out || !gm_valid(out, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    ComObj *tex = com_get(dev->tex7[stage]);
+    if (tex)
+        com_addref(tex);
+    wr32(out, tex ? com_view(tex, IF_DDSURFACE7) : 0);
+    com_ret(c, D3D_OK_);
+}
+
+uint32_t *stage_states7(ComObj *dev, uint32_t stage) {
+    return stage == 0 ? dev->texture_stage : dev->tss7[stage];
+}
+void Device7_GetTextureStageState(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t stage = arg(c, 1), type = arg(c, 2), out = arg(c, 3);
+    if (!dev || stage >= 8 || !type || type >= 32 || !out || !gm_valid(out, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    wr32(out, stage_states7(dev, stage)[type]);
+    com_ret(c, D3D_OK_);
+}
+void Device7_SetTextureStageState(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t stage = arg(c, 1), type = arg(c, 2), value = arg(c, 3);
+    if (!dev || stage >= 8 || !type || type >= 32) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    stage_states7(dev, stage)[type] = value;
+    if (stage == 0) {
+        switch (type) {
+        case 12: // ADDRESS
+        case 13: // ADDRESSU
+        case 14: // ADDRESSV
+            if (value >= 1 && value <= 4) {
+                if (type != 14)
+                    dev->render_state[D3DRENDERSTATE_TEXTUREADDRESSU] = value;
+                if (type != 13)
+                    dev->render_state[D3DRENDERSTATE_TEXTUREADDRESSV] = value;
+            }
+            break;
+        case 16: // MAGFILTER: D3DTFG_POINT 1, LINEAR 2, the rest filter linearly
+        case 17: // MINFILTER: D3DTFN_POINT 1, LINEAR 2, ANISOTROPIC 3
+            dev->render_state[type == 16 ? D3DRENDERSTATE_TEXTUREMAG : D3DRENDERSTATE_TEXTUREMIN] =
+                value <= 1 ? 1 : 2;
+            break;
+        default:
+            break;
+        }
+    }
+    com_ret(c, D3D_OK_);
+}
+// One pass when the second stage is off; a second stage that would change
+// the colour is reported as a combination the device cannot draw, so a game
+// that asks takes its single-texture path.
+void Device7_ValidateDevice(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t out = arg(c, 1);
+    if (!dev || !out || !gm_valid(out, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    if (dev->tss7[1][1] > 1 || dev->tss7[1][4] > 1) {
+        wr32(out, 0);
+        com_ret(c, 0x88760818u); // D3DERR_TOOMANYOPERATIONS
+        return;
+    }
+    wr32(out, 1);
+    com_ret(c, D3D_OK_);
+}
+
+// --- State blocks. A block records the states of its type when created and
+// whenever captured, and puts them back when applied.
+// D3DSBT_ALL 1, PIXELSTATE 2, VERTEXSTATE 3.
+const uint8_t k_pixel_rs7[] = {7,  8,  9,  10,  14,  15,  16,  19,  20,  23,  24, 25,
+                               26, 27, 36, 37,  38,  47,  52,  53,  54,  55,  56, 57,
+                               58, 59, 60, 128, 129, 130, 131, 132, 133, 134, 135};
+const uint8_t k_vertex_rs7[] = {9,   22,  28,  29,  34,  35,  36,  37,  38,  48,  136, 137,
+                                139, 140, 141, 142, 143, 145, 146, 147, 148, 151, 152};
+struct StateBlock7 {
+    uint32_t type = 1;
+    uint32_t rs[D3D_RENDERSTATE_MAX] = {0};
+    uint32_t tss[8][32] = {{0}};
+    uint32_t tex[8] = {0};
+    float transform[D3DTRANSFORMSTATE_MAX][16] = {{0}};
+    bool transform_set[D3DTRANSFORMSTATE_MAX] = {false};
+    std::vector<uint8_t> material;
+    std::vector<std::vector<uint8_t>> lights;
+    std::vector<uint8_t> lights_on;
+    uint32_t vp[4] = {0};
+    float vpz[2] = {0, 1};
+};
+std::map<uint32_t, StateBlock7> &state_blocks7() {
+    static auto *m = new std::map<uint32_t, StateBlock7>();
+    return *m;
+}
+uint32_t g_next_state_block7 = 1;
+
+bool in_list(const uint8_t *list, size_t n, uint32_t v) {
+    return std::find(list, list + n, (uint8_t)v) != list + n;
+}
+// Copy between the device and a block, for the states the block's type holds.
+void state_block7_transfer(ComObj *dev, StateBlock7 &b, bool capture) {
+    const bool all = b.type == 1, pixel = b.type == 2, vertex = b.type == 3;
+    for (uint32_t i = 0; i < D3D_RENDERSTATE_MAX; ++i) {
+        bool mine = all || (pixel && in_list(k_pixel_rs7, sizeof k_pixel_rs7, i)) ||
+                    (vertex && in_list(k_vertex_rs7, sizeof k_vertex_rs7, i));
+        if (!mine)
+            continue;
+        if (capture)
+            b.rs[i] = dev->render_state[i];
+        else
+            dev->render_state[i] = b.rs[i];
+    }
+    for (uint32_t s = 0; s < 8; ++s) {
+        uint32_t *st = stage_states7(dev, s);
+        for (uint32_t t = 1; t < 32; ++t) {
+            // TEXCOORDINDEX (11) and TEXTURETRANSFORMFLAGS (24) are vertex
+            // state; every other stage state is pixel state.
+            bool vstate = t == 11 || t == 24;
+            if (!(all || (pixel && !vstate) || (vertex && vstate)))
+                continue;
+            if (capture)
+                b.tss[s][t] = st[t];
+            else
+                st[t] = b.tss[s][t];
+        }
+    }
+    if (all) {
+        for (uint32_t s = 0; s < 8; ++s) {
+            if (capture) {
+                b.tex[s] = dev->tex7[s];
+            } else if (b.tex[s] != dev->tex7[s]) {
+                ComObj *t = com_get(b.tex[s]);
+                if (t)
+                    com_addref(t);
+                if (ComObj *old = com_get(dev->tex7[s]))
+                    com_release(old);
+                dev->tex7[s] = t ? t->id : 0;
+            }
+        }
+        dev->bound_texture = dev->tex7[0];
+        if (capture) {
+            memcpy(b.transform, dev->transform, sizeof b.transform);
+            memcpy(b.transform_set, dev->transform_set, sizeof b.transform_set);
+        } else {
+            memcpy(dev->transform, b.transform, sizeof b.transform);
+            memcpy(dev->transform_set, b.transform_set, sizeof b.transform_set);
+        }
+        if (ComObj *v = viewport7(dev)) {
+            if (capture) {
+                b.vp[0] = v->vp_x, b.vp[1] = v->vp_y, b.vp[2] = v->vp_w, b.vp[3] = v->vp_h;
+                b.vpz[0] = v->vp_minz, b.vpz[1] = v->vp_maxz;
+            } else {
+                v->vp_x = b.vp[0], v->vp_y = b.vp[1], v->vp_w = b.vp[2], v->vp_h = b.vp[3];
+                v->vp_minz = b.vpz[0], v->vp_maxz = b.vpz[1];
+            }
+        }
+    }
+    if (all || vertex) {
+        if (capture) {
+            b.material = dev->material7;
+            b.lights = dev->lights7;
+            b.lights_on = dev->lights7_on;
+        } else {
+            dev->material7 = b.material;
+            dev->lights7 = b.lights;
+            dev->lights7_on = b.lights_on;
+        }
+    }
+}
+void Device7_CreateStateBlock(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t type = arg(c, 1), out = arg(c, 2);
+    if (!dev || type < 1 || type > 3 || !out || !gm_valid(out, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    uint32_t h = g_next_state_block7++;
+    StateBlock7 &b = state_blocks7()[h];
+    b.type = type;
+    state_block7_transfer(dev, b, true);
+    wr32(out, h);
+    com_ret(c, D3D_OK_);
+}
+void state_block7_call(X86 *c, bool capture) {
+    ComObj *dev = device7(c);
+    auto it = state_blocks7().find(arg(c, 1));
+    if (!dev || it == state_blocks7().end()) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    state_block7_transfer(dev, it->second, capture);
+    com_ret(c, D3D_OK_);
+}
+void Device7_ApplyStateBlock(X86 *c) {
+    state_block7_call(c, false);
+}
+void Device7_CaptureStateBlock(X86 *c) {
+    state_block7_call(c, true);
+}
+void Device7_DeleteStateBlock(X86 *c) {
+    if (!device7(c) || !state_blocks7().erase(arg(c, 1))) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    com_ret(c, D3D_OK_);
+}
+// Recording a block between Begin and End is approximated by a block of
+// every state as it stands at End.
+void Device7_BeginStateBlock(X86 *c) {
+    log_once("d3d7.sbrecord", "d3d7: BeginStateBlock: the block records all states at End");
+    com_ret(c, device7(c) ? D3D_OK_ : DDERR_INVALIDOBJECT);
+}
+void Device7_EndStateBlock(X86 *c) {
+    ComObj *dev = device7(c);
+    uint32_t out = arg(c, 1);
+    if (!dev || !out || !gm_valid(out, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    uint32_t h = g_next_state_block7++;
+    StateBlock7 &b = state_blocks7()[h];
+    b.type = 1;
+    state_block7_transfer(dev, b, true);
+    wr32(out, h);
+    com_ret(c, D3D_OK_);
+}
+
+void Device7_PreLoad(X86 *c) {
+    com_ret(c, device7(c) ? D3D_OK_ : DDERR_INVALIDOBJECT);
+}
+void Device7_SetClipPlane(X86 *c) {
+    com_ret(c, device7(c) ? D3D_OK_ : DDERR_INVALIDOBJECT);
+}
+void Device7_GetClipPlane(X86 *c) {
+    uint32_t out = arg(c, 2);
+    if (!device7(c) || !out || !gm_valid(out, 16)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    gm_zero(out, 16);
+    com_ret(c, D3D_OK_);
+}
+DX_STUB(Device7_Load, DDERR_UNSUPPORTED)
+void Device7_GetInfo(X86 *c) {
+    com_ret(c, 1); // S_FALSE: no device statistics in a retail runtime
+}
+
+const ComMethod g_device7[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"GetCaps", 2, Device7_GetCaps},
+    {"EnumTextureFormats", 3, Device_EnumTextureFormats},
+    {"BeginScene", 1, Device_BeginScene},
+    {"EndScene", 1, Device_EndScene},
+    {"GetDirect3D", 2, Device7_GetDirect3D},
+    {"SetRenderTarget", 3, Device7_SetRenderTarget},
+    {"GetRenderTarget", 2, Device7_GetRenderTarget},
+    {"Clear", 7, Device7_Clear},
+    {"SetTransform", 3, Device7_SetTransform},
+    {"GetTransform", 3, Device7_GetTransform},
+    {"SetViewport", 2, Device7_SetViewport},
+    {"MultiplyTransform", 3, Device7_MultiplyTransform},
+    {"GetViewport", 2, Device7_GetViewport},
+    {"SetMaterial", 2, Device7_SetMaterial},
+    {"GetMaterial", 2, Device7_GetMaterial},
+    {"SetLight", 3, Device7_SetLight},
+    {"GetLight", 3, Device7_GetLight},
+    {"SetRenderState", 3, Device7_SetRenderState},
+    {"GetRenderState", 3, Device_GetRenderState},
+    {"BeginStateBlock", 1, Device7_BeginStateBlock},
+    {"EndStateBlock", 2, Device7_EndStateBlock},
+    {"PreLoad", 2, Device7_PreLoad},
+    {"DrawPrimitive", 6, Device7_DrawPrimitive},
+    {"DrawIndexedPrimitive", 8, Device7_DrawIndexedPrimitive},
+    {"SetClipStatus", 2, Device_SetClipStatus},
+    {"GetClipStatus", 2, Device_GetClipStatus},
+    {"DrawPrimitiveStrided", 6, Device7_DrawPrimitiveStrided},
+    {"DrawIndexedPrimitiveStrided", 8, Device7_DrawIndexedPrimitiveStrided},
+    {"DrawPrimitiveVB", 6, Device7_DrawPrimitiveVB},
+    {"DrawIndexedPrimitiveVB", 8, Device7_DrawIndexedPrimitiveVB},
+    {"ComputeSphereVisibility", 6, Device7_ComputeSphereVisibility},
+    {"GetTexture", 3, Device7_GetTexture},
+    {"SetTexture", 3, Device7_SetTexture},
+    {"GetTextureStageState", 4, Device7_GetTextureStageState},
+    {"SetTextureStageState", 4, Device7_SetTextureStageState},
+    {"ValidateDevice", 2, Device7_ValidateDevice},
+    {"ApplyStateBlock", 2, Device7_ApplyStateBlock},
+    {"CaptureStateBlock", 2, Device7_CaptureStateBlock},
+    {"DeleteStateBlock", 2, Device7_DeleteStateBlock},
+    {"CreateStateBlock", 3, Device7_CreateStateBlock},
+    {"Load", 6, Device7_Load},
+    {"LightEnable", 3, Device7_LightEnable},
+    {"GetLightEnable", 3, Device7_GetLightEnable},
+    {"SetClipPlane", 3, Device7_SetClipPlane},
+    {"GetClipPlane", 3, Device7_GetClipPlane},
+    {"GetInfo", 4, Device7_GetInfo},
+};
+
+// --- IDirect3DVertexBuffer7
+void VB7_Lock(X86 *c) {
+    ComObj *vb = this_vb7(c);
+    uint32_t ptr = arg(c, 2), size = arg(c, 3);
+    if (!vb || !ptr || !gm_valid(ptr, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    wr32(ptr, vb->vb_mem);
+    if (size && gm_valid(size, 4))
+        wr32(size, vb->vb_count * vb->vb_stride);
+    ++vb->vb_locks;
+    com_ret(c, D3D_OK_);
+}
+void VB7_Unlock(X86 *c) {
+    ComObj *vb = this_vb7(c);
+    if (!vb) {
+        com_ret(c, DDERR_INVALIDOBJECT);
+        return;
+    }
+    if (vb->vb_locks)
+        --vb->vb_locks;
+    com_ret(c, D3D_OK_);
+}
+void VB7_GetVertexBufferDesc(X86 *c) {
+    ComObj *vb = this_vb7(c);
+    uint32_t out = arg(c, 1);
+    if (!vb || !out || !gm_valid(out, 16)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    wr32(out, 16);
+    wr32(out + 4, 0x800); // D3DVBCAPS_SYSTEMMEMORY
+    wr32(out + 8, vb->vb_fvf);
+    wr32(out + 12, vb->vb_count);
+    com_ret(c, D3D_OK_);
+}
+void VB7_Optimize(X86 *c) {
+    com_ret(c, this_vb7(c) ? D3D_OK_ : DDERR_INVALIDOBJECT);
+}
+// ProcessVertices(op, destIndex, count, srcBuffer, srcIndex, device, flags):
+// the source's positions through the device's world, view and projection and
+// its viewport into the destination's screen-space (XYZRHW) records; colours
+// and the first texture coordinates are copied where both formats have them.
+// D3DVOP_LIGHT lights them as a draw would. Games use it to find where a 3D
+// point lands on screen.
+void VB7_ProcessVertices(X86 *c) {
+    ComObj *dst = this_vb7(c);
+    uint32_t op = arg(c, 1), di = arg(c, 2), n = arg(c, 3), sp = arg(c, 4), si = arg(c, 5);
+    ComObj *src = sp ? com_this(sp) : nullptr;
+    ComObj *dev = arg(c, 6) ? com_this(arg(c, 6)) : nullptr;
+    FvfLayout ld, ls;
+    if (!dst || !src || src->kind != K_D3DVB7 || !dev || dev->kind != K_D3DDEVICE ||
+        !fvf_layout(dst->vb_fvf, ld) || !fvf_layout(src->vb_fvf, ls) || ls.rhw ||
+        di > dst->vb_count || n > dst->vb_count - di || si > src->vb_count ||
+        n > src->vb_count - si) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    if (!(op & 1)) { // no D3DVOP_TRANSFORM: nothing this can usefully do
+        com_ret(c, D3D_OK_);
+        return;
+    }
+    static const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float m[16], wv[16];
+    // Row-major D3D matrices: clip = p * world * view * projection.
+    auto mul = [](const float *a, const float *b, float *o) {
+        for (int r = 0; r < 4; ++r)
+            for (int col = 0; col < 4; ++col) {
+                float v = 0;
+                for (int k = 0; k < 4; ++k)
+                    v += a[r * 4 + k] * b[k * 4 + col];
+                o[r * 4 + col] = v;
+            }
+    };
+    mul(dev->transform_set[1] ? dev->transform[1] : identity,
+        dev->transform_set[2] ? dev->transform[2] : identity, wv);
+    mul(wv, dev->transform_set[3] ? dev->transform[3] : identity, m);
+    const ComObj *vp = viewport7(dev);
+    const float vx = vp ? (float)vp->vp_x : 0, vy = vp ? (float)vp->vp_y : 0;
+    const float vw = vp ? (float)vp->vp_w : 640, vh = vp ? (float)vp->vp_h : 480;
+    const float minz = vp ? vp->vp_minz : 0, maxz = vp ? vp->vp_maxz : 1;
+    // Lit colours, when asked, come from the same pipeline a draw uses.
+    uint32_t lit = 0;
+    if ((op & 4) && ld.diffuse >= 0) {
+        VertexSource vs;
+        if (interleaved_source(src->vb_fvf, src->vb_mem + si * src->vb_stride, n, tex_set7(dev),
+                               vs)) {
+            uint32_t saved[2] = {dev->render_state[RS7_TEXTUREHANDLE],
+                                 dev->render_state[RS7_TEXTUREMAPBLEND]};
+            if (!convert7(dev, vs, n, &lit))
+                lit = 0;
+            dev->render_state[RS7_TEXTUREHANDLE] = saved[0];
+            dev->render_state[RS7_TEXTUREMAPBLEND] = saved[1];
+        }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t a = src->vb_mem + (si + i) * src->vb_stride;
+        const uint32_t b = dst->vb_mem + (di + i) * dst->vb_stride;
+        const float x = rdf32(a), y = rdf32(a + 4), z = rdf32(a + 8);
+        float o[4];
+        for (int k = 0; k < 4; ++k)
+            o[k] = x * m[0 * 4 + k] + y * m[1 * 4 + k] + z * m[2 * 4 + k] + m[3 * 4 + k];
+        const float rhw = o[3] != 0 ? 1.0f / o[3] : 0.0f;
+        wrf32(b, vx + (o[0] * rhw * 0.5f + 0.5f) * vw);
+        wrf32(b + 4, vy + (0.5f - o[1] * rhw * 0.5f) * vh);
+        wrf32(b + 8, minz + o[2] * rhw * (maxz - minz));
+        if (ld.rhw)
+            wrf32(b + 12, rhw);
+        if (ld.diffuse >= 0)
+            wr32(b + ld.diffuse, lit               ? rd32(lit + i * 32 + 16)
+                                 : ls.diffuse >= 0 ? rd32(a + ls.diffuse)
+                                                   : 0xffffffffu);
+        if (ld.specular >= 0)
+            wr32(b + ld.specular, ls.specular >= 0 ? rd32(a + ls.specular) : 0);
+        for (uint32_t t = 0; t < ld.tex_count && t < ls.tex_count; ++t) {
+            wr32(b + ld.tex[t], rd32(a + ls.tex[t]));
+            wr32(b + ld.tex[t] + 4, rd32(a + ls.tex[t] + 4));
+        }
+    }
+    com_ret(c, D3D_OK_);
+}
+void VB7_ProcessVerticesStrided(X86 *c) {
+    log_once("d3d7.processverticesstrided",
+             "d3d7: IDirect3DVertexBuffer7::ProcessVerticesStrided is not implemented");
+    com_ret(c, DDERR_UNSUPPORTED);
+}
+const ComMethod g_vb7[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"Lock", 4, VB7_Lock},
+    {"Unlock", 1, VB7_Unlock},
+    {"ProcessVertices", 8, VB7_ProcessVertices},
+    {"GetVertexBufferDesc", 2, VB7_GetVertexBufferDesc},
+    {"Optimize", 3, VB7_Optimize},
+    {"ProcessVerticesStrided", 8, VB7_ProcessVerticesStrided},
+};
+void vb7_destroy(ComObj *vb) {
+    if (vb->vb_mem)
+        heap_free(vb->vb_mem);
+    vb->vb_mem = 0;
+}
+
+// --- IDirect3D7 (a view on the DirectDraw object)
+void D3D7_EnumDevices(X86 *c) {
+    uint32_t cb = arg(c, 1), ctx = arg(c, 2);
+    if (!this_d3d(c) || !cb) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    for (const Dev7Entry &e : g_devices7) {
+        uint32_t base = scratch(128 + 128 + D3DDEVICEDESC7_SIZE);
+        if (!base)
+            break;
+        uint32_t desc = base, name = base + 128, dd = base + 256;
+        gm_put_str(desc, e.desc, 128);
+        gm_put_str(name, e.name, 128);
+        write_device_desc7(dd, e);
+        if (guest_call(c, cb, desc, name, dd, ctx) != DDENUMRET_OK)
+            break;
+    }
+    com_ret(c, D3D_OK_);
+}
+
+void D3D7_CreateDevice(X86 *c) {
+    ComObj *d3d = this_d3d(c);
+    uint32_t guid = arg(c, 1), surf = arg(c, 2), out = arg(c, 3);
+    if (!d3d || !out || !gm_valid(out, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    com_out_ptr(out, 0);
+    ComObj *target = surf ? com_this(surf) : nullptr;
+    if (!target || target->kind != K_SURFACE) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    bool known = false;
+    for (const Dev7Entry &e : g_devices7)
+        known |= guid_equals(guid, e.guid);
+    if (!known) {
+        com_ret(c, DDERR_NOTFOUND);
+        return;
+    }
+    ComObj *dev = com_new(K_D3DDEVICE);
+    dev->device7 = true;
+    ddraw_note_device(1);
+    dev->dev_d3d = d3d->id;
+    dev->render_target = target->id;
+    com_addref(target);
+    set_render_target(target);
+    // The device's viewport, the whole target until SetViewport.
+    ComObj *vp = com_new(K_VIEWPORT);
+    vp->vp_device = dev->id;
+    dev->viewports.push_back(vp->id);
+    dev->current_viewport = vp->id;
+    viewport7_fit(dev, target);
+
+    // Direct3D 7's defaults (Wine's d3d_device_create and the DirectX 7 SDK).
+    uint32_t *rs = dev->render_state;
+    rs[D3DRENDERSTATE_ZENABLE] = target->zbuffer_obj ? 1 : 0;
+    rs[D3DRENDERSTATE_ZWRITEENABLE] = 1;
+    rs[D3DRENDERSTATE_ZFUNC] = 4;     // LESSEQUAL
+    rs[D3DRENDERSTATE_FILLMODE] = 3;  // SOLID
+    rs[D3DRENDERSTATE_SHADEMODE] = 2; // GOURAUD
+    rs[D3DRENDERSTATE_CULLMODE] = 3;  // CCW
+    rs[D3DRENDERSTATE_SRCBLEND] = 2;  // ONE
+    rs[D3DRENDERSTATE_DESTBLEND] = 1; // ZERO
+    rs[D3DRENDERSTATE_ALPHAFUNC] = 8; // ALWAYS
+    rs[D3DRENDERSTATE_TEXTUREMAG] = 1;
+    rs[D3DRENDERSTATE_TEXTUREMIN] = 1;
+    rs[D3DRENDERSTATE_TEXTUREADDRESSU] = 1;
+    rs[D3DRENDERSTATE_TEXTUREADDRESSV] = 1;
+    rs[RS7_TEXTUREMAPBLEND] = 2;
+    rs[RS7_TEXTUREFACTOR] = 0xffffffffu;
+    rs[136] = 1; // CLIPPING
+    rs[RS7_LIGHTING] = 1;
+    rs[RS7_COLORVERTEX] = 1;
+    rs[RS7_DIFFUSEMATERIALSOURCE] = 1;  // COLOR1
+    rs[RS7_SPECULARMATERIALSOURCE] = 2; // COLOR2
+    rs[RS7_AMBIENTMATERIALSOURCE] = 0;  // MATERIAL
+    rs[RS7_EMISSIVEMATERIALSOURCE] = 0;
+    const float one = 1.0f;
+    memcpy(&rs[RS7_FOGEND], &one, 4);
+    memcpy(&rs[RS7_FOGDENSITY], &one, 4);
+    for (uint32_t s = 0; s < 8; ++s) {
+        uint32_t *t = stage_states7(dev, s);
+        t[1] = s == 0 ? 4 : 1; // COLOROP: MODULATE on stage 0, else DISABLE
+        t[2] = t[5] = 2;       // ARG1 = TEXTURE
+        t[3] = t[6] = 1;       // ARG2 = CURRENT
+        t[4] = s == 0 ? 2 : 1; // ALPHAOP: SELECTARG1 on stage 0, else DISABLE
+        t[11] = s;             // TEXCOORDINDEX
+        t[12] = t[13] = t[14] = 1;
+        t[16] = t[17] = t[18] = 1;
+    }
+    uint32_t view = com_view(dev, IF_D3DDEVICE7);
+    if (!view) {
+        com_release(dev);
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    com_out_ptr(out, view);
+    LOGV("d3d7: created a device on the %ux%ux%u surface #%u", target->width, target->height,
+         target->bpp, target->id);
+    com_ret(c, D3D_OK_);
+}
+
+void D3D7_CreateVertexBuffer(X86 *c) {
+    uint32_t desc = arg(c, 1), out = arg(c, 2);
+    if (!this_d3d(c) || !desc || !gm_valid(desc, 16) || !out || !gm_valid(out, 4)) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    wr32(out, 0);
+    FvfLayout l;
+    uint32_t fvf = rd32(desc + 8), count = rd32(desc + 12);
+    if (!fvf_layout(fvf, l) || !count || count > 0x100000u) {
+        com_ret(c, DDERR_INVALIDPARAMS);
+        return;
+    }
+    ComObj *vb = com_new(K_D3DVB7);
+    vb->vb_fvf = fvf;
+    vb->vb_count = count;
+    vb->vb_stride = l.stride;
+    vb->vb_mem = heap_alloc(count * l.stride, true, 16);
+    uint32_t view = vb->vb_mem ? com_view(vb, IF_D3DVERTEXBUFFER7) : 0;
+    if (!view) {
+        com_release(vb);
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    com_out_ptr(out, view);
+    com_ret(c, D3D_OK_);
+}
+
+// The depth formats of every DirectX 7 device, the transform-and-lighting
+// HAL's included.
+void D3D7_EnumZBufferFormats(X86 *c) {
+    uint32_t cb = arg(c, 2), ctx = arg(c, 3);
+    bool known = false;
+    for (const Dev7Entry &e : g_devices7)
+        known |= guid_equals(arg(c, 1), e.guid);
+    if (!this_d3d(c) || !cb || !known) {
+        if (!known && arg(c, 1) && gm_valid(arg(c, 1), 16))
+            LOGW("d3d7: EnumZBufferFormats for device %08x-..., which is not one of ours",
+                 rd32(arg(c, 1)));
+        com_ret(c, known ? DDERR_INVALIDPARAMS : DDERR_NOTFOUND);
+        return;
+    }
+    uint32_t pf = scratch(DDPF_SIZE);
+    if (!pf) {
+        com_ret(c, E_OUTOFMEMORY);
+        return;
+    }
+    wr32(pf, DDPF_SIZE);
+    wr32(pf + 4, DDPF_ZBUFFER);
+    wr32(pf + 12, 16);
+    wr32(pf + 20, 0xffff);
+    guest_call(c, cb, pf, ctx);
+    com_ret(c, D3D_OK_);
+}
+
+const ComMethod g_d3d7[] = {
+    {"QueryInterface", 3, com_QueryInterface},
+    {"AddRef", 1, com_AddRef},
+    {"Release", 1, com_Release},
+    {"EnumDevices", 3, D3D7_EnumDevices},
+    {"CreateDevice", 4, D3D7_CreateDevice},
+    {"CreateVertexBuffer", 4, D3D7_CreateVertexBuffer},
+    {"EnumZBufferFormats", 4, D3D7_EnumZBufferFormats},
+    {"EvictManagedTextures", 1, D3D3_EvictManagedTextures},
+};
+
 void device_destroy(ComObj *dev) {
-    if (ComObj *t = com_get(dev->bound_texture))
+    if (dev->device7) {
+        // Version 7 holds one reference per stage; stage 0's is tex7[0].
+        for (uint32_t &id : dev->tex7) {
+            if (ComObj *t = com_get(id))
+                com_release(t);
+            id = 0;
+        }
+    } else if (ComObj *t = com_get(dev->bound_texture)) {
         com_release(t);
+    }
     dev->bound_texture = 0;
     ddraw_note_device(0);
     for (uint32_t id : dev->viewports) {
@@ -2477,7 +5186,7 @@ void viewport_destroy(ComObj *v) {
 // the same object seen as a texture; com.cpp handles that through the view
 // table, so the hook only has to allow it.
 ComObj *surface_qi(ComObj *self, ComIface want) {
-    if (want == IF_D3DTEXTURE2)
+    if (want == IF_D3DTEXTURE2 || want == IF_D3DTEXTURE)
         return self;
     return nullptr;
 }
@@ -2634,6 +5343,9 @@ void d3d_reset() {
     // The scratch block, the immediate-mode vertex buffer and every handle
     // mapping addressed the arena mem_init discarded.
     g_scratch = 0;
+    g_conv7 = 0;
+    g_conv7_size = 0;
+    state_blocks7().clear();
     g_scratch_size = 0;
     g_im_buffer = 0;
     g_im_capacity = 0;
@@ -2703,6 +5415,38 @@ void d3d_register() {
     com_register_iid(IF_D3DMATERIAL2, IID_IDirect3DMaterial2_);
     com_register_iid(IF_D3DLIGHT, IID_IDirect3DLight_);
     com_register_iid(IF_D3DTEXTURE2, IID_IDirect3DTexture2_);
+
+    // Version 1: execute buffers. The viewport's methods are a prefix of
+    // Viewport2's, so it shares that table.
+    com_define(IF_D3DDEVICE, "DDRAW.dll", "IDirect3DDevice", g_device1, std::size(g_device1));
+    com_define(IF_D3DVIEWPORT, "DDRAW.dll", "IDirect3DViewport", g_viewport2, 16);
+    com_define(IF_D3DMATERIAL, "DDRAW.dll", "IDirect3DMaterial", g_material1,
+               std::size(g_material1));
+    com_define(IF_D3DTEXTURE, "DDRAW.dll", "IDirect3DTexture", g_texture1, std::size(g_texture1));
+    com_define(IF_D3DEXECUTEBUFFER, "DDRAW.dll", "IDirect3DExecuteBuffer", g_execbuf,
+               std::size(g_execbuf));
+    com_bind(IF_D3DDEVICE, K_D3DDEVICE);
+    com_bind(IF_D3DVIEWPORT, K_VIEWPORT);
+    com_bind(IF_D3DMATERIAL, K_MATERIAL);
+    com_bind(IF_D3DTEXTURE, K_SURFACE);
+    com_bind(IF_D3DEXECUTEBUFFER, K_EXECBUF);
+    com_register_iid(IF_D3DDEVICE, IID_IDirect3DDevice_);
+    com_register_iid(IF_D3DVIEWPORT, IID_IDirect3DViewport_);
+    com_register_iid(IF_D3DMATERIAL, IID_IDirect3DMaterial_);
+    com_register_iid(IF_D3DTEXTURE, IID_IDirect3DTexture_);
+    com_register_iid(IF_D3DEXECUTEBUFFER, IID_IDirect3DExecuteBuffer_);
+    com_set_destructor(K_EXECBUF, execbuf_destroy);
+
+    com_define(IF_D3D7, "DDRAW.dll", "IDirect3D7", g_d3d7, std::size(g_d3d7));
+    com_define(IF_D3DDEVICE7, "DDRAW.dll", "IDirect3DDevice7", g_device7, std::size(g_device7));
+    com_define(IF_D3DVERTEXBUFFER7, "DDRAW.dll", "IDirect3DVertexBuffer7", g_vb7, std::size(g_vb7));
+    com_bind(IF_D3D7, K_DDRAW);
+    com_bind(IF_D3DDEVICE7, K_D3DDEVICE);
+    com_bind(IF_D3DVERTEXBUFFER7, K_D3DVB7);
+    com_register_iid(IF_D3D7, IID_IDirect3D7_);
+    com_register_iid(IF_D3DDEVICE7, IID_IDirect3DDevice7_);
+    com_register_iid(IF_D3DVERTEXBUFFER7, IID_IDirect3DVertexBuffer7_);
+    com_set_destructor(K_D3DVB7, vb7_destroy);
 
     com_set_destructor(K_D3DDEVICE, device_destroy);
     com_set_destructor(K_VIEWPORT, viewport_destroy);
@@ -2775,4 +5519,8 @@ extern "C" uint64_t host_sprite_frame_id() {
 extern "C" uint32_t host_sprite_texture_revision(uint32_t handle) {
     ComObj *surface = object_for_handle(handle);
     return surface ? ddraw_surface_revision(surface->id) : 0;
+}
+
+uint32_t d3d_render_target_id() {
+    return g_render_target;
 }

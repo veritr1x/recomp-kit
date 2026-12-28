@@ -2,6 +2,7 @@
 // is forwarded only when its argument layout and implemented behavior match;
 // differing structures and unsupported operations are handled here explicitly.
 #include "dx.h"
+#include "game_config.h"
 #include "d3d9_api.h"
 #include "d3d8_program.h"
 #include "d3d9_raster.h"
@@ -132,7 +133,10 @@ void D8_CheckDeviceType(X86 *c) {
 }
 void D8_CheckDeviceFormat(X86 *c) {
     const uint32_t usage = arg(c, 4), type = arg(c, 5), format = arg(c, 6);
+    // [direct3d] compressed_textures = false hides the DXT formats.
+    const bool dxt = (format & 0x00ffffffu) == 0x00545844u;
     const bool allowed = !arg(c, 1) && arg(c, 2) == 1 && (type == 1 || type == 3 || type == 5) &&
+                         (RECOMP_COMPRESSED_TEXTURES || !dxt) &&
                          ((usage & 2)   ? depth_format(format)
                           : (usage & 1) ? color_format(format)
                                         : texture_format(format));
@@ -459,7 +463,7 @@ void D8_SetTextureStageState(X86 *c) {
         pipeline.sampler_state[stage][sampler] = value;
         pipeline.states_changed();
     } else
-        pipeline.tss[stage][type] = value;
+        shared(c, IF_D3DDEVICE9, "SetTextureStageState"); // also what the generator reads as set
     com_ret(c, 0);
 }
 void D8_GetTextureStageState(X86 *c) {
@@ -766,8 +770,19 @@ bool prepare_draw(ComObj *dev) {
         }
         std::string why;
         if (!d8::fixed_programs(state.layout, generation, dev->width, dev->height, &fixed, &why)) {
-            log_once(why.c_str(), "d3d8: %s", why.c_str());
-            return false;
+            if (state.vertex || state.pixel) {
+                log_once(why.c_str(), "d3d8: %s", why.c_str());
+                return false;
+            }
+            // What this generator does not cover (lighting, vertex fog) the
+            // Direct3D 9 fixed-function programs draw: no programs bound
+            // sends the draw to them (gpu_draw in d3d9.cpp).
+            log_once(why.c_str(), "d3d8: %s here; drawn by the version 9 fixed-function programs",
+                     why.c_str());
+            pipeline.vs = D9ShaderBytes{};
+            pipeline.ps = D9ShaderBytes{};
+            pipeline.vs_key = pipeline.ps_key = 0;
+            return true;
         }
     }
     auto bind = [](D9ShaderBytes &slot, uint64_t &key, const std::vector<uint8_t> &bytes) {
@@ -1119,8 +1134,38 @@ DX_STUB(IF_D3DDEVICE8_GetRasterStatus, UNAVAILABLE)
 DX_STUB(IF_D3DDEVICE8_SetGammaRamp, UNAVAILABLE)
 DX_STUB(IF_D3DDEVICE8_GetGammaRamp, UNAVAILABLE)
 DX_STUB(IF_D3DDEVICE8_CreateVolumeTexture, UNAVAILABLE)
-DX_STUB(IF_D3DDEVICE8_CopyRects, UNAVAILABLE)
-DX_STUB(IF_D3DDEVICE8_UpdateTexture, UNAVAILABLE)
+// CopyRects(src, rects, count, dst, points): surfaces of one format, no
+// stretching. No rects copies the whole source to the same place.
+void IF_D3DDEVICE8_CopyRects(X86 *c) {
+    ComObj *src = com_this(arg(c, 1)), *dst = com_this(arg(c, 4));
+    const uint32_t rects = arg(c, 2), count = rects ? arg(c, 3) : 0, points = arg(c, 5);
+    if (!device8(c) || !src || !dst || src->kind != K_D3D9SURFACE || dst->kind != K_D3D9SURFACE ||
+        count > 4096 || (rects && !output(rects, count * 16)) ||
+        (rects && points && !output(points, count * 8))) {
+        com_ret(c, INVALID);
+        return;
+    }
+    std::vector<int32_t> r(size_t(count) * 4), at(size_t(count) * 2);
+    for (uint32_t i = 0; i < count * 4; ++i)
+        r[i] = int32_t(rd32(rects + 4 * i));
+    for (uint32_t i = 0; rects && points && i < count * 2; ++i)
+        at[i] = int32_t(rd32(points + 4 * i));
+    const bool done = d9_api_copy_rects(
+        src, rects ? reinterpret_cast<const int32_t (*)[4]>(r.data()) : nullptr,
+        rects && points ? reinterpret_cast<const int32_t (*)[2]>(at.data()) : nullptr, count, dst);
+    com_ret(c, done ? 0 : INVALID);
+}
+// UpdateTexture(src, dst): a system-memory texture's levels into the one the
+// game draws with.
+void IF_D3DDEVICE8_UpdateTexture(X86 *c) {
+    ComObj *src = com_this(arg(c, 1)), *dst = com_this(arg(c, 2));
+    const bool done = device8(c) && d9_api_update_texture(src, dst);
+    if (!done && src && dst)
+        log_once("d3d8.update_texture",
+                 "d3d8: UpdateTexture %ux%u format %u -> %ux%u format %u refused", src->width,
+                 src->height, src->rmask, dst->width, dst->height, dst->rmask);
+    com_ret(c, done ? 0 : INVALID);
+}
 DX_STUB(IF_D3DDEVICE8_GetFrontBuffer, UNAVAILABLE)
 void IF_D3DDEVICE8_BeginScene(X86 *c) {
     shared(c, IF_D3DDEVICE9, "BeginScene");
@@ -1141,12 +1186,26 @@ void IF_D3DDEVICE8_SetViewport(X86 *c) {
 void IF_D3DDEVICE8_GetViewport(X86 *c) {
     shared(c, IF_D3DDEVICE9, "GetViewport");
 }
-DX_STUB(IF_D3DDEVICE8_SetMaterial, UNAVAILABLE)
-DX_STUB(IF_D3DDEVICE8_GetMaterial, UNAVAILABLE)
-DX_STUB(IF_D3DDEVICE8_SetLight, UNAVAILABLE)
-DX_STUB(IF_D3DDEVICE8_GetLight, UNAVAILABLE)
-DX_STUB(IF_D3DDEVICE8_LightEnable, UNAVAILABLE)
-DX_STUB(IF_D3DDEVICE8_GetLightEnable, UNAVAILABLE)
+// D3DMATERIAL8 and D3DLIGHT8 are laid out as their version 9 namesakes. A
+// lit draw is drawn by Direct3D 9's fixed-function programs (prepare_draw).
+void IF_D3DDEVICE8_SetMaterial(X86 *c) {
+    shared(c, IF_D3DDEVICE9, "SetMaterial");
+}
+void IF_D3DDEVICE8_GetMaterial(X86 *c) {
+    shared(c, IF_D3DDEVICE9, "GetMaterial");
+}
+void IF_D3DDEVICE8_SetLight(X86 *c) {
+    shared(c, IF_D3DDEVICE9, "SetLight");
+}
+void IF_D3DDEVICE8_GetLight(X86 *c) {
+    shared(c, IF_D3DDEVICE9, "GetLight");
+}
+void IF_D3DDEVICE8_LightEnable(X86 *c) {
+    shared(c, IF_D3DDEVICE9, "LightEnable");
+}
+void IF_D3DDEVICE8_GetLightEnable(X86 *c) {
+    shared(c, IF_D3DDEVICE9, "GetLightEnable");
+}
 DX_STUB(IF_D3DDEVICE8_SetClipPlane, UNAVAILABLE)
 DX_STUB(IF_D3DDEVICE8_GetClipPlane, UNAVAILABLE)
 void IF_D3DDEVICE8_SetRenderState(X86 *c) {
@@ -1203,7 +1262,11 @@ void IF_D3DTEXTURE8_LockRect(X86 *c) {
 void IF_D3DTEXTURE8_UnlockRect(X86 *c) {
     shared(c, IF_D3DTEXTURE9, "UnlockRect");
 }
-DX_STUB(IF_D3DTEXTURE8_AddDirtyRect, UNAVAILABLE)
+// UpdateTexture copies whole levels and the locks track every change, so a
+// dirty rectangle has nothing to add.
+void IF_D3DTEXTURE8_AddDirtyRect(X86 *c) {
+    com_ret(c, 0);
+}
 
 DX_STUB(IF_D3DCUBETEXTURE8_SetPrivateData, UNAVAILABLE)
 DX_STUB(IF_D3DCUBETEXTURE8_GetPrivateData, UNAVAILABLE)
@@ -1222,7 +1285,9 @@ void IF_D3DCUBETEXTURE8_LockRect(X86 *c) {
 void IF_D3DCUBETEXTURE8_UnlockRect(X86 *c) {
     shared(c, IF_D3DCUBETEXTURE9, "UnlockRect");
 }
-DX_STUB(IF_D3DCUBETEXTURE8_AddDirtyRect, UNAVAILABLE)
+void IF_D3DCUBETEXTURE8_AddDirtyRect(X86 *c) {
+    com_ret(c, 0);
+}
 
 DX_STUB(IF_D3DSURFACE8_SetPrivateData, UNAVAILABLE)
 DX_STUB(IF_D3DSURFACE8_GetPrivateData, UNAVAILABLE)

@@ -41,6 +41,12 @@ enum {
     COM_OFF_obj = 8,
     COM_OFF_iface = 12,
     COM_VIEW_SIZE = 16,
+    // Direct3D Retained Mode (d3drm.dll) reads one field of d3dim's own light
+    // object: the viewport the light is attached to, at +0x14, which it asks
+    // to DeleteLight before re-adding the light. A light's view is longer so
+    // that field exists, and AddLight/DeleteLight keep it current.
+    COM_OFF_light_viewport = 0x14,
+    COM_LIGHT_VIEW_SIZE = 0x20,
 };
 
 // Every interface the shims expose. The order is not significant except that
@@ -50,10 +56,12 @@ enum ComIface : uint16_t {
     IF_DIRECTDRAW,
     IF_DIRECTDRAW2,
     IF_DIRECTDRAW4,
+    IF_DIRECTDRAW7,
     IF_DDSURFACE,
     IF_DDSURFACE2,
     IF_DDSURFACE3,
     IF_DDSURFACE4,
+    IF_DDSURFACE7,
     IF_DDPALETTE,
     IF_DDCLIPPER,
     IF_DDCOLORCONTROL,
@@ -68,6 +76,10 @@ enum ComIface : uint16_t {
     IF_D3DMATERIAL2,
     IF_D3DLIGHT,
     IF_D3DTEXTURE2,
+    // DirectX 7: Direct3D on the DirectDraw7 object, its device and vertex buffers.
+    IF_D3D7,
+    IF_D3DDEVICE7,
+    IF_D3DVERTEXBUFFER7,
     IF_DSOUND,
     IF_DSBUFFER,
     IF_DS3DBUFFER,
@@ -157,6 +169,12 @@ enum ComIface : uint16_t {
     IF_D3DSURFACE8,
     IF_D3DVERTEXBUFFER8,
     IF_D3DINDEXBUFFER8,
+    // Direct3D 5's version 1 interfaces: execute buffers and their companions.
+    IF_D3DDEVICE,
+    IF_D3DVIEWPORT,
+    IF_D3DMATERIAL,
+    IF_D3DTEXTURE,
+    IF_D3DEXECUTEBUFFER,
     IF_COUNT
 };
 
@@ -174,6 +192,7 @@ enum ComKind : uint16_t {
     K_VIEWPORT,
     K_MATERIAL,
     K_LIGHT,
+    K_D3DVB7, // a Direct3D 7 vertex buffer: guest memory in one FVF
     K_DSOUND,
     K_DSBUFFER,
     K_DINPUT,
@@ -226,6 +245,7 @@ enum ComKind : uint16_t {
     K_D3D9QUERY,      // an occlusion or event query
     K_D3D9VS,
     K_D3D9PS,
+    K_EXECBUF, // a Direct3D execute buffer: guest memory plus its D3DEXECUTEDATA
 };
 
 // A DirectInput joystick axis's DIPROP_RANGE, DIPROP_DEADZONE and
@@ -289,7 +309,8 @@ struct ComObj {
     uint32_t rmask = 0, gmask = 0, bmask = 0, amask = 0;
     uint32_t palette_obj = 0;
     uint32_t clipper_obj = 0;
-    uint32_t back_obj = 0;            // next surface in the flip chain
+    uint32_t back_obj = 0;            // next surface in the flip chain, or next mipmap level
+    uint32_t mip_levels = 0;          // levels from this one down, for a mipmap surface
     uint32_t front_obj = 0;           // the primary this back buffer belongs to
     bool implicit_backbuffer = false; // CreateSurface child: lifetime belongs to the flip chain
     uint32_t zbuffer_obj = 0;         // the Z buffer attached to this surface
@@ -310,6 +331,9 @@ struct ComObj {
     // Once handed a writable Lock pointer, the guest may keep using it forever.
     bool retained_pointer = false;
     bool is_primary = false;
+    // A primary whose chain the guest has page-flipped. Its back buffers reach
+    // the screen only at the next Flip, so writing them changes no picture.
+    bool flipped = false;
     // True when the shim allocated `pixels` and must free them. False after
     // SetSurfaceDesc points the surface at a buffer the guest owns.
     bool owns_pixels = false;
@@ -336,10 +360,21 @@ struct ComObj {
     uint32_t light_state[D3D_LIGHTSTATE_MAX] = {0};
     float transform[D3DTRANSFORMSTATE_MAX][16] = {{0}};
     bool transform_set[D3DTRANSFORMSTATE_MAX] = {false};
+    // The execute-buffer matrix handle each transform is bound to (0: none,
+    // or a version 2 SetTransform value). Version 1 binds the handle, not its
+    // contents: SetMatrix on a bound handle moves the transform with it.
+    uint32_t transform_handle[D3DTRANSFORMSTATE_MAX] = {0};
+    std::vector<float>
+        d3d_matrices; // execute-buffer matrix handles, 16 floats per handle (1-based)
 
     // --- K_VIEWPORT
     uint32_t vp_x = 0, vp_y = 0, vp_w = 0, vp_h = 0;
     float vp_minz = 0.0f, vp_maxz = 1.0f;
+    // The record's middle four values: D3DVIEWPORT's dvScaleX, dvScaleY,
+    // dvMaxX, dvMaxY, or D3DVIEWPORT2's dvClipX, dvClipY, dvClipWidth,
+    // dvClipHeight, whichever SetViewport(2) last stored (vp_v2).
+    float vp_mid[4] = {0, 0, 0, 0};
+    bool vp_v2 = false;
     uint32_t vp_background = 0; // material handle
     uint32_t vp_device = 0;
     std::vector<uint32_t> lights;
@@ -347,6 +382,19 @@ struct ComObj {
     // --- K_MATERIAL / K_LIGHT: the guest's own record, kept verbatim.
     std::vector<uint8_t> blob;
     uint32_t handle = 0; // material handle the guest sees
+
+    // --- K_D3DDEVICE, version 7 only: the per-stage textures and states of
+    // stages 1..7 (stage 0 is bound_texture and texture_stage above), the
+    // device's material and its indexed lights (D3DLIGHT7 records).
+    uint32_t tex7[8] = {0};
+    uint32_t tss7[8][32] = {{0}};
+    std::vector<uint8_t> material7;
+    std::vector<std::vector<uint8_t>> lights7;
+    std::vector<uint8_t> lights7_on;
+    bool device7 = false;
+
+    // --- K_D3DVB7
+    uint32_t vb_fvf = 0, vb_count = 0, vb_mem = 0, vb_stride = 0, vb_locks = 0;
 
     // --- K_DSOUND
     uint32_t ds_coop = 0;

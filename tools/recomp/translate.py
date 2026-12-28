@@ -754,7 +754,8 @@ class Insn(object):
 
     def __init__(self, addr, mnem, rep, opstrs, raw):
         self.addr = addr
-        mnem = {"SAL":"SHL", "FCOMPI":"FCOMIP", "FUCOMPI":"FUCOMIP"}.get(mnem, mnem)
+        mnem = {"SAL":"SHL", "FCOMPI":"FCOMIP", "FUCOMPI":"FUCOMIP",
+                "XLATB":"XLAT"}.get(mnem, mnem)
         # Capstone prints the predicate in the SSE compare mnemonic; exported
         # listings can spell the generic immediate form instead. Normalize both.
         match = re.fullmatch(r"CMP(EQ|LT|LE|UNORD|NEQ|NLT|NLE|ORD)(PS|SS|PD|SD)", mnem)

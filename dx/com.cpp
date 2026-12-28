@@ -173,7 +173,7 @@ uint32_t com_view(ComObj *o, ComIface iface) {
         LOGW("dx: %s has no vtable; was com_define called?", com_iface_name(iface));
         return 0;
     }
-    uint32_t a = heap_alloc(COM_VIEW_SIZE, true, 16);
+    uint32_t a = heap_alloc(iface == IF_D3DLIGHT ? COM_LIGHT_VIEW_SIZE : COM_VIEW_SIZE, true, 16);
     if (!a) {
         LOGW("dx: out of guest memory for a %s view", com_iface_name(iface));
         return 0;

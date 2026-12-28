@@ -4,6 +4,7 @@
 // -DRECOMP_NULL_HOST makes them strong, which pins a headless run to doing
 // nothing graphical or audible even if a host object file is on the link line.
 #include "host_api.h"
+#include "game_config.h"
 #include <string.h>
 #include "../platform/os.h"
 
@@ -172,8 +173,9 @@ extern "C" {
 static int legacy_writeback = -1; // getenv per CPU write was a hot path
 int host_d3d_legacy_writeback(void) {
     if (legacy_writeback < 0) {
+        // The environment overrides game.toml's [direct3d] legacy_writeback.
         const char *v = recomp_env("LEGACY_WRITEBACK");
-        legacy_writeback = v && !strcmp(v, "1");
+        legacy_writeback = v ? !strcmp(v, "1") : RECOMP_D3D_LEGACY_WRITEBACK;
     }
     return legacy_writeback;
 }
