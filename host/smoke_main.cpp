@@ -622,8 +622,7 @@ double metric(const char *name, int32_t entity_id = -1) {
 #ifndef RECOMP_OWN_CURSOR
 #define RECOMP_OWN_CURSOR 0
 #endif
-        return RECOMP_OWN_CURSOR && host_cursor_handle() == 0 && g_presents > 0 ? 1.0
-                                                                                          : 0.0;
+        return RECOMP_OWN_CURSOR && host_cursor_handle() == 0 && g_presents > 0 ? 1.0 : 0.0;
     }
     // The best any frame the device produced ever reached, not the best a dump
     // happened to catch.
