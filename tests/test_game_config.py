@@ -290,7 +290,7 @@ class LoadTests(unittest.TestCase):
             header = gen_game_config.render_header(cfg)
             self.assertIn("#define RECOMP_GUEST_SIZE 0x10100000u", header)
             self.assertIn("#define RECOMP_AUX_MODULE_COUNT 1", header)
-            self.assertIn('{"Blit_p6.dll", "%s", "%s", 0x00020000u, 0x00028000u}' % ((game / "original/Blit_p6.dll").resolve().as_posix(), "ab" * 32),
+            self.assertIn('{"Blit_p6.dll", "%s", "%s", 0x00020000u, 0x00028000u, 0, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u}' % ((game / "original/Blit_p6.dll").resolve().as_posix(), "ab" * 32),
                           header)
             cmake = gen_game_config.render_cmake(cfg)
             self.assertIn("set(RECOMP_GUEST_SIZE 0x10100000u)", cmake)
